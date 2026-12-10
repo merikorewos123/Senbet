@@ -1,0 +1,5642 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import dotenv from 'dotenv';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import multer from 'multer';
+import { PDFDocument } from 'pdf-lib';
+
+const execFileAsync = promisify(execFile);
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+const HOST = '0.0.0.0';
+const isProd = process.env.NODE_ENV === 'production';
+
+// ---------- Helpers ----------
+const now = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
+const ALL_ROLES = ['head', 'deputy', 'secretary', 'dept_head', 'dept_member', 'teacher', 'accountant', 'student'] as const;
+const UPLOADER_ROLES = ['head', 'deputy', 'secretary', 'teacher', 'dept_head', 'accountant'] as const;
+const ADMIN_STAFF_ROLES = ['head', 'deputy', 'secretary'] as const;
+
+const PBKDF2_ITERATIONS = 100000;
+const MAX_PASSWORD_UTF8_BYTES = 512;
+const UPLOAD_CHUNK_SIZE = 18_874_368; // 72 * 256 KiB (18 MiB, < 20 MB Telegram getFile limit)
+const DRIVE_SINGLE_BASE64_LIMIT = 35_000_000;
+const TELEGRAM_CHUNK_BYTES = 18_000_000;
+const FILE_TTL_MS = 21 * 24 * 60 * 60 * 1000;
+const SHARD_SOFT_CAP_BYTES = Math.floor(4.5 * 1024 * 1024 * 1024);
+
+const DOC_LIMIT_BYTES = 70 * 1024 * 1024;
+const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
+const FILE_LIMITS = { pdf: DOC_LIMIT_BYTES, doc: DOC_LIMIT_BYTES, audio: MEDIA_LIMIT_BYTES, video: MEDIA_LIMIT_BYTES } as const;
+const DOC_EXT = new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf', 'odt', 'ods', 'odp', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
+const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac']);
+const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi']);
+const BLOCKED_EXT = new Set(['html', 'htm', 'js', 'mjs', 'cjs', 'exe', 'msi', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx', 'dll', 'so']);
+
+function division(grade: number): 'wetani' | 'maekelawi' | 'wetat' {
+  return grade >= 1 && grade <= 4 ? 'wetani' : grade <= 6 ? 'maekelawi' : 'wetat';
+}
+
+function gradeByAge(age: number): number {
+  return age <= 10 ? 1 : age <= 14 ? 3 : age <= 17 ? 5 : 7;
+}
+
+function mimeFor(name: string): string {
+  const e = (name.split('.').pop() || '').toLowerCase();
+  const map: Record<string, string> = {
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    txt: 'text/plain',
+    csv: 'text/csv',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    ogg: 'audio/ogg',
+    m4a: 'audio/mp4',
+    aac: 'audio/mp4',
+    flac: 'audio/flac',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    mov: 'video/quicktime',
+    avi: 'video/x-msvideo',
+    mkv: 'video/x-matroska',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    svg: 'image/svg+xml',
+  };
+  return map[e] || 'application/octet-stream';
+}
+
+function resourceType(name: string, mime: string, explicit?: string): 'pdf' | 'audio' | 'video' | 'doc' | null {
+  const n = (name || '').toLowerCase();
+  const m = (mime || '').toLowerCase();
+  if (m === 'application/pdf' || n.endsWith('.pdf')) return 'pdf';
+  if (m.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|aac|flac)$/.test(n)) return 'audio';
+  if (m.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi)$/.test(n)) return 'video';
+  if (DOC_EXT.has((n.split('.').pop() || '').toLowerCase())) return 'doc';
+  if (explicit === 'pdf' || explicit === 'audio' || explicit === 'video' || explicit === 'doc') return explicit;
+  return null;
+}
+
+function filePermissionCategory(name: string, mime = ''): 'pdf' | 'excel' | 'ppt' | 'audio' | 'video' | 'doc' {
+  const ext = String(name || '').toLowerCase().split('.').pop() || '';
+  if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+  if (ext === 'xls' || ext === 'xlsx' || ext === 'ods' || ext === 'csv') return 'excel';
+  if (ext === 'ppt' || ext === 'pptx' || ext === 'odp') return 'ppt';
+  if (AUDIO_EXT.has(ext) || mime.startsWith('audio/')) return 'audio';
+  if (VIDEO_EXT.has(ext) || mime.startsWith('video/')) return 'video';
+  return 'doc';
+}
+
+function fileClass(name: string, mime = ''): 'pdf' | 'audio' | 'video' | 'doc' | null {
+  const ext = String(name || '').toLowerCase().split('.').pop() || '';
+  if (BLOCKED_EXT.has(ext)) return null;
+  if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+  if (AUDIO_EXT.has(ext) || mime.startsWith('audio/')) return 'audio';
+  if (VIDEO_EXT.has(ext) || mime.startsWith('video/')) return 'video';
+  if (DOC_EXT.has(ext) || mime.startsWith('image/') || mime === 'text/plain' || mime === 'text/csv') return 'doc';
+  return null;
+}
+
+function validateUpload(name: string, mime: string, size: number) {
+  const ext = String(name || '').toLowerCase().split('.').pop() || '';
+  const lowerMime = String(mime || '').toLowerCase();
+  if (BLOCKED_EXT.has(ext) || lowerMime.includes('text/html') || lowerMime.includes('javascript')) {
+    return { error: 'ይህ የፋይል ቅርጸት (.html, .js, .exe) ለደህንነት ሲባል የተከለከለ ነው።' };
+  }
+  const kind = fileClass(name, mime);
+  if (!kind) {
+    return { error: 'የተፈቀዱት የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች፣ Audio እና Video ናቸው።' };
+  }
+  const limit = FILE_LIMITS[kind];
+  if (size > limit) {
+    return {
+      error:
+        kind === 'audio' || kind === 'video'
+          ? 'የሚዲያ ፋይሎች (Audio/Video) እስከ 250 MB ብቻ ናቸው።'
+          : 'ሰነዶች (PDF/Word/Excel/PPT) እስከ 70 MB ብቻ ናቸው።',
+    };
+  }
+  return { kind, limit };
+}
+
+function preserveFileName(value: unknown): string {
+  return String(value || 'file').split(/[\\/]/).pop()!.replace(/[\r\n\0]/g, '_').trim() || 'file';
+}
+
+function disposition(type: 'inline' | 'attachment', name: string): string {
+  const n = preserveFileName(name || 'download');
+  const ascii = n.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, "'");
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(n)}`;
+}
+
+function isPdfMimeOrName(fileName: string, mimeType = ''): boolean {
+  return mimeType.toLowerCase().includes('pdf') || fileName.toLowerCase().endsWith('.pdf');
+}
+
+function hasPdfSignature(buf: Buffer | Uint8Array): boolean {
+  if (!buf || buf.length < 5) return false;
+  let firstNonWs = 0;
+  while (firstNonWs < Math.min(buf.length, 64) && (buf[firstNonWs] === 0x20 || buf[firstNonWs] === 0x09 || buf[firstNonWs] === 0x0a || buf[firstNonWs] === 0x0d)) {
+    firstNonWs++;
+  }
+  if (firstNonWs < buf.length && (buf[firstNonWs] === 0x3c || buf[firstNonWs] === 0x7b || buf[firstNonWs] === 0x5b)) {
+    return false;
+  }
+  const limit = Math.min(buf.length - 5, 1024);
+  for (let i = 0; i <= limit; i++) {
+    if (buf[i] === 0x25 && buf[i + 1] === 0x50 && buf[i + 2] === 0x44 && buf[i + 3] === 0x46 && buf[i + 4] === 0x2d) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function verifyUploadMagicBytes(name: string, mime: string, bytes: Buffer | Uint8Array): string | null {
+  if (!bytes || bytes.length < 2) return null;
+  if (bytes[0] === 0x4d && bytes[1] === 0x5a) return 'ተፈጻሚ (.exe/DLL) ፋይል መጫን የተከለከለ ነው።';
+  if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) return 'ተፈጻሚ (ELF) ፋይል መጫን የተከለከለ ነው።';
+  const headText = Buffer.from(bytes.subarray(0, Math.min(bytes.length, 512))).toString('utf8').toLowerCase();
+  if (/^\s*(<!doctype\s+html|<html|<script|<iframe)/i.test(headText)) {
+    return 'HTML ወይም Script የያዘ ፋይል መጫን የተከለከለ ነው።';
+  }
+  if (isPdfMimeOrName(name, mime) && !hasPdfSignature(bytes)) {
+    return 'የተጫነው ፋይል ትክክለኛ የPDF ቅርጸት (%PDF-) የለውም።';
+  }
+  const ext = (String(name).toLowerCase().split('.').pop() || '');
+  if (['docx', 'xlsx', 'pptx'].includes(ext)) {
+    if (!(bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05))) {
+      return `የተጫነው .${ext} ፋይል ትክክለኛ የOffice Open XML ቅርጸት የለውም።`;
+    }
+  }
+  if (ext === 'svg' || String(mime).toLowerCase().includes('svg')) {
+    const svgText = Buffer.from(bytes.subarray(0, Math.min(bytes.length, 65536))).toString('utf8');
+    if (/<script|<foreignObject|\son[a-z]+\s*=/i.test(svgText)) {
+      return 'SVG ፋይሉ ያልተፈቀደ Script ወይም Event Handler ስላለው ተከልክሏል።';
+    }
+  }
+  return null;
+}
+
+function signGasPayload(payload: Record<string, any>) {
+  const secret = String(store?.otpConfig?.gasHmacSecret || process.env.GAS_HMAC_SECRET || '').trim();
+  if (!secret) return payload;
+  const ts = Date.now();
+  const nonce = crypto.randomUUID().replace(/-/g, '');
+  const action = String(payload.action || '');
+  const canonical = `${ts}:${nonce}:${action}`;
+  const sig = crypto.createHmac('sha256', secret).update(canonical).digest('hex');
+  return { ...payload, ts, nonce, sig };
+}
+
+function getValidatedDriveScriptUrl(overrideRaw?: string): URL | null {
+  const raw = String(
+    overrideRaw !== undefined
+      ? overrideRaw
+      : store?.telegramConfig?.driveScriptUrl || process.env.GOOGLE_DRIVE_SCRIPT_URL || ''
+  ).trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'script.google.com' || parsed.hostname.endsWith('.googleusercontent.com'))
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed script URL
+  }
+  return null;
+}
+
+function getSafeGoogleDownloadUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol === 'https:' &&
+      (host.endsWith('.googleusercontent.com') || host.endsWith('.google.com') || host.endsWith('.googleapis.com'))
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed URL
+  }
+  return null;
+}
+
+function extractDriveFileIdFromRecord(row: any): string {
+  const direct = String(row?.googleDriveFileId || '').trim().replace(/^gdrive:/i, '');
+  if (direct) return direct;
+  const value = String(row?.fileUrl || row?.pdfUrl || '').trim();
+  if (!value) return '';
+  if (/^gdrive:/i.test(value)) return value.slice(7).trim();
+  return '';
+}
+
+class DriveFileDeletedError extends Error {
+  constructor(message = 'ፋይሉ ከGoogle Drive ተሰርዟል።') {
+    super(message);
+    this.name = 'DriveFileDeletedError';
+  }
+}
+
+function isDriveMissingErrorText(text: string): boolean {
+  return /not found|deleted|trashed|no such file|does not exist|no item with the given id|ፋይሉ አልተገኘም|ተሰርዟል/i.test(text || '');
+}
+
+let driveUploadSessionUnsupportedUntil = 0;
+
+async function uploadChunkToGoogleDrive(
+  buffer: Buffer,
+  fileName: string,
+  mimeType: string,
+  extra?: { deptId?: string; grade?: string | number; skipTelegram?: boolean }
+): Promise<{ fileId: string | null; telegramFileId: string | null }> {
+  const scriptUrl = getValidatedDriveScriptUrl();
+  if (!scriptUrl) return { fileId: null, telegramFileId: null };
+  const tgCfg = getTelegramConfig();
+  const shouldRelayTg = Boolean(
+    !extra?.skipTelegram &&
+      tgCfg.autoRelayOnDriveUpload &&
+      tgCfg.botToken &&
+      tgCfg.chatId &&
+      buffer.length <= 20 * 1024 * 1024
+  );
+  const bodyPayload = JSON.stringify(signGasPayload({
+    action: 'uploadBase64',
+    fileName,
+    mimeType,
+    folderId: tgCfg.folderId || undefined,
+    deptId: extra?.deptId || undefined,
+    grade: extra?.grade != null ? String(extra.grade) : undefined,
+    botToken: shouldRelayTg ? tgCfg.botToken : undefined,
+    chatId: shouldRelayTg ? tgCfg.chatId : undefined,
+    autoRelayToTelegram: shouldRelayTg,
+    base64: buffer.toString('base64'),
+  }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(scriptUrl.toString(), {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain;charset=utf-8' },
+        body: bodyPayload,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(120_000),
+      });
+      const raw = await res.text();
+      let result: any = null;
+      try {
+        result = raw ? JSON.parse(raw) : null;
+      } catch {
+        result = null;
+      }
+      if (!res.ok || !result || result.error || result.status === 'error') {
+        const msg = String(result?.error || raw.slice(0, 200));
+        console.warn(`Google Drive uploadBase64 failed (HTTP ${res.status}): ${msg}`);
+        if (res.status >= 500 && attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          continue;
+        }
+        return { fileId: null, telegramFileId: null };
+      }
+      const fileId = typeof result.fileId === 'string' && result.fileId.trim()
+        ? result.fileId.trim()
+        : typeof result.id === 'string' && result.id.trim()
+        ? result.id.trim()
+        : null;
+      const telegramFileId = typeof result.telegramFileId === 'string' && result.telegramFileId.trim()
+        ? result.telegramFileId.trim()
+        : null;
+      return { fileId, telegramFileId };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      console.warn(`Google Drive uploadBase64 skipped (${msg})`);
+      return { fileId: null, telegramFileId: null };
+    }
+  }
+  return { fileId: null, telegramFileId: null };
+}
+
+async function uploadBufferToGoogleDriveResumable(
+  buffer: Buffer,
+  fileName: string,
+  mimeType: string
+): Promise<{ fileId: string | null; error?: string }> {
+  if (Date.now() < driveUploadSessionUnsupportedUntil) {
+    return { fileId: null, error: 'Google Apps Script resumable upload session is not deployed yet.' };
+  }
+  const session = await createGoogleDriveUploadSession(fileName, mimeType, buffer.length);
+  if (!session.uploadUrl) {
+    return { fileId: null, error: session.error || 'Google Drive የመጫኛ ክፍለ ጊዜ መፍጠር አልቻለም።' };
+  }
+  try {
+    const total = buffer.length;
+    if (total <= UPLOAD_CHUNK_SIZE) {
+      const putRes = await fetch(session.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType || 'application/octet-stream',
+          'Content-Length': String(total),
+        },
+        body: new Uint8Array(buffer),
+        signal: AbortSignal.timeout(180_000),
+      });
+      const data: any = await putRes.json().catch(() => null);
+      if (!putRes.ok) {
+        return { fileId: null, error: `Google Drive resumable PUT failed (HTTP ${putRes.status})` };
+      }
+      const id = typeof data?.id === 'string' && data.id.trim()
+        ? data.id.trim()
+        : typeof data?.fileId === 'string' && data.fileId.trim()
+        ? data.fileId.trim()
+        : null;
+      return { fileId: id, error: id ? undefined : 'Google Drive did not return a file ID.' };
+    }
+
+    // Upload in 256 KiB-aligned chunks into ONE single non-chunked Google Drive file
+    let finalData: any = null;
+    for (let offset = 0; offset < total; offset += UPLOAD_CHUNK_SIZE) {
+      const end = Math.min(total, offset + UPLOAD_CHUNK_SIZE);
+      const slice = buffer.subarray(offset, end);
+      const putRes = await fetch(session.uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': mimeType || 'application/octet-stream',
+          'Content-Length': String(slice.length),
+          'Content-Range': `bytes ${offset}-${end - 1}/${total}`,
+        },
+        body: new Uint8Array(slice),
+        signal: AbortSignal.timeout(180_000),
+      });
+      if (putRes.status === 308) {
+        continue;
+      }
+      const data: any = await putRes.json().catch(() => null);
+      if (!putRes.ok) {
+        return { fileId: null, error: `Google Drive resumable chunk PUT failed (HTTP ${putRes.status})` };
+      }
+      finalData = data;
+    }
+    const id = typeof finalData?.id === 'string' && finalData.id.trim()
+      ? finalData.id.trim()
+      : typeof finalData?.fileId === 'string' && finalData.fileId.trim()
+      ? finalData.fileId.trim()
+      : null;
+    return { fileId: id, error: id ? undefined : 'Google Drive did not return a file ID.' };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { fileId: null, error: `Google Drive resumable upload failed (${msg})` };
+  }
+}
+
+async function uploadOriginalFileToGoogleDrive(
+  buffer: Buffer,
+  fileName: string,
+  mimeType: string,
+  extra?: { deptId?: string; grade?: string | number; skipTelegram?: boolean }
+): Promise<{ fileId: string | null; telegramFileId?: string | null; error?: string }> {
+  if (!getValidatedDriveScriptUrl()) {
+    return { fileId: null, error: 'Google Drive አልተዋቀረም።' };
+  }
+  // For files <= 20 MiB, send directly to Apps Script (Code.gs) so Drive save + immediate Telegram relay happen in one step
+  if (buffer.length <= 20 * 1024 * 1024) {
+    const directGas = await uploadChunkToGoogleDrive(buffer, fileName, mimeType, extra);
+    if (directGas.fileId) {
+      return { fileId: directGas.fileId, telegramFileId: directGas.telegramFileId };
+    }
+  }
+  const resumable = await uploadBufferToGoogleDriveResumable(buffer, fileName, mimeType);
+  if (resumable.fileId) {
+    return { fileId: resumable.fileId };
+  }
+  if (buffer.length > 20 * 1024 * 1024 && buffer.length <= DRIVE_SINGLE_BASE64_LIMIT) {
+    const singleGas = await uploadChunkToGoogleDrive(buffer, fileName, mimeType, extra);
+    if (singleGas.fileId) {
+      return { fileId: singleGas.fileId, telegramFileId: singleGas.telegramFileId };
+    }
+  }
+  if (buffer.length > DRIVE_SINGLE_BASE64_LIMIT && Date.now() < driveUploadSessionUnsupportedUntil) {
+    return {
+      fileId: null,
+      error:
+        'ከ35 MB በላይ የሆነ ነጠላ ፋይል በቀጥታ ወደ Google Drive ለመጫን እባክዎ የዘመነውን Code.gs በGoogle Apps Script ላይ Manage deployments -> New version አድርገው ያሳትሙ (Deploy)።',
+    };
+  }
+  return {
+    fileId: null,
+    error: resumable.error || 'ፋይሉን ወደ Google Drive መጫን አልተቻለም።',
+  };
+}
+
+async function createGoogleDriveUploadSession(
+  fileName: string,
+  mimeType: string,
+  fileSize: number,
+  extra?: { deptId?: string; grade?: string | number }
+): Promise<{ uploadUrl?: string; error?: string; status?: number }> {
+  const scriptUrl = getValidatedDriveScriptUrl();
+  if (!scriptUrl) {
+    return { status: 503, error: 'የGoogle Drive ማገናኛ አልተዋቀረም።' };
+  }
+  const tgCfg = getTelegramConfig();
+  try {
+    const sessionEndpoint = new URL(scriptUrl.toString());
+    sessionEndpoint.searchParams.set('action', 'createUploadSession');
+    const upstream = await fetch(sessionEndpoint.toString(), {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(signGasPayload({
+        action: 'createUploadSession',
+        fileName,
+        mimeType,
+        fileSize,
+        folderId: tgCfg.folderId || undefined,
+        deptId: extra?.deptId || '',
+        grade: extra?.grade != null ? String(extra.grade) : '',
+      })),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20_000),
+    });
+    const raw = await upstream.text();
+    let result: any = null;
+    try {
+      result = raw ? JSON.parse(raw) : null;
+    } catch {
+      result = null;
+    }
+    if (!upstream.ok || !result || result.error || result.status === 'error') {
+      const errText = String(result?.error || result?.message || 'Google Drive የመጫኛ ክፍለ ጊዜ መፍጠር አልቻለም።');
+      if (/missing base64|unsupported/i.test(errText)) {
+        driveUploadSessionUnsupportedUntil = Date.now() + 60_000;
+      }
+      return {
+        status: 502,
+        error: errText,
+      };
+    }
+    const uploadUrl = String(result.uploadUrl || '').trim();
+    if (!uploadUrl) {
+      return { status: 502, error: 'Google Drive የመጫኛ URL አልመለሰም።' };
+    }
+    const parsed = new URL(uploadUrl);
+    if (parsed.protocol !== 'https:' || !/(^|\.)googleapis\.com$/i.test(parsed.hostname)) {
+      return { status: 502, error: 'Google Drive የመጫኛ URL ትክክል አይደለም።' };
+    }
+    driveUploadSessionUnsupportedUntil = 0;
+    return { uploadUrl };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`Google Drive upload session failed (${msg})`);
+    return { status: 502, error: 'Google Drive የመጫኛ ክፍለ ጊዜ መፍጠር አልቻለም።' };
+  }
+}
+
+async function uploadChunkToTelegram(buffer: Buffer, fileName: string, mimeType: string): Promise<string | null> {
+  const { botToken: tgToken, chatId: tgChatId } = getTelegramConfig();
+  if (!tgToken || !tgChatId) return null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const form = new FormData();
+      form.append('chat_id', tgChatId);
+      form.append('document', new Blob([new Uint8Array(buffer)], { type: mimeType || 'application/octet-stream' }), fileName);
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/sendDocument`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(90_000),
+      });
+      const data: any = await res.json().catch(() => null);
+      const fileId =
+        data?.result?.document?.file_id ||
+        data?.result?.video?.file_id ||
+        data?.result?.audio?.file_id ||
+        data?.result?.voice?.file_id ||
+        data?.result?.animation?.file_id;
+      if (res.ok && data?.ok && typeof fileId === 'string' && fileId.trim()) {
+        return fileId.trim();
+      }
+      console.warn('Telegram upload failed (attempt ' + (attempt + 1) + '):', res.status, data?.description || '');
+      if (res.status < 500 && res.status !== 429) return null;
+    } catch (err) {
+      console.warn('Telegram upload error (attempt ' + (attempt + 1) + '):', err);
+    }
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+  }
+  return null;
+}
+
+async function resolveGoogleDriveDownloadSource(
+  fileId: string
+): Promise<{
+  buffer?: Buffer;
+  directUrl?: string;
+  authHeader?: string;
+}> {
+  const scriptUrl = getValidatedDriveScriptUrl();
+  if (scriptUrl) {
+    try {
+      const target = new URL(scriptUrl.toString());
+      target.searchParams.set('fileId', fileId);
+      const scriptRes = await fetch(target.toString(), { redirect: 'follow', signal: AbortSignal.timeout(30_000) });
+      const ct = (scriptRes.headers.get('content-type') || '').toLowerCase();
+      if (scriptRes.ok && !ct.includes('text/html')) {
+        const rawBuf = Buffer.from(await scriptRes.arrayBuffer());
+        const trimmedStart = rawBuf.subarray(0, Math.min(rawBuf.length, 32)).toString('utf8').trimStart();
+        if (ct.includes('application/json') || trimmedStart.startsWith('{')) {
+          let payload: any = null;
+          try {
+            payload = JSON.parse(rawBuf.toString('utf8'));
+          } catch {
+            payload = null;
+          }
+          if (payload?.deleted === true || payload?.trashed === true) {
+            throw new DriveFileDeletedError(String(payload?.error || 'ፋይሉ ከGoogle Drive ተሰርዟል።'));
+          }
+          if (payload?.error || payload?.status === 'error') {
+            const errMsg = String(payload?.error || payload?.message || 'Google Drive file error.');
+            if (isDriveMissingErrorText(errMsg)) {
+              throw new DriveFileDeletedError(errMsg);
+            }
+            throw new Error(errMsg);
+          }
+          const dest = payload?.downloadUrl || payload?.url;
+          if (typeof dest === 'string' && dest.trim()) {
+            const safeDest = getSafeGoogleDownloadUrl(dest.trim());
+            if (safeDest) {
+              return {
+                directUrl: safeDest.toString(),
+                authHeader:
+                  typeof payload?.authHeader === 'string' && payload.authHeader.startsWith('Bearer ')
+                    ? payload.authHeader
+                    : undefined,
+              };
+            }
+          }
+          const encoded = payload?.base64 || payload?.data;
+          if (typeof encoded === 'string' && encoded.trim()) {
+            const cleaned = encoded.includes(',') ? encoded.split(',').pop()! : encoded;
+            const decoded = Buffer.from(cleaned, 'base64');
+            if (decoded.length > 0) return { buffer: decoded };
+          }
+        } else if (rawBuf.length > 0) {
+          return { buffer: rawBuf };
+        }
+      }
+    } catch (err) {
+      if (err instanceof DriveFileDeletedError) throw err;
+    }
+  }
+
+  return {
+    directUrl: `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+  };
+}
+
+async function fetchFromGoogleDrive(fileId: string, expectPdf: boolean): Promise<Buffer> {
+  const source = await resolveGoogleDriveDownloadSource(fileId);
+  if (source.buffer) {
+    if (expectPdf && !hasPdfSignature(source.buffer)) {
+      throw new Error('Google Drive PDF payload failed %PDF- validation.');
+    }
+    return source.buffer;
+  }
+
+  const urlsToTry = [
+    source.directUrl,
+    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`,
+    `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(fileId)}`,
+  ].filter((u): u is string => Boolean(u));
+
+  let lastErr: Error | null = null;
+  for (let i = 0; i < urlsToTry.length; i++) {
+    const headers: Record<string, string> = {};
+    if (i === 0 && source.authHeader) headers['Authorization'] = source.authHeader;
+    const upstream = await fetch(urlsToTry[i], {
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (upstream.status === 404 || upstream.status === 410) {
+      throw new DriveFileDeletedError(`Google Drive returned HTTP ${upstream.status}.`);
+    }
+    if (!upstream.ok) {
+      lastErr = new Error(`Google Drive download failed (HTTP ${upstream.status}).`);
+      continue;
+    }
+    const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/json')) {
+      lastErr = new Error(`Google Drive returned invalid content-type (${ct}).`);
+      continue;
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length === 0) {
+      lastErr = new Error('Google Drive returned empty bytes.');
+      continue;
+    }
+    if (expectPdf && !hasPdfSignature(buf)) {
+      throw new Error('Google Drive response is not a valid %PDF- document.');
+    }
+    return buf;
+  }
+
+  throw lastErr || new Error('Google Drive download failed.');
+}
+
+async function fetchFromTelegram(fileId: string, expectPdf: boolean): Promise<Buffer> {
+  const { botToken: tgToken } = getTelegramConfig();
+  if (!tgToken) throw new Error('Telegram storage is not configured.');
+  const metaRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/getFile?file_id=${encodeURIComponent(fileId)}`);
+  const meta: any = await metaRes.json().catch(() => null);
+  const filePath = meta?.result?.file_path;
+  if (!metaRes.ok || !meta?.ok || !filePath) {
+    throw new Error(meta?.description || 'Telegram getFile failed.');
+  }
+  const fileRes = await fetch(`https://api.telegram.org/file/bot${encodeURIComponent(tgToken)}/${filePath}`);
+  const ct = (fileRes.headers.get('content-type') || '').toLowerCase();
+  if (!fileRes.ok || ct.includes('text/html') || ct.includes('application/json')) {
+    throw new Error(`Telegram file download failed (HTTP ${fileRes.status}).`);
+  }
+  const buf = Buffer.from(await fileRes.arrayBuffer());
+  if (buf.length === 0) throw new Error('Telegram returned an empty file.');
+  if (expectPdf && !hasPdfSignature(buf)) {
+    throw new Error('Telegram file response is not a valid %PDF- document.');
+  }
+  return buf;
+}
+
+async function trashGoogleDriveFiles(fileIds: Array<string | null | undefined>) {
+  const scriptUrl = getValidatedDriveScriptUrl();
+  if (!scriptUrl) return;
+  const uniqueIds = [...new Set(fileIds.map((id) => String(id || '').trim()).filter(Boolean))];
+  for (const fileId of uniqueIds) {
+    try {
+      const target = new URL(scriptUrl.toString());
+      target.searchParams.set('action', 'delete');
+      target.searchParams.set('fileId', fileId);
+      await fetch(target.toString(), { method: 'GET', redirect: 'follow' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`Google Drive trash skipped (${msg})`);
+    }
+  }
+}
+
+function isRecordExpired(row: any, nowMs = Date.now()): boolean {
+  if (!row) return false;
+  if (Number.isFinite(Number(row.expiresAt)) && Number(row.expiresAt) > 0) {
+    return nowMs > Number(row.expiresAt);
+  }
+  const createdMs = row.createdAt ? Date.parse(String(row.createdAt).replace(' ', 'T') + 'Z') : NaN;
+  if (Number.isFinite(createdMs)) {
+    return nowMs - createdMs > FILE_TTL_MS;
+  }
+  return false;
+}
+
+function deleteRecordByKindAndId(kind: string, id: string | number) {
+  let row: any = null;
+  if (kind === 'resource') {
+    row = store.resources.get(Number(id));
+    store.resources.delete(Number(id));
+  } else if (kind === 'material') {
+    row = store.materials.get(Number(id));
+    store.materials.delete(Number(id));
+  } else if (kind === 'report') {
+    row = store.reports.get(Number(id));
+    store.reports.delete(Number(id));
+  } else if (kind === 'finance') {
+    row = store.financeTransactions.get(String(id));
+    store.financeTransactions.delete(String(id));
+  }
+  if (row?.uploadId) {
+    const stage = store.uploads.get(row.uploadId);
+    if (stage) {
+      stage.cancelled = true;
+      store.uploads.delete(row.uploadId);
+    }
+  }
+  const sk = row?.storageKey || row?.receiptStorageKey;
+  if (sk) store.storedFiles.delete(sk);
+}
+
+function purgeExpiredServerRecords() {
+  const nowMs = Date.now();
+  for (const [kind, collection] of [
+    ['resource', store.resources] as const,
+    ['material', store.materials] as const,
+    ['report', store.reports] as const,
+  ]) {
+    for (const [id, row] of collection.entries()) {
+      if (isRecordExpired(row, nowMs)) {
+        const driveIds = Array.isArray(row.googleDriveFileIds)
+          ? row.googleDriveFileIds
+          : extractDriveFileIdFromRecord(row)
+          ? [extractDriveFileIdFromRecord(row)]
+          : [];
+        if (driveIds.length > 0) void trashGoogleDriveFiles(driveIds);
+        deleteRecordByKindAndId(kind, id);
+      }
+    }
+  }
+}
+
+let lastDriveSyncAt = 0;
+async function syncDeletedDriveRecords(force = false) {
+  purgeExpiredServerRecords();
+  const scriptUrl = getValidatedDriveScriptUrl();
+  if (!scriptUrl) return;
+  const nowMs = Date.now();
+  if (!force && nowMs - lastDriveSyncAt < 20_000) return;
+  lastDriveSyncAt = nowMs;
+
+  const tracked: Array<{ kind: 'resource' | 'material' | 'report'; id: number; fileId: string }> = [];
+  for (const [kind, collection] of [
+    ['resource', store.resources] as const,
+    ['material', store.materials] as const,
+    ['report', store.reports] as const,
+  ]) {
+    for (const [id, row] of collection.entries()) {
+      const fid =
+        (Array.isArray(row.googleDriveFileIds) ? row.googleDriveFileIds.find((x: unknown) => typeof x === 'string' && x.trim()) : '') ||
+        extractDriveFileIdFromRecord(row);
+      if (fid) tracked.push({ kind, id, fileId: String(fid).trim() });
+    }
+  }
+  if (tracked.length === 0) return;
+
+  const uniqueIds = [...new Set(tracked.map((t) => t.fileId))];
+  for (let i = 0; i < uniqueIds.length; i += 60) {
+    const batch = uniqueIds.slice(i, i + 60);
+    try {
+      const target = new URL(scriptUrl.toString());
+      target.searchParams.set('action', 'check');
+      target.searchParams.set('fileIds', batch.join(','));
+      const res = await fetch(target.toString(), { redirect: 'follow', signal: AbortSignal.timeout(15_000) });
+      if (!res.ok) continue;
+      const data: any = await res.json().catch(() => null);
+      const statuses = data?.statuses || data?.results;
+      if (!statuses || typeof statuses !== 'object') continue;
+      for (const item of tracked) {
+        const st = statuses[item.fileId];
+        if (st && (st.exists === false || st.trashed === true)) {
+          deleteRecordByKindAndId(item.kind, item.id);
+        }
+      }
+    } catch {
+      // Ignore transient check errors
+    }
+  }
+}
+
+function makeTraceId(): string {
+  return 'tr_' + crypto.randomUUID().replace(/-/g, '').slice(0, 14);
+}
+
+function buildFaultEnvelope(traceId: string, stage: string, targetNode: string, message: string) {
+  return { error: message, traceId, stage, targetNode };
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function applyPepperToPassword(password: string, usePepper: boolean): Buffer {
+  const raw = String(password || '');
+  const rawBuf = Buffer.from(raw, 'utf8');
+  if (rawBuf.length > MAX_PASSWORD_UTF8_BYTES) {
+    throw new Error('የይለፍ ቃሉ ከ512 ባይት መብለጥ አይችልም።');
+  }
+  const pepper = String(process.env.PASSWORD_PEPPER || '').trim();
+  if (!usePepper || !pepper) return rawBuf;
+  return crypto.createHmac('sha256', pepper).update(rawBuf).digest();
+}
+
+function hashPassword(password: string, saltBytes: Uint8Array, usePepper = Boolean(process.env.PASSWORD_PEPPER)): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let keyMaterial: Buffer;
+    try {
+      keyMaterial = applyPepperToPassword(password, usePepper);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    crypto.pbkdf2(keyMaterial, saltBytes, PBKDF2_ITERATIONS, 32, 'sha256', (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey.toString('hex'));
+    });
+  });
+}
+
+async function verifyPassword(user: any, password: string): Promise<boolean> {
+  if (Buffer.byteLength(String(password || ''), 'utf8') > MAX_PASSWORD_UTF8_BYTES) return false;
+  if (user.passwordHash && user.passwordSalt) {
+    const usePepper = Boolean(user.peppered && process.env.PASSWORD_PEPPER);
+    const derived = await hashPassword(password, new Uint8Array(user.passwordSalt), usePepper);
+    return constantTimeHexEqual(derived, String(user.passwordHash));
+  }
+  return constantTimeHexEqual(String(user.password || ''), String(password || ''));
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function safeUser(u: any) {
+  if (!u) return null;
+  const { password: _p, passwordHash: _ph, passwordSalt: _ps, peppered: _pep, ...rest } = u;
+  return {
+    ...rest,
+    email: rest.email || null,
+    status: rest.status || 'ACTIVE',
+    mustChangePassword: Boolean(rest.mustChangePassword),
+    tokenVersion: Number(rest.tokenVersion || 1),
+    subDeptId: rest.subDeptId || null,
+  };
+}
+
+const sortNewest = (a: any, b: any) =>
+  String(b.createdAt || '').localeCompare(String(a.createdAt || '')) || Number(b.id) - Number(a.id);
+
+const sortName = (a: any, b: any) => String(a.fullName || '').localeCompare(String(b.fullName || ''));
+
+interface TelegramPartRecord {
+  partIndex: number;
+  partLabel: string;
+  partFilename: string;
+  telegramFileId: string | null;
+}
+
+// ---------- In-Memory Store (Mocked Database Layer) ----------
+interface UploadStage {
+  uploadId: string;
+  userId: number;
+  originalName: string;
+  mimeType: string;
+  fileSize: number;
+  totalChunks: number;
+  chunks: Map<number, Buffer | null>;
+  googleDriveFileIds: Map<number, string | null>;
+  expectedDriveChunks?: number;
+  telegramFileIds: Map<number, string | null>;
+  telegramParts?: TelegramPartRecord[];
+  telegramPartBuffers?: Map<number, Buffer>;
+  storageKey?: string;
+  finalized: boolean;
+  cancelled?: boolean;
+  createdAt: number;
+}
+
+const seq: Record<string, number> = {
+  users: 0,
+  resources: 0,
+  exams: 0,
+  attendance: 0,
+  reports: 0,
+  directives: 0,
+  materials: 0,
+  messages: 0,
+  sub_departments: 0,
+  registration_requests: 0,
+  teacher_assignments: 0,
+  student_transfers: 0,
+};
+
+function nextId(table: string): number {
+  seq[table] = (seq[table] || 0) + 1;
+  return seq[table];
+}
+
+function defaultSystemSettings() {
+  return {
+    ethiopian_calendar: true,
+    absence_alerts: true,
+    telegram_bridge_notifications: false,
+    registration_approval_queue: true,
+    universal_exports: true,
+    updatedAt: now(),
+    updatedBy: 'system',
+  };
+}
+
+function defaultDeptPermission(deptId: string) {
+  const isChoir = deptId === 'choir';
+  return {
+    deptId,
+    allowPdf: true,
+    allowExcel: true,
+    allowDoc: true,
+    allowPpt: true,
+    allowVideo: isChoir,
+    allowAudio: isChoir,
+    allowTelegram: true,
+    allowGdriveTemp: true,
+    updatedAt: now(),
+  };
+}
+
+const store = {
+  users: new Map<number, any>(),
+  sessions: new Map<string, { id: string; token: string; userId: number; tokenVersion: number; createdAt: string }>(),
+  departments: new Map<string, any>(),
+  subDepartments: new Map<string, any>(),
+  deptPermissions: new Map<string, any>(),
+  registrationRequests: new Map<number, any>(),
+  teacherAssignments: new Map<number, any>(),
+  studentTransfers: new Map<number, any>(),
+  resources: new Map<number, any>(),
+  exams: new Map<number, any>(),
+  attendance: new Map<number, any>(),
+  reports: new Map<number, any>(),
+  directives: new Map<number, any>(),
+  materials: new Map<number, any>(),
+  messages: new Map<number, any>(),
+  uploads: new Map<string, UploadStage>(),
+  storedFiles: new Map<
+    string,
+    {
+      buffer: Buffer | null;
+      mimeType: string;
+      fileName: string;
+      googleDriveFileIds: Array<string | null>;
+      expectedDriveChunks?: number;
+      telegramFileIds: Array<string | null>;
+      telegramParts?: TelegramPartRecord[];
+      telegramPartBuffers?: Map<number, Buffer>;
+    }
+  >(),
+  financeAccounts: new Map<string, any>(),
+  financeCategories: new Map<string, any>(),
+  financeTransactions: new Map<string, any>(),
+  memberContributions: new Map<string, any>(),
+  passwordResetOtps: new Map<
+    string,
+    { id: string; userId: number; email: string; otpHash: string; expiresAt: number; attempts: number; usedAt: number | null; createdAt: number }
+  >(),
+  otpRateLimits: new Map<string, { count: number; expiresAt: number }>(),
+  auditLogs: [] as any[],
+  healthLogs: [] as any[],
+  systemSettings: defaultSystemSettings(),
+  telegramConfig: {
+    driveScriptUrl: '',
+    botToken: '',
+    chatId: '',
+    folderId: '',
+    autoRelayOnDriveUpload: true,
+    botUsername: null as string | null,
+    updatedAt: null as string | null,
+    updatedBy: null as string | null,
+  },
+  otpConfig: {
+    resendApiKey: '',
+    resendFromEmail: '',
+    gasOtpUrl: '',
+    gasHmacSecret: '',
+  },
+};
+
+function getDeptPermission(deptId: string) {
+  const existing = store.deptPermissions.get(deptId);
+  if (existing) return existing;
+  const dept = store.departments.get(deptId);
+  const def = defaultDeptPermission(deptId);
+  if (dept && dept.allowsMedia) {
+    def.allowVideo = true;
+    def.allowAudio = true;
+  }
+  return def;
+}
+
+function recordAuditLog(actor: any, action: string, entityType: string | null, entityId: string | number | null, details: any = '', traceId: string | null = null) {
+  store.auditLogs.unshift({
+    id: crypto.randomUUID().replace(/-/g, ''),
+    actor_id: actor?.id != null ? String(actor.id) : null,
+    actor_name: actor?.fullName || actor?.username || 'System',
+    actor_role: actor?.role || 'system',
+    action: String(action),
+    entity_type: entityType ? String(entityType) : null,
+    entity_id: entityId != null ? String(entityId) : null,
+    details: typeof details === 'string' ? details.slice(0, 1500) : JSON.stringify(details).slice(0, 1500),
+    trace_id: traceId,
+    created_at: now(),
+  });
+  if (store.auditLogs.length > 500) store.auditLogs.length = 500;
+}
+
+function logHealthEvent(params: { traceId?: string; stage: string; targetNode: string; message: string; details?: string; statusCode?: number }) {
+  store.healthLogs.unshift({
+    id: crypto.randomUUID().replace(/-/g, ''),
+    trace_id: String(params.traceId || makeTraceId()),
+    stage: String(params.stage || 'CLOUDFLARE_EDGE'),
+    target_node: String(params.targetNode || 'server'),
+    message: String(params.message || 'Unknown failure').slice(0, 500),
+    details: String(params.details || '').slice(0, 1000),
+    status_code: Number(params.statusCode || 500),
+    created_at: Date.now(),
+  });
+  if (store.healthLogs.length > 300) store.healthLogs.length = 300;
+}
+
+async function seedDatabase() {
+  if (store.users.size > 0) return;
+
+  const initialDepts: Array<[string, string, string, boolean]> = [
+    ['education', 'ትምህርት ክፍል', 'የትምህርት ካሪኩለም፣ የመጽሐፍ ቅዱስና የቤተ ክርስቲያን ታሪክ ትምህርቶች አስተባባሪ', false],
+    ['choir', 'መዝሙር ክፍል', 'የመዝሙር ልምምድ፣ የበገናና የከበሮ አገልግሎት (PDF፣ ኦዲዮ እና ቪዲዮ ግብአቶች)', true],
+    ['property', 'ንብረት ክፍል', 'የሰንበት ትምህርት ቤቱ ንብረቶች፣ መጻሕፍትና ቁሳቁስ አስተዳደር', false],
+    ['charity', 'በጎ አድራጎት ክፍል', 'የድጋፍ፣ የጉብኝት እና የበጎ አድራጎት አገልግሎት ማስተባበሪያ', false],
+    ['member_admin', 'አባላት አስተዳደር ክፍል', 'የአባላት መረጃ፣ ስነ-ምግባርና ለሁሉም ክፍሎች መልእክት ማስተላለፊያ', false],
+  ];
+
+  for (const [id, label, description, allowsMedia] of initialDepts) {
+    store.departments.set(id, { id, label, description, allowsMedia, createdAt: now() });
+    store.deptPermissions.set(id, defaultDeptPermission(id));
+  }
+
+  store.financeAccounts.set('acc_cash', { id: 'acc_cash', name: 'የሰንበት ካዝና (Cash)', accountType: 'cash', currentBalanceCents: 0, isActive: true, createdAt: now() });
+  store.financeAccounts.set('acc_bank', { id: 'acc_bank', name: 'የባንክ ሂሳብ (Bank)', accountType: 'bank', currentBalanceCents: 0, isActive: true, createdAt: now() });
+  const initialCats: Array<[string, string, 'income' | 'expense', string | null]> = [
+    ['cat_monthly', 'ወርሃዊ መዋጮ (Monthly Dues)', 'income', 'member_admin'],
+    ['cat_donation', 'ልዩ ስጦታ / በጎ አድራጎት', 'income', 'charity'],
+    ['cat_event', 'የበዓልና መርሐ ግብር ገቢ', 'income', null],
+    ['cat_materials', 'የትምህርትና ንብረት ወጪ', 'expense', 'property'],
+    ['cat_choir', 'የመዝሙር ክፍል ወጪ', 'expense', 'choir'],
+    ['cat_other', 'አጠቃላይ ገቢ/ወጪ', 'expense', null],
+  ];
+  for (const [id, name, txType, deptId] of initialCats) {
+    store.financeCategories.set(id, { id, name, txType, deptId, createdAt: now() });
+  }
+
+  const salt = crypto.randomBytes(16);
+  const peppered = Boolean(process.env.PASSWORD_PEPPER);
+  const hash = await hashPassword('admin123', salt, peppered);
+  store.users.set(1, {
+    id: 1,
+    username: 'admin',
+    email: 'admin@senbet.local',
+    passwordHash: hash,
+    passwordSalt: Array.from(salt),
+    peppered,
+    fullName: 'SENBET Administrator',
+    role: 'head',
+    status: 'ACTIVE',
+    mustChangePassword: false,
+    tokenVersion: 1,
+    age: 32,
+    educationLevel: 'ዲግሪ',
+    assignedGrade: null,
+    department: null,
+    subDeptId: null,
+    subject: null,
+    phone: null,
+    createdAt: now(),
+  });
+  seq.users = 1;
+}
+
+function makeToken(user: any): string {
+  const token = crypto.randomBytes(24).toString('hex');
+  store.sessions.set(token, { id: token, token, userId: user.id, tokenVersion: Number(user.tokenVersion || 1), createdAt: now() });
+  return token;
+}
+
+function invalidateUserSessions(userId: number) {
+  for (const [token, s] of store.sessions.entries()) {
+    if (s.userId === userId) store.sessions.delete(token);
+  }
+}
+
+function publicFileRecord(row: any, kind: 'resource' | 'material' | 'report') {
+  const {
+    storageKey: _sk,
+    storageChunks: _sc,
+    googleDriveFileId: _gdf,
+    googleDriveFileIds: _gdfs,
+    telegramFileId: _tf,
+    telegramFileIds: _tfs,
+    telegramParts,
+    ...safe
+  } = row;
+  const download = `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}`;
+  if (kind === 'report') return { ...safe, pdfUrl: row.pdfName ? download : null };
+  const safeTelegramParts =
+    Array.isArray(telegramParts) && telegramParts.length > 0
+      ? telegramParts
+          .slice()
+          .sort((a: any, b: any) => Number(a.partIndex) - Number(b.partIndex))
+          .map((p: any) => ({
+            partIndex: Number(p.partIndex),
+            partLabel: String(p.partLabel || p.partFilename || `Part ${Number(p.partIndex) + 1}`),
+            partFilename: preserveFileName(p.partFilename || row.fileName),
+            previewUrl: `/api/files/preview?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}&tgPart=${encodeURIComponent(p.partIndex)}`,
+            downloadUrl: `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}&tgPart=${encodeURIComponent(p.partIndex)}`,
+          }))
+      : undefined;
+  return { ...safe, fileUrl: download, ...(safeTelegramParts ? { telegramParts: safeTelegramParts } : {}) };
+}
+
+function getTelegramConfig() {
+  const adminScriptUrl = String(store.telegramConfig.driveScriptUrl || '').trim();
+  const envScriptUrl = String(process.env.GOOGLE_DRIVE_SCRIPT_URL || '').trim();
+  const driveScriptUrl = adminScriptUrl || envScriptUrl;
+  const driveScriptSource: 'admin' | 'env' | 'none' =
+    adminScriptUrl ? 'admin' : envScriptUrl ? 'env' : 'none';
+  const adminToken = String(store.telegramConfig.botToken || '').trim();
+  const adminChatId = String(store.telegramConfig.chatId || '').trim();
+  const envToken = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const envChatId = String(process.env.TELEGRAM_STORAGE_CHAT_ID || '').trim();
+  const botToken = adminToken || envToken;
+  const chatId = adminChatId || envChatId;
+  const folderId = String(store.telegramConfig.folderId || process.env.GOOGLE_DRIVE_FOLDER_ID || '').trim();
+  const source: 'admin' | 'env' | 'none' =
+    adminToken && adminChatId ? 'admin' : envToken && envChatId ? 'env' : 'none';
+  return {
+    driveScriptUrl,
+    driveScriptSource,
+    botToken,
+    chatId,
+    folderId,
+    autoRelayOnDriveUpload: store.telegramConfig.autoRelayOnDriveUpload !== false,
+    botUsername: store.telegramConfig.botUsername,
+    updatedAt: store.telegramConfig.updatedAt,
+    updatedBy: store.telegramConfig.updatedBy,
+    source,
+  };
+}
+
+function getOtpEmailConfig() {
+  return {
+    resendApiKey: String(store.otpConfig.resendApiKey || process.env.RESEND_API_KEY || '').trim(),
+    resendFromEmail: String(store.otpConfig.resendFromEmail || process.env.RESEND_FROM_EMAIL || process.env.OTP_FROM_EMAIL || 'SENBET Portal <onboarding@resend.dev>').trim(),
+    gasOtpUrl: String(store.otpConfig.gasOtpUrl || process.env.GAS_OTP_URL || '').trim(),
+    gasHmacSecret: String(store.otpConfig.gasHmacSecret || process.env.GAS_HMAC_SECRET || '').trim(),
+  };
+}
+
+function maskBotToken(token: string): string {
+  const t = String(token || '').trim();
+  if (!t) return '';
+  if (t.length <= 10) return '****';
+  return `${t.slice(0, 5)}...${t.slice(-4)}`;
+}
+
+function isTelegramConfigured(): boolean {
+  const cfg = getTelegramConfig();
+  return Boolean(cfg.botToken && cfg.chatId);
+}
+
+async function verifyTelegramBotAndChat(botToken: string, chatId: string): Promise<{ ok: boolean; botUsername: string | null; chatTitle?: string | null; error?: string }> {
+  try {
+    const meRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/getMe`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    const meData: any = await meRes.json().catch(() => null);
+    if (!meRes.ok || !meData?.ok) {
+      return { ok: false, botUsername: null, error: meData?.description || `Telegram Bot verification failed (HTTP ${meRes.status})` };
+    }
+    const botUsername = meData?.result?.username || null;
+    const chatRes = await fetch(
+      `https://api.telegram.org/bot${encodeURIComponent(botToken)}/getChat?chat_id=${encodeURIComponent(chatId)}`,
+      { signal: AbortSignal.timeout(10_000) }
+    );
+    const chatData: any = await chatRes.json().catch(() => null);
+    if (!chatRes.ok || !chatData?.ok) {
+      return {
+        ok: false,
+        botUsername,
+        error: chatData?.description || `Telegram Chat ID (${chatId}) verification failed (HTTP ${chatRes.status})`,
+      };
+    }
+    return {
+      ok: true,
+      botUsername,
+      chatTitle: chatData?.result?.title || chatData?.result?.username || null,
+    };
+  } catch (err: any) {
+    return { ok: false, botUsername: null, error: String(err?.message || err || 'Telegram network error') };
+  }
+}
+
+async function callDriveAppsScriptAction(action: string, payload: Record<string, any>): Promise<any> {
+  const scriptUrl = getValidatedDriveScriptUrl();
+  if (!scriptUrl) {
+    throw new Error('Google Drive Apps Script URL is not configured.');
+  }
+  const target = new URL(scriptUrl.toString());
+  target.searchParams.set('action', action);
+  const res = await fetch(target.toString(), {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(signGasPayload({ action, ...payload })),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(90_000),
+  });
+  const raw = await res.text();
+  let parsed: any = null;
+  try {
+    parsed = raw ? JSON.parse(raw) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok || !parsed) {
+    throw new Error(`Google Apps Script ${action} failed (HTTP ${res.status})`);
+  }
+  return parsed;
+}
+
+function attachTelegramFileIdToRecords(uploadId: string, chunkIndex: number, tgFileId: string) {
+  const stage = store.uploads.get(uploadId);
+  if (stage) {
+    stage.telegramFileIds.set(chunkIndex, tgFileId);
+    if (stage.storageKey) {
+      const stored = store.storedFiles.get(stage.storageKey);
+      if (stored) stored.telegramFileIds[chunkIndex] = tgFileId;
+    }
+  }
+  for (const collection of [store.resources, store.materials, store.reports]) {
+    for (const row of collection.values()) {
+      if (row.uploadId === uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
+        if (!Array.isArray(row.telegramFileIds)) row.telegramFileIds = [];
+        row.telegramFileIds[chunkIndex] = tgFileId;
+      }
+    }
+  }
+}
+
+function attachGoogleDriveFileIdToRecords(uploadId: string, chunkIndex: number, driveFileId: string) {
+  const stage = store.uploads.get(uploadId);
+  if (stage) {
+    stage.googleDriveFileIds.set(chunkIndex, driveFileId);
+    if (stage.storageKey) {
+      const stored = store.storedFiles.get(stage.storageKey);
+      if (stored) stored.googleDriveFileIds[chunkIndex] = driveFileId;
+    }
+  }
+  for (const collection of [store.resources, store.materials, store.reports]) {
+    for (const row of collection.values()) {
+      if (row.uploadId === uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
+        if (!Array.isArray(row.googleDriveFileIds)) row.googleDriveFileIds = [];
+        row.googleDriveFileIds[chunkIndex] = driveFileId;
+        if (!row.googleDriveFileId && chunkIndex === 0) {
+          row.googleDriveFileId = driveFileId;
+        }
+      }
+    }
+  }
+}
+
+function setExpectedDriveChunksOnRecords(uploadId: string, expectedCount: number) {
+  const stage = store.uploads.get(uploadId);
+  if (stage) {
+    stage.expectedDriveChunks = expectedCount;
+    if (stage.storageKey) {
+      const stored = store.storedFiles.get(stage.storageKey);
+      if (stored) stored.expectedDriveChunks = expectedCount;
+    }
+  }
+  for (const collection of [store.resources, store.materials, store.reports]) {
+    for (const row of collection.values()) {
+      if (row.uploadId === uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
+        row.expectedDriveChunks = expectedCount;
+      }
+    }
+  }
+}
+
+async function buildChunkedTelegramParts(
+  sourceBuffer: Buffer,
+  fileName: string,
+  mimeType: string
+): Promise<{
+  parts: Array<{ partIndex: number; partLabel: string; partFilename: string; mimeType: string; buffer: Buffer }>;
+}> {
+  const safeName = preserveFileName(fileName);
+  const dotIdx = safeName.lastIndexOf('.');
+  const baseName = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
+  const srcExt = dotIdx > 0 ? safeName.slice(dotIdx + 1).toLowerCase() : 'bin';
+  const rType = resourceType(safeName, mimeType);
+
+  if (sourceBuffer.length <= TELEGRAM_CHUNK_BYTES) {
+    return {
+      parts: [
+        {
+          partIndex: 0,
+          partLabel: safeName,
+          partFilename: safeName,
+          mimeType,
+          buffer: sourceBuffer,
+        },
+      ],
+    };
+  }
+
+  // 1. Audio/Video -> clean playable < 14.5 MB segments via ffmpeg
+  if ((rType === 'audio' || rType === 'video') && (await checkFfmpegAvailable())) {
+    const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'senbet-tg-'));
+    try {
+      const inputPath = path.join(workDir, `input.${srcExt || 'mp4'}`);
+      await fs.promises.writeFile(inputPath, sourceBuffer);
+
+      const { stdout: probeOut } = await execFileAsync(
+        'ffprobe',
+        ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', inputPath],
+        { timeout: 15_000 }
+      );
+      const probeData: any = JSON.parse(probeOut || '{}');
+      const totalDurSec = Math.max(1, Number(probeData?.format?.duration || 0));
+      const hasVideoStream = Array.isArray(probeData?.streams)
+        ? probeData.streams.some((s: any) => s.codec_type === 'video')
+        : rType === 'video';
+      const outExt = hasVideoStream ? 'mp4' : srcExt === 'mp3' ? 'mp3' : 'm4a';
+      const outMime = hasVideoStream ? 'video/mp4' : outExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+
+      const readSegments = async (patternPrefix: string) => {
+        const files = (await fs.promises.readdir(workDir))
+          .filter((f) => f.startsWith(patternPrefix))
+          .sort();
+        const list: Array<{ path: string; size: number; durSec: number }> = [];
+        for (const f of files) {
+          const fp = path.join(workDir, f);
+          const st = await fs.promises.stat(fp);
+          let segDur = 0;
+          try {
+            const { stdout: dOut } = await execFileAsync(
+              'ffprobe',
+              ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', fp],
+              { timeout: 10_000 }
+            );
+            segDur = Number(String(dOut || '').trim()) || 0;
+          } catch {
+            segDur = 0;
+          }
+          list.push({ path: fp, size: st.size, durSec: segDur });
+        }
+        return list;
+      };
+
+      let segTimeSec = Math.max(4, Math.min(300, Math.floor((totalDurSec * 10_500_000) / Math.max(1, sourceBuffer.length))));
+      let segments: Array<{ path: string; size: number; durSec: number }> = [];
+
+      if (hasVideoStream) {
+        const copyPrefix = 'copy_';
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-v',
+              'error',
+              '-i',
+              inputPath,
+              '-c',
+              'copy',
+              '-f',
+              'segment',
+              '-segment_time',
+              String(segTimeSec),
+              '-reset_timestamps',
+              '1',
+              '-movflags',
+              '+faststart',
+              path.join(workDir, `${copyPrefix}%03d.mp4`),
+            ],
+            { timeout: 60_000 }
+          );
+          segments = await readSegments(copyPrefix);
+        } catch {
+          segments = [];
+        }
+
+        if (segments.length === 0 || segments.some((s) => s.size <= 0 || s.size > TELEGRAM_CHUNK_BYTES)) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const encPrefix = `enc${attempt}_`;
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-y',
+                '-v',
+                'error',
+                '-i',
+                inputPath,
+                '-c:v',
+                'libx264',
+                '-preset',
+                'veryfast',
+                '-crf',
+                attempt === 0 ? '23' : '27',
+                '-pix_fmt',
+                'yuv420p',
+                '-g',
+                '48',
+                '-keyint_min',
+                '48',
+                '-sc_threshold',
+                '0',
+                '-force_key_frames',
+                'expr:gte(t,n_forced*2)',
+                '-c:a',
+                'aac',
+                '-b:a',
+                '128k',
+                '-f',
+                'segment',
+                '-segment_time',
+                String(segTimeSec),
+                '-reset_timestamps',
+                '1',
+                '-movflags',
+                '+faststart',
+                path.join(workDir, `${encPrefix}%03d.mp4`),
+              ],
+              { timeout: 240_000 }
+            );
+            segments = await readSegments(encPrefix);
+            const maxSegSize = Math.max(0, ...segments.map((s) => s.size));
+            if (segments.length > 0 && maxSegSize <= TELEGRAM_CHUNK_BYTES && segments.every((s) => s.size > 0)) {
+              break;
+            }
+            if (maxSegSize > TELEGRAM_CHUNK_BYTES) {
+              segTimeSec = Math.max(2, Math.floor((segTimeSec * 10_000_000) / maxSegSize));
+            }
+          }
+        }
+      } else {
+        const audioPrefix = 'aud_';
+        const audioArgs =
+          outExt === 'mp3'
+            ? ['-c:a', 'libmp3lame', '-b:a', '192k']
+            : ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'];
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-v',
+            'error',
+            '-i',
+            inputPath,
+            '-vn',
+            ...audioArgs,
+            '-f',
+            'segment',
+            '-segment_time',
+            String(segTimeSec),
+            '-reset_timestamps',
+            '1',
+            path.join(workDir, `${audioPrefix}%03d.${outExt}`),
+          ],
+          { timeout: 180_000 }
+        );
+        segments = await readSegments(audioPrefix);
+      }
+
+      if (segments.length > 0 && segments.every((s) => s.size > 0 && s.size <= TELEGRAM_CHUNK_BYTES)) {
+        let elapsed = 0;
+        const out: Array<{ partIndex: number; partLabel: string; partFilename: string; mimeType: string; buffer: Buffer }> = [];
+        for (let idx = 0; idx < segments.length; idx++) {
+          const seg = segments[idx];
+          const segBuf = await fs.promises.readFile(seg.path);
+          const startSec = elapsed;
+          const endSec = elapsed + Math.max(0.5, seg.durSec || totalDurSec / segments.length);
+          elapsed = endSec;
+          out.push({
+            partIndex: idx,
+            partLabel: `${formatServerTimeLabel(startSec)} – ${formatServerTimeLabel(endSec)}`,
+            partFilename: `${baseName}_${formatServerTimeForFile(startSec)}-${formatServerTimeForFile(endSec)}.${outExt}`,
+            mimeType: outMime,
+            buffer: segBuf,
+          });
+        }
+        return { parts: out };
+      }
+    } catch (err) {
+      console.warn('Server ffmpeg Telegram segmentation failed; falling back to binary chunks:', err);
+    } finally {
+      await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  // 2. PDF -> clean page-range < 14.5 MB PDFs via pdf-lib
+  if (rType === 'pdf' && hasPdfSignature(sourceBuffer)) {
+    try {
+      const srcDoc = await PDFDocument.load(sourceBuffer, { ignoreEncryption: true });
+      const totalPages = srcDoc.getPageCount();
+      if (totalPages > 1) {
+        const out: Array<{ partIndex: number; partLabel: string; partFilename: string; mimeType: string; buffer: Buffer }> = [];
+        let startIdx = 0;
+        let avgPerPage = Math.max(1024, sourceBuffer.length / totalPages);
+        let singlePageTooLarge = false;
+        while (startIdx < totalPages) {
+          const estPages = Math.max(1, Math.floor(14_000_000 / avgPerPage));
+          let bestEnd = Math.min(totalPages - 1, startIdx + estPages - 1);
+          const buildSubset = async (fromIdx: number, toIdx: number) => {
+            const subDoc = await PDFDocument.create();
+            const indices = Array.from({ length: toIdx - fromIdx + 1 }, (_, k) => fromIdx + k);
+            const copied = await subDoc.copyPages(srcDoc, indices);
+            for (const p of copied) subDoc.addPage(p);
+            return Buffer.from(await subDoc.save());
+          };
+          let subset = await buildSubset(startIdx, bestEnd);
+          while (subset.length > TELEGRAM_CHUNK_BYTES && bestEnd > startIdx) {
+            const curPages = bestEnd - startIdx + 1;
+            const actualPerPage = subset.length / curPages;
+            const nextPages = Math.max(1, Math.min(curPages - 1, Math.floor(13_800_000 / actualPerPage)));
+            bestEnd = startIdx + nextPages - 1;
+            subset = await buildSubset(startIdx, bestEnd);
+          }
+          if (subset.length > TELEGRAM_CHUNK_BYTES) {
+            singlePageTooLarge = true;
+            break;
+          }
+          const pagesInPart = bestEnd - startIdx + 1;
+          avgPerPage = Math.max(1024, avgPerPage * 0.35 + (subset.length / pagesInPart) * 0.65);
+          const startPage = startIdx + 1;
+          const endPage = bestEnd + 1;
+          const partIndex = out.length;
+          out.push({
+            partIndex,
+            partLabel: startPage === endPage ? `Page ${startPage}` : `Pages ${startPage}–${endPage}`,
+            partFilename: `${baseName}_Pages_${startPage}-${endPage}.pdf`,
+            mimeType: 'application/pdf',
+            buffer: subset,
+          });
+          startIdx = bestEnd + 1;
+        }
+        if (!singlePageTooLarge && out.length > 0) {
+          return { parts: out };
+        }
+      }
+    } catch (err) {
+      console.warn('PDF Telegram split failed; falling back to binary chunks:', err);
+    }
+  }
+
+  // 3. Generic binary chunks <= 14.5 MB
+  const out: Array<{ partIndex: number; partLabel: string; partFilename: string; mimeType: string; buffer: Buffer }> = [];
+  for (let offset = 0; offset < sourceBuffer.length; offset += TELEGRAM_CHUNK_BYTES) {
+    const end = Math.min(sourceBuffer.length, offset + TELEGRAM_CHUNK_BYTES);
+    const idx = out.length;
+    out.push({
+      partIndex: idx,
+      partLabel: `Part ${idx + 1}`,
+      partFilename: `${safeName}.part-${String(idx + 1).padStart(3, '0')}`,
+      mimeType,
+      buffer: sourceBuffer.subarray(offset, end),
+    });
+  }
+  return { parts: out };
+}
+
+async function mirrorDriveFileToTelegramBackground(params: {
+  uploadId: string;
+  googleDriveFileId: string;
+  fileName: string;
+  mimeType: string;
+}) {
+  const tgCfg = getTelegramConfig();
+  if (!tgCfg.botToken || !tgCfg.chatId || !tgCfg.autoRelayOnDriveUpload) return;
+  const stage = store.uploads.get(params.uploadId);
+  if (stage?.cancelled) return;
+  if (Array.isArray(stage?.telegramParts) && stage.telegramParts.some((p) => Boolean(p?.telegramFileId))) {
+    return;
+  }
+  try {
+    const safeName = preserveFileName(params.fileName);
+    const localChunks: Buffer[] = [];
+    if (stage && stage.chunks.size === stage.totalChunks) {
+      for (let i = 0; i < stage.totalChunks; i++) {
+        const b = stage.chunks.get(i);
+        if (b) localChunks.push(b);
+      }
+    }
+    const localBuf = localChunks.length === stage?.totalChunks && localChunks.length > 0
+      ? Buffer.concat(localChunks)
+      : null;
+
+    // 1. If file <= 20 MiB and Google Apps Script is configured, ask Drive folder script to relay directly to Telegram
+    if (
+      params.googleDriveFileId &&
+      getValidatedDriveScriptUrl() &&
+      (!stage?.fileSize || stage.fileSize <= 20 * 1024 * 1024)
+    ) {
+      try {
+        const relay = await callDriveAppsScriptAction('relayToTelegram', {
+          fileId: params.googleDriveFileId,
+          botToken: tgCfg.botToken,
+          chatId: tgCfg.chatId,
+          fileName: safeName,
+        });
+        if (relay?.ok && relay.telegramFileId) {
+          const partRecords: TelegramPartRecord[] = [{
+            partIndex: 0,
+            partLabel: safeName,
+            partFilename: safeName,
+            telegramFileId: String(relay.telegramFileId),
+          }];
+          attachTelegramFileIdToRecords(params.uploadId, 0, String(relay.telegramFileId));
+          if (stage) {
+            stage.telegramParts = partRecords;
+            if (stage.storageKey) {
+              const stored = store.storedFiles.get(stage.storageKey);
+              if (stored) stored.telegramParts = partRecords.slice();
+            }
+          }
+          for (const collection of [store.resources, store.materials, store.reports]) {
+            for (const row of collection.values()) {
+              if (row.uploadId === params.uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
+                row.telegramParts = partRecords.slice();
+                row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+              }
+            }
+          }
+          return;
+        }
+      } catch (gasErr) {
+        console.warn('Apps Script relayToTelegram fallback to server:', gasErr);
+      }
+    }
+
+    // 2. Fetch from Google Drive (or use buffered upload bytes) and send chunked parts to Telegram
+    const buf =
+      localBuf ||
+      (await fetchFromGoogleDrive(
+        params.googleDriveFileId,
+        isPdfMimeOrName(params.fileName, params.mimeType)
+      ));
+    const { parts } = await buildChunkedTelegramParts(buf, params.fileName, params.mimeType);
+    const partRecords: TelegramPartRecord[] = [];
+    for (const part of parts) {
+      if (stage?.cancelled) return;
+      const tgId = await uploadChunkToTelegram(part.buffer, part.partFilename, part.mimeType);
+      if (!tgId) return;
+      attachTelegramFileIdToRecords(params.uploadId, part.partIndex, tgId);
+      partRecords.push({
+        partIndex: part.partIndex,
+        partLabel: part.partLabel,
+        partFilename: part.partFilename,
+        telegramFileId: tgId,
+      });
+    }
+    if (stage) {
+      stage.telegramParts = partRecords;
+      if (stage.storageKey) {
+        const stored = store.storedFiles.get(stage.storageKey);
+        if (stored) stored.telegramParts = partRecords.slice();
+      }
+    }
+    for (const collection of [store.resources, store.materials, store.reports]) {
+      for (const row of collection.values()) {
+        if (row.uploadId === params.uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
+          row.telegramParts = partRecords.slice();
+          row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Background Drive -> Telegram chunk mirror failed:', err);
+  }
+}
+
+function finalizeToStoredFile(uploadId: string, actorId: number) {
+  const stage = store.uploads.get(uploadId);
+  if (!stage || !stage.finalized || stage.userId !== actorId) return null;
+  if (stage.storageKey && store.storedFiles.has(stage.storageKey)) {
+    const existing = store.storedFiles.get(stage.storageKey)!;
+    return {
+      fileKey: stage.storageKey,
+      uploadId,
+      fileName: existing.fileName,
+      mimeType: existing.mimeType,
+      googleDriveFileIds: existing.googleDriveFileIds,
+      expectedDriveChunks: existing.expectedDriveChunks,
+      telegramFileIds: existing.telegramFileIds,
+      telegramParts: existing.telegramParts,
+    };
+  }
+  const ordered: Buffer[] = [];
+  for (let i = 0; i < stage.totalChunks; i++) {
+    const chunk = stage.chunks.get(i) ?? null;
+    if (chunk) ordered.push(chunk);
+  }
+  const googleDriveFileIds = Array.from(stage.googleDriveFileIds.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map((entry) => entry[1])
+    .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+  const telegramFileIds = Array.from(stage.telegramFileIds.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map((entry) => entry[1])
+    .filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+  if (Array.isArray(stage.telegramParts) && stage.telegramParts.length > 0) {
+    for (let i = 0; i < stage.telegramParts.length; i++) {
+      const partTgId = stage.telegramParts[i]?.telegramFileId ?? stage.telegramFileIds.get(i) ?? null;
+      if (partTgId) telegramFileIds[i] = partTgId;
+    }
+  }
+  const buffer = ordered.length === stage.totalChunks ? Buffer.concat(ordered) : null;
+  if (!buffer && googleDriveFileIds.length === 0 && telegramFileIds.length === 0) {
+    return null;
+  }
+  const fileKey = `file_${crypto.randomUUID()}`;
+  const name = preserveFileName(stage.originalName);
+  const mime = stage.mimeType || mimeFor(name);
+  stage.storageKey = fileKey;
+  store.storedFiles.set(fileKey, {
+    buffer,
+    mimeType: mime,
+    fileName: name,
+    googleDriveFileIds,
+    expectedDriveChunks: stage.expectedDriveChunks ?? (googleDriveFileIds.length > 0 ? googleDriveFileIds.length : undefined),
+    telegramFileIds,
+    telegramParts: stage.telegramParts ? stage.telegramParts.slice() : undefined,
+    telegramPartBuffers: stage.telegramPartBuffers ? new Map(stage.telegramPartBuffers) : undefined,
+  });
+  return {
+    fileKey,
+    uploadId,
+    fileName: name,
+    mimeType: mime,
+    googleDriveFileIds,
+    expectedDriveChunks: stage.expectedDriveChunks ?? (googleDriveFileIds.length > 0 ? googleDriveFileIds.length : undefined),
+    telegramFileIds,
+    telegramParts: stage.telegramParts ? stage.telegramParts.slice() : undefined,
+  };
+}
+
+// ---------- Express App ----------
+const app = express();
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: UPLOAD_CHUNK_SIZE + 1024 * 1024 },
+});
+
+interface AuthedRequest extends Request {
+  actor?: any;
+  authToken?: string;
+}
+
+function asyncHandler(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<any>
+) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'እባክዎ መጀመሪያ ወደ ስርዓቱ ይግቡ።' });
+    return;
+  }
+  const session = store.sessions.get(token);
+  const user = session ? store.users.get(session.userId) : null;
+  if (!user) {
+    res.status(401).json({ error: 'የመግቢያ ጊዜዎ አብቅቷል፤ እባክዎ እንደገና ይግቡ።' });
+    return;
+  }
+  if (user.status === 'DISABLED') {
+    res.status(403).json({ error: 'ይህ መለያ በአስተዳደር ታግዷል።' });
+    return;
+  }
+  if (session?.tokenVersion && Number(user.tokenVersion || 1) !== Number(session.tokenVersion)) {
+    store.sessions.delete(token);
+    res.status(401).json({ error: 'የይለፍ ቃልዎ ስለተቀየረ እባክዎ እንደገና ይግቡ።' });
+    return;
+  }
+  req.actor = user;
+  req.authToken = token;
+  next();
+}
+
+async function verifyTurnstileToken(token: unknown, remoteIp: string): Promise<boolean> {
+  const secret = String(process.env.TURNSTILE_SECRET_KEY || '').trim();
+  if (!secret) return true;
+  if (!token || typeof token !== 'string') return false;
+  try {
+    const form = new FormData();
+    form.append('secret', secret);
+    form.append('response', token.trim());
+    if (remoteIp) form.append('remoteip', remoteIp);
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const data: any = await res.json().catch(() => null);
+    return Boolean(data?.success);
+  } catch {
+    return false;
+  }
+}
+
+async function sendOtpEmail(params: { to: string; fullName: string; otpCode: string; traceId: string }): Promise<{ ok: boolean; provider?: string; error?: string }> {
+  const otpCfg = getOtpEmailConfig();
+  const resendKey = otpCfg.resendApiKey;
+  const fromEmail = otpCfg.resendFromEmail || 'SENBET Portal <onboarding@resend.dev>';
+  const subject = 'የይለፍ ቃል መቀየሪያ ኮድ (SENBET OTP Verification)';
+  const text = `ሰላም ${params.fullName}፣\n\nየሰንበት ትምህርት ቤት መድረክ የይለፍ ቃል መቀየሪያ ባለ 6-አሃዝ ኮድዎ: ${params.otpCode}\n\nይህ ኮድ ከ10 ደቂቃ በኋላ ጊዜው ያልፋል። ይህን ጥያቄ እርስዎ ካላቀረቡ እባክዎ ይህን መልእክት ችላ ይበሉት።`;
+
+  if (resendKey) {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${resendKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [params.to],
+          subject,
+          text,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) return { ok: true, provider: 'Resend' };
+      const errData: any = await res.json().catch(() => null);
+      logHealthEvent({
+        traceId: params.traceId,
+        stage: 'EMAIL_OTP',
+        targetNode: 'Resend API',
+        message: errData?.message || `HTTP ${res.status}`,
+        statusCode: res.status,
+      });
+    } catch (e: any) {
+      logHealthEvent({
+        traceId: params.traceId,
+        stage: 'EMAIL_OTP',
+        targetNode: 'Resend API',
+        message: String(e?.message || e),
+        statusCode: 502,
+      });
+    }
+  }
+
+  const gasOtpRaw = String(otpCfg.gasOtpUrl || store.telegramConfig.driveScriptUrl || process.env.GOOGLE_DRIVE_SCRIPT_URL || '').trim();
+  if (gasOtpRaw) {
+    try {
+      const parsed = new URL(gasOtpRaw);
+      if (parsed.protocol === 'https:' && (parsed.hostname === 'script.google.com' || parsed.hostname.endsWith('.googleusercontent.com'))) {
+        const res = await fetch(parsed.toString(), {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(signGasPayload({
+            action: 'sendOtp',
+            to: params.to,
+            subject,
+            text,
+            otpCode: params.otpCode,
+            fullName: params.fullName,
+          })),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(20_000),
+        });
+        const data: any = await res.json().catch(() => null);
+        if (res.ok && data?.ok) return { ok: true, provider: 'Gmail MailApp' };
+        logHealthEvent({
+          traceId: params.traceId,
+          stage: 'EMAIL_OTP',
+          targetNode: 'Gmail MailApp',
+          message: String(data?.error || `HTTP ${res.status}`),
+          statusCode: res.status,
+        });
+      }
+    } catch (e: any) {
+      logHealthEvent({
+        traceId: params.traceId,
+        stage: 'EMAIL_OTP',
+        targetNode: 'Gmail MailApp',
+        message: String(e?.message || e),
+        statusCode: 502,
+      });
+    }
+  }
+
+  return {
+    ok: false,
+    error: 'የEmail OTP መላኪያ አልተሳካም፤ በAdmin Settings ውስጥ Google Apps Script URL ወይም Resend API Key ያስገቡ።',
+  };
+}
+
+// Static SEO / Verification assets
+app.get('/favicon.png', (_req, res) => {
+  const pubFav = path.join(__dirname, 'public', 'favicon.png');
+  const distFav = path.join(__dirname, 'dist', 'favicon.png');
+  const favPath = fs.existsSync(pubFav) ? pubFav : distFav;
+  if (fs.existsSync(favPath)) {
+    res.sendFile(favPath);
+  } else {
+    res.status(404).send('Favicon not found.');
+  }
+});
+
+app.get('/og-image.png', (_req, res) => {
+  const ogPath = path.join(__dirname, 'src', 'assets', 'images', 'senbet-og-image.png');
+  if (fs.existsSync(ogPath)) {
+    res.sendFile(ogPath);
+  } else {
+    res.status(404).send('Open Graph image not found.');
+  }
+});
+
+// Public endpoints
+app.get('/api/public/tidb-migration', (_req, res) => {
+  res.json({ database: 'In-Memory Store', complete: true, processedCount: 0 });
+});
+
+app.get('/api/public/overview', asyncHandler(async (_req, res) => {
+  await syncDeletedDriveRecords();
+  const users = Array.from(store.users.values());
+  const resources = Array.from(store.resources.values());
+  res.json({
+    stats: {
+      studentCount: users.filter((x) => x.role === 'student' && x.status !== 'PENDING').length,
+      teacherCount: users.filter((x) => x.role === 'teacher').length,
+      resourceCount: resources.length,
+      memberCount: users.filter((x) => ['dept_head', 'dept_member'].includes(x.role)).length,
+    },
+    settings: store.systemSettings,
+  });
+}));
+
+// Auth endpoints
+app.post('/api/auth/register-student', asyncHandler(async (req, res) => {
+  const body = req.body || {};
+  const ip = String(req.headers['cf-connecting-ip'] || req.ip || 'unknown');
+  if (!(await verifyTurnstileToken(body.turnstileToken || body['cf-turnstile-response'], ip))) {
+    res.status(403).json({ error: 'እባክዎ የሰውነት ማረጋገጫውን (Turnstile) ያጠናቅቁ።' });
+    return;
+  }
+  const fullName = String(body.fullName || '').trim();
+  const age = Number(body.age);
+  const username = String(body.username || '').trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const password = String(body.password || '');
+
+  if (fullName.split(/\s+/).filter(Boolean).length < 3) {
+    res.status(400).json({ error: 'እባክዎ ሙሉ ስምዎን እስከ አያት (3 ስሞች) ያስገቡ።' });
+    return;
+  }
+  if (!Number.isInteger(age) || age < 5 || age > 100) {
+    res.status(400).json({ error: 'እድሜ ከ5 ዓመት በላይ ትክክለኛ ቁጥር መሆን አለበት።' });
+    return;
+  }
+  if (!String(body.educationLevel || '').trim()) {
+    res.status(400).json({ error: 'እባክዎ አሁን ያሉበትን የትምህርት ደረጃ ያስገቡ።' });
+    return;
+  }
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    res.status(400).json({ error: 'እባክዎ ትክክለኛ የኢሜይል አድራሻ ያስገቡ።' });
+    return;
+  }
+  if (username.length < 3) {
+    res.status(400).json({ error: 'የመግቢያ ስም (Username) ቢያንስ 3 ፊደላት መሆን አለበት።' });
+    return;
+  }
+  if (password.length < 10) {
+    res.status(400).json({ error: 'ለደህንነት ሲባል የይለፍ ቃል ቢያንስ 10 ቁምፊ መሆን አለበት።' });
+    return;
+  }
+  const users = Array.from(store.users.values());
+  if (users.some((u) => u.username === username)) {
+    res.status(409).json({ error: 'ይህ የመግቢያ ስም (Username) አስቀድሞ ተይዟል፤ ሌላ ይምረጡ።' });
+    return;
+  }
+  if (users.some((u) => u.email && String(u.email).toLowerCase() === email)) {
+    res.status(409).json({ error: 'ይህ ኢሜይል አድራሻ አስቀድሞ ተመዝግቧል።' });
+    return;
+  }
+
+  const isPending = Boolean(store.systemSettings.registration_approval_queue);
+  const id = nextId('users');
+  const salt = crypto.randomBytes(16);
+  const peppered = Boolean(process.env.PASSWORD_PEPPER);
+  const calculatedGrade = gradeByAge(age);
+  const user = {
+    id,
+    username,
+    email,
+    passwordHash: await hashPassword(password, salt, peppered),
+    passwordSalt: Array.from(salt),
+    peppered,
+    fullName,
+    role: 'student',
+    status: isPending ? 'PENDING' : 'ACTIVE',
+    mustChangePassword: false,
+    tokenVersion: 1,
+    age,
+    educationLevel: String(body.educationLevel).trim(),
+    assignedGrade: calculatedGrade,
+    department: null,
+    subDeptId: null,
+    subject: null,
+    phone: body.phone ? String(body.phone).trim() : null,
+    createdAt: now(),
+  };
+  store.users.set(id, user);
+
+  if (isPending) {
+    const reqId = nextId('registration_requests');
+    const reqRow = {
+      id: reqId,
+      userId: id,
+      fullName,
+      username,
+      email,
+      age,
+      educationLevel: user.educationLevel,
+      calculatedGrade,
+      division: division(calculatedGrade),
+      phone: user.phone,
+      assignedRegistrarId: null,
+      status: 'PENDING',
+      notes: '',
+      verifiedFullName: true,
+      verifiedGrade: false,
+      verifiedEmail: false,
+      createdAt: now(),
+      updatedAt: now(),
+    };
+    store.registrationRequests.set(reqId, reqRow);
+    recordAuditLog(user, 'STUDENT_REGISTER_PENDING', 'registration_request', reqId, `${fullName} (${email})`);
+    res.status(201).json({
+      pending: true,
+      message: 'ምዝገባዎ በተሳካ ሁኔታ ተመዝግቧል! የአባላት አስተዳደር ክፍል መረጃዎን አረጋግጦ ሲያጸድቀው (ACTIVE) መግባት ይችላሉ።',
+      request: reqRow,
+    });
+    return;
+  }
+
+  const token = makeToken(user);
+  res.status(201).json({ token, user: safeUser(user) });
+}));
+
+app.post('/api/auth/login', asyncHandler(async (req, res) => {
+  const body = req.body || {};
+  if (!body.username || !body.password) {
+    res.status(400).json({ error: 'እባክዎ የመግቢያ ስም እና የይለፍ ቃል ያስገቡ።' });
+    return;
+  }
+  const ident = String(body.username).trim().toLowerCase();
+  const u = Array.from(store.users.values()).find(
+    (x) => String(x.username || '').toLowerCase() === ident || (x.email && String(x.email).toLowerCase() === ident)
+  );
+  if (!u || !(await verifyPassword(u, String(body.password)))) {
+    res.status(401).json({ error: 'የመግቢያ ስም ወይም የይለፍ ቃል ትክክል አይደለም።' });
+    return;
+  }
+  if (u.status === 'PENDING') {
+    res.status(403).json({ error: 'መለያዎ በመጠባበቅ ላይ (PENDING) ነው፤ እባክዎ የአባላት አስተዳደር ክፍል እስኪያጸድቀው ይጠብቁ።' });
+    return;
+  }
+  if (u.status === 'DISABLED') {
+    res.status(403).json({ error: 'ይህ መለያ በአስተዳደር ታግዷል።' });
+    return;
+  }
+  res.json({ token: makeToken(u), user: safeUser(u) });
+}));
+
+app.post('/api/auth/forgot-password', asyncHandler(async (req, res) => {
+  const traceId = makeTraceId();
+  const body = req.body || {};
+  const ip = String(req.headers['cf-connecting-ip'] || req.ip || 'unknown');
+  if (!(await verifyTurnstileToken(body.turnstileToken || body['cf-turnstile-response'], ip))) {
+    res.status(403).json({ error: 'እባክዎ የሰውነት ማረጋገጫውን (Turnstile) ያጠናቅቁ።' });
+    return;
+  }
+  const identifier = String(body.identifier || body.email || body.username || '').trim().toLowerCase();
+  if (!identifier) {
+    res.status(400).json({ error: 'እባክዎ የመግቢያ ስም ወይም ኢሜይል አድራሻ ያስገቡ።' });
+    return;
+  }
+
+  const rateKey = `rl:otp:${ip}:${identifier}`;
+  const existingRl = store.otpRateLimits.get(rateKey);
+  const nowMs = Date.now();
+  const activeCount = existingRl && existingRl.expiresAt > nowMs ? existingRl.count : 0;
+  if (activeCount >= 5) {
+    res.status(429).json({ error: 'በጣም ብዙ የOTP ጥያቄዎች ተልከዋል። እባክዎ ከ15 ደቂቃ በኋላ እንደገና ይሞክሩ።' });
+    return;
+  }
+  store.otpRateLimits.set(rateKey, { count: activeCount + 1, expiresAt: nowMs + 15 * 60 * 1000 });
+
+  const user = Array.from(store.users.values()).find(
+    (u) => (u.email && String(u.email).toLowerCase() === identifier) || String(u.username || '').toLowerCase() === identifier
+  );
+  if (!user || !user.email) {
+    res.status(404).json({ error: 'በዚህ መለያ የተመዘገበ ትክክለኛ የኢሜይል አድራሻ አልተገኘም፤ እባክዎ ዋና ሀላፊን ያነጋግሩ።' });
+    return;
+  }
+
+  const otpCode = String(crypto.randomInt(100000, 1000000));
+  const otpHash = sha256Hex(`${otpCode}:${String(process.env.PASSWORD_PEPPER || 'senbet-otp')}`);
+  const otpId = crypto.randomUUID().replace(/-/g, '');
+  store.passwordResetOtps.set(otpId, {
+    id: otpId,
+    userId: user.id,
+    email: user.email,
+    otpHash,
+    expiresAt: nowMs + 10 * 60 * 1000,
+    attempts: 0,
+    usedAt: null,
+    createdAt: nowMs,
+  });
+
+  const delivery = await sendOtpEmail({ to: user.email, fullName: user.fullName, otpCode, traceId });
+  if (!delivery.ok) {
+    res.status(502).json(buildFaultEnvelope(traceId, 'EMAIL_OTP', 'MailApp/Resend', delivery.error || 'የOTP ኢሜይል መላክ አልተቻለም።'));
+    return;
+  }
+
+  recordAuditLog(user, 'AUTH_OTP_REQUEST', 'user', user.id, `OTP sent via ${delivery.provider}`, traceId);
+  const maskedEmail = String(user.email).replace(/^(.{2})(.*)(@.*)$/, (_, a, b, c) => `${a}${'*'.repeat(Math.min(6, b.length))}${c}`);
+  res.json({ ok: true, maskedEmail, expiresInMinutes: 10, message: `ባለ 6-አሃዝ የማረጋገጫ ኮድ (OTP) ወደ ${maskedEmail} ተልኳል።` });
+}));
+
+app.post('/api/auth/verify-otp-reset', asyncHandler(async (req, res) => {
+  const traceId = makeTraceId();
+  const body = req.body || {};
+  const identifier = String(body.identifier || body.email || body.username || '').trim().toLowerCase();
+  const otp = String(body.otp || '').trim();
+  const newPassword = String(body.newPassword || '');
+  if (!identifier || !/^\d{6}$/.test(otp)) {
+    res.status(400).json({ error: 'እባክዎ ትክክለኛ ባለ 6-አሃዝ ኮድ ያስገቡ።' });
+    return;
+  }
+  if (newPassword.length < 10) {
+    res.status(400).json({ error: 'አዲሱ የይለፍ ቃል ቢያንስ 10 ቁምፊ መሆን አለበት።' });
+    return;
+  }
+
+  const user = Array.from(store.users.values()).find(
+    (u) => (u.email && String(u.email).toLowerCase() === identifier) || String(u.username || '').toLowerCase() === identifier
+  );
+  if (!user) {
+    res.status(404).json({ error: 'ተጠቃሚው አልተገኘም።' });
+    return;
+  }
+
+  const otpRows = Array.from(store.passwordResetOtps.values())
+    .filter((o) => o.userId === user.id && o.usedAt === null)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  const row = otpRows[0];
+  if (!row) {
+    res.status(404).json({ error: 'የOTP ኮድ አልተገኘም ወይም ቀድሞ ጥቅም ላይ ውሏል።' });
+    return;
+  }
+  if (Date.now() > row.expiresAt) {
+    res.status(410).json({ error: 'የOTP ኮዱ የ10 ደቂቃ ጊዜ አልፏል። እባክዎ አዲስ ኮድ ይጠይቁ።' });
+    return;
+  }
+  if (row.attempts >= 5) {
+    res.status(429).json({ error: 'ከ5 ጊዜ በላይ የተሳሳተ ሙከራ ስለተደረገ ይህ ኮድ ተዘግቷል።' });
+    return;
+  }
+
+  const expectedHash = sha256Hex(`${otp}:${String(process.env.PASSWORD_PEPPER || 'senbet-otp')}`);
+  if (!constantTimeHexEqual(expectedHash, row.otpHash)) {
+    row.attempts += 1;
+    store.passwordResetOtps.set(row.id, row);
+    res.status(401).json({ error: 'ያስገቡት የOTP ኮድ ትክክል አይደለም።' });
+    return;
+  }
+
+  row.usedAt = Date.now();
+  store.passwordResetOtps.set(row.id, row);
+
+  const salt = crypto.randomBytes(16);
+  const peppered = Boolean(process.env.PASSWORD_PEPPER);
+  user.passwordHash = await hashPassword(newPassword, salt, peppered);
+  user.passwordSalt = Array.from(salt);
+  user.peppered = peppered;
+  user.mustChangePassword = false;
+  user.tokenVersion = Number(user.tokenVersion || 1) + 1;
+  delete user.password;
+  store.users.set(user.id, user);
+  invalidateUserSessions(user.id);
+  recordAuditLog(user, 'AUTH_PASSWORD_RESET_OTP', 'user', user.id, 'Password reset completed via Email OTP', traceId);
+  res.json({ ok: true, message: 'የይለፍ ቃልዎ በተሳካ ሁኔታ ተቀይሯል! አሁን በአዲሱ የይለፍ ቃል መግባት ይችላሉ።' });
+}));
+
+app.post('/api/auth/change-password', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const traceId = makeTraceId();
+  const actor = req.actor;
+  const body = req.body || {};
+  const cur = String(body.currentPassword || '');
+  const nextPw = String(body.newPassword || '');
+  if (!cur || !nextPw) {
+    res.status(400).json({ error: 'እባክዎ የአሁኑን እና አዲሱን የይለፍ ቃል ያስገቡ።' });
+    return;
+  }
+  if (nextPw.length < 10) {
+    res.status(400).json({ error: 'አዲሱ የይለፍ ቃል ቢያንስ 10 ቁምፊ መሆን አለበት።' });
+    return;
+  }
+  if (!(await verifyPassword(actor, cur))) {
+    res.status(401).json({ error: 'የአሁኑ የይለፍ ቃል ትክክል አይደለም።' });
+    return;
+  }
+
+  const salt = crypto.randomBytes(16);
+  const peppered = Boolean(process.env.PASSWORD_PEPPER);
+  actor.passwordHash = await hashPassword(nextPw, salt, peppered);
+  actor.passwordSalt = Array.from(salt);
+  actor.peppered = peppered;
+  actor.mustChangePassword = false;
+  actor.tokenVersion = Number(actor.tokenVersion || 1) + 1;
+  delete actor.password;
+  store.users.set(actor.id, actor);
+  invalidateUserSessions(actor.id);
+  const newToken = makeToken(actor);
+  recordAuditLog(actor, 'AUTH_PASSWORD_CHANGE', 'user', actor.id, 'Self password change', traceId);
+  res.json({ ok: true, token: newToken, user: safeUser(actor) });
+}));
+
+app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  if (req.authToken) store.sessions.delete(req.authToken);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ user: safeUser(req.actor), settings: store.systemSettings });
+});
+
+// System Settings & Feature Toggles
+app.get('/api/system-settings', requireAuth, (_req, res) => {
+  res.json({ settings: store.systemSettings });
+});
+
+function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የስርዓት ማስተካከያዎችን መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const body = req.body || {};
+  store.systemSettings = {
+    ...store.systemSettings,
+    ...(body.ethiopian_calendar !== undefined ? { ethiopian_calendar: Boolean(body.ethiopian_calendar) } : {}),
+    ...(body.absence_alerts !== undefined ? { absence_alerts: Boolean(body.absence_alerts) } : {}),
+    ...(body.telegram_bridge_notifications !== undefined ? { telegram_bridge_notifications: Boolean(body.telegram_bridge_notifications) } : {}),
+    ...(body.registration_approval_queue !== undefined ? { registration_approval_queue: Boolean(body.registration_approval_queue) } : {}),
+    ...(body.universal_exports !== undefined ? { universal_exports: Boolean(body.universal_exports) } : {}),
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  recordAuditLog(req.actor, 'SYSTEM_SETTINGS_UPDATE', 'system_settings', 'global', store.systemSettings);
+  res.json({ settings: store.systemSettings });
+}
+app.put('/api/system-settings', requireAuth, handleUpdateSystemSettings);
+app.patch('/api/system-settings', requireAuth, handleUpdateSystemSettings);
+
+// Supreme Head Diagnostics & Fault Localization
+async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የስርዓት ጤና መመርመሪያን ለማየት የዋና ሀላፊ ፈቃድ ያስፈልጋል።' });
+    return;
+  }
+  const traceId = makeTraceId();
+  const runProbe = req.method === 'POST' || req.query.probe === '1';
+
+  const shards = [
+    {
+      shardId: 'org01_s1',
+      orgIndex: 1,
+      starterIndex: 1,
+      database: process.env.TIDB_DATABASE || 'senbet_local',
+      usedBytes: JSON.stringify(Array.from(store.users.values())).length + JSON.stringify(Array.from(store.resources.values())).length,
+      maxBytes: SHARD_SOFT_CAP_BYTES,
+      status: 'ACTIVE',
+      latencyMs: 1,
+      error: null as string | null,
+    },
+  ];
+
+  const scriptUrl = getValidatedDriveScriptUrl();
+  const drives: any[] = [];
+  if (scriptUrl) {
+    let status = 'ACTIVE';
+    let limitBytes = 16106127360;
+    let usageBytes = 0;
+    let availableBytes = 15843983360;
+    let mailRemainingQuota = 100;
+    let errorMsg: string | null = null;
+    if (runProbe) {
+      try {
+        const probeRes = await fetch(scriptUrl.toString(), {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(signGasPayload({ action: 'quota' })),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(15_000),
+        });
+        const data: any = await probeRes.json().catch(() => null);
+        if (!probeRes.ok || !data || data.error) throw new Error(data?.error || `HTTP ${probeRes.status}`);
+        limitBytes = Number(data.limitBytes || limitBytes);
+        usageBytes = Number(data.usageBytes || 0);
+        availableBytes = Number(data.availableBytes ?? Math.max(0, limitBytes - usageBytes - 250 * 1024 * 1024));
+        mailRemainingQuota = Number(data.mailRemainingQuota ?? 100);
+        if (availableBytes < 100 * 1024 * 1024) status = 'LOW_SPACE';
+      } catch (e: any) {
+        status = 'ERROR';
+        errorMsg = String(e?.message || e);
+        logHealthEvent({
+          traceId,
+          stage: 'GAS_DRIVE_QUOTA',
+          targetNode: 'D1',
+          message: 'ችግሩ በDrive #1 (D1) ላይ ነው',
+          details: errorMsg,
+          statusCode: 502,
+        });
+      }
+    }
+    drives.push({ driveId: 'D1', label: 'Drive #1', limitBytes, usageBytes, availableBytes, mailRemainingQuota, status, error: errorMsg });
+  }
+
+  const tgCfg = getTelegramConfig();
+  const tgToken = tgCfg.botToken;
+  const tgChatId = tgCfg.chatId;
+  const telegram = {
+    configured: Boolean(tgToken && tgChatId),
+    ok: false,
+    botUsername: tgCfg.botUsername || (null as string | null),
+    error: null as string | null,
+    source: tgCfg.source,
+    chatId: tgChatId || null,
+    autoRelayOnDriveUpload: tgCfg.autoRelayOnDriveUpload,
+  };
+  if (tgToken && runProbe) {
+    try {
+      const tgRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/getMe`, { signal: AbortSignal.timeout(10_000) });
+      const data: any = await tgRes.json().catch(() => null);
+      telegram.ok = Boolean(tgRes.ok && data?.ok);
+      telegram.botUsername = data?.result?.username || null;
+      if (!telegram.ok) telegram.error = data?.description || `HTTP ${tgRes.status}`;
+    } catch (e: any) {
+      telegram.error = String(e?.message || e);
+    }
+  }
+
+  const otpCfg = getOtpEmailConfig();
+  res.json({
+    shards,
+    drives,
+    telegram,
+    resendConfigured: Boolean(otpCfg.resendApiKey),
+    gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || getValidatedDriveScriptUrl()),
+    tidbConfigured: false,
+    healthLogs: store.healthLogs.slice(0, 80),
+    auditLogs: store.auditLogs.slice(0, 80),
+    checkedAt: now(),
+  });
+}
+app.get('/api/admin/diagnostics', requireAuth, asyncHandler(handleAdminDiagnostics));
+app.post('/api/admin/diagnostics', requireAuth, asyncHandler(handleAdminDiagnostics));
+
+function serializeTelegramConfigResponse() {
+  const cfg = getTelegramConfig();
+  const otpCfg = getOtpEmailConfig();
+  return {
+    configured: Boolean(cfg.botToken && cfg.chatId),
+    driveScriptConfigured: Boolean(getValidatedDriveScriptUrl()),
+    driveScriptUrl: cfg.driveScriptSource === 'admin' ? cfg.driveScriptUrl : '',
+    driveScriptSource: cfg.driveScriptSource,
+    botTokenConfigured: Boolean(cfg.botToken),
+    botTokenMask: maskBotToken(cfg.botToken),
+    chatId: cfg.chatId,
+    folderId: cfg.folderId,
+    autoRelayOnDriveUpload: cfg.autoRelayOnDriveUpload,
+    botUsername: cfg.botUsername,
+    source: cfg.source,
+    resendConfigured: Boolean(otpCfg.resendApiKey),
+    resendApiKeyMask: maskBotToken(otpCfg.resendApiKey),
+    resendFromEmail: otpCfg.resendFromEmail,
+    gasOtpUrl: otpCfg.gasOtpUrl,
+    gasHmacSecretConfigured: Boolean(otpCfg.gasHmacSecret),
+    gasHmacSecretMask: maskBotToken(otpCfg.gasHmacSecret),
+    updatedAt: cfg.updatedAt,
+    updatedBy: cfg.updatedBy,
+  };
+}
+
+app.get('/api/admin/telegram-config', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የTelegram ማስተካከያዎችን ማየት የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  res.json({ config: serializeTelegramConfigResponse() });
+});
+
+async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የTelegram እና Drive ማስተካከያዎችን ማስቀመጥ የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const body = req.body || {};
+  const existing = getTelegramConfig();
+  const existingOtp = getOtpEmailConfig();
+  const driveScriptUrl =
+    typeof body.driveScriptUrl === 'string'
+      ? body.driveScriptUrl.trim()
+      : existing.driveScriptSource === 'admin'
+      ? existing.driveScriptUrl
+      : '';
+  const rawToken = typeof body.botToken === 'string' ? body.botToken.trim() : '';
+  const botToken = rawToken || (existing.source === 'admin' ? existing.botToken : '');
+  const chatId =
+    typeof body.chatId === 'string'
+      ? body.chatId.trim()
+      : existing.source === 'admin'
+      ? existing.chatId
+      : '';
+  const folderId = typeof body.folderId === 'string' ? body.folderId.trim() : existing.folderId;
+  const autoRelayOnDriveUpload =
+    body.autoRelayOnDriveUpload !== undefined ? Boolean(body.autoRelayOnDriveUpload) : existing.autoRelayOnDriveUpload;
+  const rawResendKey = typeof body.resendApiKey === 'string' ? body.resendApiKey.trim() : '';
+  const resendApiKey = rawResendKey || existingOtp.resendApiKey;
+  const resendFromEmail =
+    typeof body.resendFromEmail === 'string' ? body.resendFromEmail.trim() : existingOtp.resendFromEmail;
+  const gasOtpUrl = typeof body.gasOtpUrl === 'string' ? body.gasOtpUrl.trim() : existingOtp.gasOtpUrl;
+  const rawHmac = typeof body.gasHmacSecret === 'string' ? body.gasHmacSecret.trim() : '';
+  const gasHmacSecret = rawHmac || existingOtp.gasHmacSecret;
+
+  if (driveScriptUrl && !getValidatedDriveScriptUrl(driveScriptUrl)) {
+    res.status(400).json({ error: 'ትክክለኛ Google Apps Script Web App URL ያስገቡ (https://script.google.com/macros/s/.../exec)።' });
+    return;
+  }
+  if (gasOtpUrl && !getValidatedDriveScriptUrl(gasOtpUrl)) {
+    res.status(400).json({ error: 'ትክክለኛ Dedicated OTP Google Apps Script URL ያስገቡ (https://script.google.com/macros/s/.../exec)።' });
+    return;
+  }
+  if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
+    res.status(400).json({ error: 'የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+  if ((botToken && !chatId) || (!botToken && chatId)) {
+    res.status(400).json({ error: 'Telegram Bot Token እና Telegram Chat ID ሁለቱንም ያስገቡ።' });
+    return;
+  }
+  if (botToken && !/^\d{5,15}:[A-Za-z0-9_-]{20,80}$/.test(botToken)) {
+    res.status(400).json({ error: 'ትክክለኛ Telegram Bot Token ያስገቡ (ለምሳሌ 123456789:AA...)።' });
+    return;
+  }
+  if (chatId && !/^(-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/.test(chatId)) {
+    res.status(400).json({ error: 'ትክክለኛ Telegram Chat ID ያስገቡ (ለምሳሌ -1001234567890 ወይም @channel)።' });
+    return;
+  }
+
+  let botUsername: string | null = null;
+  let chatTitle: string | null = null;
+  if (botToken && chatId) {
+    const check = await verifyTelegramBotAndChat(botToken, chatId);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error || 'የTelegram Bot ወይም Chat ID ማረጋገጫ አልተሳካም።' });
+      return;
+    }
+    botUsername = check.botUsername;
+    chatTitle = check.chatTitle || null;
+  }
+
+  store.telegramConfig = {
+    driveScriptUrl,
+    botToken,
+    chatId,
+    folderId,
+    autoRelayOnDriveUpload,
+    botUsername,
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  store.otpConfig = {
+    resendApiKey,
+    resendFromEmail,
+    gasOtpUrl,
+    gasHmacSecret,
+  };
+
+  let gasSynced = false;
+  let gasError: string | null = null;
+  const activeCfg = getTelegramConfig();
+  if (getValidatedDriveScriptUrl()) {
+    try {
+      const gasRes = await callDriveAppsScriptAction('configureTelegram', {
+        botToken: activeCfg.botToken,
+        chatId: activeCfg.chatId,
+        folderId,
+        autoSyncEnabled: autoRelayOnDriveUpload,
+      });
+      gasSynced = Boolean(gasRes?.ok);
+      if (!gasSynced) gasError = String(gasRes?.error || 'Google Apps Script configureTelegram failed.');
+    } catch (err: any) {
+      gasError = String(err?.message || err);
+    }
+  }
+
+  recordAuditLog(
+    req.actor,
+    'TELEGRAM_CONFIG_UPDATE',
+    'telegram_config',
+    chatId || folderId || 'drive',
+    `Updated Drive/Telegram/OTP config (driveUrl=${Boolean(driveScriptUrl)}, folderId=${folderId || 'default'}, bot=@${botUsername || 'none'}, autoRelay=${autoRelayOnDriveUpload}, gasSynced=${gasSynced})`
+  );
+
+  res.json({
+    ok: true,
+    config: serializeTelegramConfigResponse(),
+    botUsername,
+    chatTitle,
+    gasSynced,
+    gasError,
+  });
+}
+
+app.post('/api/admin/telegram-config', requireAuth, asyncHandler(handleSaveTelegramConfig));
+app.put('/api/admin/telegram-config', requireAuth, asyncHandler(handleSaveTelegramConfig));
+
+app.delete('/api/admin/telegram-config', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (getValidatedDriveScriptUrl()) {
+    await callDriveAppsScriptAction('configureTelegram', { clear: true }).catch(() => null);
+  }
+  store.telegramConfig = {
+    driveScriptUrl: '',
+    botToken: '',
+    chatId: '',
+    folderId: '',
+    autoRelayOnDriveUpload: true,
+    botUsername: null,
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  store.otpConfig = {
+    resendApiKey: '',
+    resendFromEmail: '',
+    gasOtpUrl: '',
+    gasHmacSecret: '',
+  };
+  recordAuditLog(req.actor, 'TELEGRAM_CONFIG_CLEAR', 'telegram_config', 'global', 'Cleared admin Drive/Telegram/OTP config');
+  res.json({ ok: true, config: serializeTelegramConfigResponse() });
+}));
+
+app.post('/api/admin/drive-to-telegram/sync', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የDrive ፋይሎችን ወደ Telegram ማመሳሰል የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const tgCfg = getTelegramConfig();
+  if (!tgCfg.botToken || !tgCfg.chatId) {
+    res.status(400).json({ error: 'መጀመሪያ Telegram Bot Token እና Telegram Chat ID ያስገቡ።' });
+    return;
+  }
+
+  const force = Boolean(req.body?.force);
+  const folderId = typeof req.body?.folderId === 'string' && req.body.folderId.trim()
+    ? req.body.folderId.trim()
+    : tgCfg.folderId;
+  if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
+    res.status(400).json({ error: 'የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+
+  const uploaded: Array<{ source: string; fileName: string; fileId?: string; telegramFileId: string }> = [];
+  const skipped: Array<{ source: string; fileName: string; reason: string }> = [];
+  const failed: Array<{ source: string; fileName: string; error: string }> = [];
+  let driveFolderSync: any = null;
+
+  // 1. Scan Google Drive folder directly via Code.gs when Apps Script URL is configured
+  if (getValidatedDriveScriptUrl()) {
+    try {
+      driveFolderSync = await callDriveAppsScriptAction('syncDriveFolderToTelegram', {
+        botToken: tgCfg.botToken,
+        chatId: tgCfg.chatId,
+        folderId,
+        force,
+        limit: 25,
+      });
+      if (Array.isArray(driveFolderSync?.uploaded)) {
+        for (const item of driveFolderSync.uploaded) {
+          uploaded.push({
+            source: 'google_drive_folder',
+            fileName: String(item.fileName || 'file'),
+            fileId: item.fileId ? String(item.fileId) : undefined,
+            telegramFileId: String(item.telegramFileId || ''),
+          });
+        }
+      }
+      if (Array.isArray(driveFolderSync?.skipped)) {
+        for (const item of driveFolderSync.skipped) {
+          skipped.push({
+            source: 'google_drive_folder',
+            fileName: String(item.fileName || 'file'),
+            reason: String(item.reason || 'skipped'),
+          });
+        }
+      }
+      if (Array.isArray(driveFolderSync?.failed)) {
+        for (const item of driveFolderSync.failed) {
+          failed.push({
+            source: 'google_drive_folder',
+            fileName: String(item.fileName || 'file'),
+            error: String(item.error || 'Sync failed'),
+          });
+        }
+      }
+    } catch (err: any) {
+      failed.push({
+        source: 'google_drive_folder',
+        fileName: folderId || 'Drive Folder',
+        error: String(err?.message || err),
+      });
+    }
+  }
+
+  // 2. Also relay any server-tracked resources/materials/reports missing Telegram IDs
+  for (const [kind, collection] of [
+    ['resource', store.resources] as const,
+    ['material', store.materials] as const,
+    ['report', store.reports] as const,
+  ]) {
+    for (const row of collection.values()) {
+      const existingTgIds = Array.isArray(row.telegramFileIds)
+        ? row.telegramFileIds.filter((x: unknown) => typeof x === 'string' && x.trim().length > 0)
+        : [];
+      if (!force && existingTgIds.length > 0) continue;
+
+      const fileName = preserveFileName(row.fileName || row.pdfName || row.title || `${kind}-${row.id}`);
+      const mimeType = mimeFor(fileName);
+      const driveId = extractDriveFileIdFromRecord(row);
+      const storedFile = row.storageKey ? store.storedFiles.get(row.storageKey) : null;
+
+      try {
+        let buf: Buffer | null = storedFile?.buffer || null;
+        if (!buf && driveId) {
+          buf = await fetchFromGoogleDrive(driveId, isPdfMimeOrName(fileName, mimeType));
+        }
+        if (!buf || buf.length === 0) continue;
+
+        const { parts } = await buildChunkedTelegramParts(buf, fileName, mimeType);
+        const partRecords: TelegramPartRecord[] = [];
+        for (const part of parts) {
+          const tgId = await uploadChunkToTelegram(part.buffer, part.partFilename, part.mimeType);
+          if (!tgId) throw new Error('Telegram did not return a file_id.');
+          partRecords.push({
+            partIndex: part.partIndex,
+            partLabel: part.partLabel,
+            partFilename: part.partFilename,
+            telegramFileId: tgId,
+          });
+        }
+        row.telegramParts = partRecords;
+        row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+        if (storedFile) {
+          storedFile.telegramParts = partRecords.slice();
+          storedFile.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+        }
+        uploaded.push({
+          source: `server_${kind}`,
+          fileName,
+          fileId: driveId || String(row.id),
+          telegramFileId: partRecords[0]?.telegramFileId || '',
+        });
+      } catch (err: any) {
+        failed.push({
+          source: `server_${kind}`,
+          fileName,
+          error: String(err?.message || err),
+        });
+      }
+    }
+  }
+
+  recordAuditLog(
+    req.actor,
+    'DRIVE_FOLDER_TELEGRAM_SYNC',
+    'telegram_sync',
+    folderId || 'default',
+    `Uploaded ${uploaded.length}, skipped ${skipped.length}, failed ${failed.length}`
+  );
+
+  res.json({
+    ok: true,
+    driveScriptConfigured: Boolean(getValidatedDriveScriptUrl()),
+    driveFolderSync,
+    uploadedCount: uploaded.length,
+    skippedCount: skipped.length,
+    failedCount: failed.length,
+    uploaded,
+    skipped,
+    failed,
+  });
+}));
+
+app.get('/api/audit-logs', requireAuth, (req: AuthedRequest, res) => {
+  if (!['head', 'deputy', 'accountant'].includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  res.json({ auditLogs: store.auditLogs.slice(0, 200) });
+});
+
+// File download / preview:
+// - Full non-chunked original file downloads ONLY from Google Drive (never silently falls back to Telegram chunks)
+// - Auto-deleted or trashed Google Drive files automatically delete the record for both sender and receiver
+// - ?tgPart=N serves the < 14.5 MB Telegram segment while the file remains valid
+async function serveStoredFile(req: Request, res: Response, mode: 'inline' | 'attachment') {
+  const kind = String(req.query.kind || '');
+  const id = String(req.query.id || '');
+  if (!kind || !id) {
+    res.status(400).json({ error: 'የፋይል መለያ አልተሰጠም።' });
+    return;
+  }
+
+  let row: any = null;
+  let storageKey: string | null = null;
+  let fallbackName = String(req.query.name || 'download');
+  if (kind === 'finance') {
+    row = store.financeTransactions.get(id) || null;
+    storageKey = row?.receiptStorageKey || null;
+    fallbackName = row?.receiptFileName || 'receipt';
+  } else if (kind === 'resource') {
+    row = store.resources.get(Number(id)) || null;
+    storageKey = row?.storageKey || null;
+    fallbackName = row?.partFilename || row?.fileName || fallbackName;
+  } else if (kind === 'material') {
+    row = store.materials.get(Number(id)) || null;
+    storageKey = row?.storageKey || null;
+    fallbackName = row?.partFilename || row?.fileName || fallbackName;
+  } else if (kind === 'report') {
+    row = store.reports.get(Number(id)) || null;
+    storageKey = row?.storageKey || null;
+    fallbackName = row?.pdfName || 'report.pdf';
+  } else {
+    res.status(400).json({ error: 'የፋይል አይነቱ ትክክል አይደለም።' });
+    return;
+  }
+
+  const storedFile = storageKey ? store.storedFiles.get(storageKey) : null;
+  let fileName = storedFile?.fileName || fallbackName;
+  let contentType = storedFile?.mimeType || mimeFor(fileName);
+  const expectPdf = isPdfMimeOrName(fileName, contentType);
+
+  const driveIds: string[] = Array.isArray(row?.googleDriveFileIds)
+    ? row.googleDriveFileIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+    : Array.isArray(storedFile?.googleDriveFileIds)
+    ? storedFile.googleDriveFileIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+  if (driveIds.length === 0) {
+    const singleDriveId = extractDriveFileIdFromRecord(row);
+    if (singleDriveId) driveIds.push(singleDriveId);
+  }
+
+  if (row && isRecordExpired(row)) {
+    if (driveIds.length > 0) void trashGoogleDriveFiles(driveIds);
+    deleteRecordByKindAndId(kind, id);
+    res.status(404).json({ error: 'የዚህ ፋይል የ21 ቀን የማቆያ ጊዜ ስላለፈ ከGoogle Drive እና ከስርዓቱ ተሰርዟል።' });
+    return;
+  }
+
+  const rawTgPart = req.query.tgPart;
+  const tgPartIdx = rawTgPart !== undefined && rawTgPart !== '' ? Number(rawTgPart) : null;
+  if (tgPartIdx !== null && (!Number.isInteger(tgPartIdx) || tgPartIdx < 0)) {
+    res.status(400).json({ error: 'የTelegram ክፍል መለያ ትክክል አይደለም።' });
+    return;
+  }
+
+  const tgPartsMeta: TelegramPartRecord[] | undefined = Array.isArray(row?.telegramParts)
+    ? row.telegramParts
+    : storedFile?.telegramParts;
+
+  const tgIds: string[] = Array.isArray(row?.telegramFileIds)
+    ? row.telegramFileIds.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+    : Array.isArray(storedFile?.telegramFileIds)
+    ? storedFile.telegramFileIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+
+  if (!row && !storedFile && driveIds.length === 0 && tgIds.length === 0) {
+    res.status(404).json({ error: 'ፋይሉ አልተገኘም።' });
+    return;
+  }
+
+  // 0. Optional <14.5 MB Telegram segmented download (?tgPart=N)
+  if (tgPartIdx !== null) {
+    const partMeta = tgPartsMeta?.find((p) => p.partIndex === tgPartIdx) || tgPartsMeta?.[tgPartIdx];
+    const partTgId = partMeta?.telegramFileId || tgIds[tgPartIdx] || null;
+    if (partMeta?.partFilename) {
+      fileName = partMeta.partFilename;
+      contentType = mimeFor(fileName) || contentType;
+    }
+    let partBuf: Buffer | null = null;
+    let hadTgSource = false;
+    if (partTgId) {
+      hadTgSource = true;
+      try {
+        partBuf = await fetchFromTelegram(partTgId, expectPdf);
+      } catch (err) {
+        console.warn('Telegram part fetch failed:', err);
+      }
+    } else if (storedFile?.telegramPartBuffers?.has(tgPartIdx)) {
+      partBuf = storedFile.telegramPartBuffers.get(tgPartIdx) || null;
+    }
+    if (!partBuf) {
+      res.status(hadTgSource ? 502 : 404).json({
+        error: hadTgSource ? 'የTelegram ክፍሉን ማውረድ አልተቻለም።' : 'የTelegram ክፍሉ አልተገኘም።',
+      });
+      return;
+    }
+    const total = partBuf.length;
+    const range = req.headers.range;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', disposition(mode, fileName));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (range) {
+      const match = range.match(/bytes=(\d*)-(\d*)/);
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+        if (start >= 0 && start <= end && end < total) {
+          const chunk = partBuf.subarray(start, end + 1);
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(chunk.length));
+          res.send(chunk);
+          return;
+        }
+      }
+    }
+    res.setHeader('Content-Length', String(total));
+    res.send(partBuf);
+    return;
+  }
+
+  // 1. Full non-chunked file MUST come from Google Drive whenever Drive is configured or a Drive ID exists
+  const hasDrive = Boolean(getValidatedDriveScriptUrl());
+  let buf: Buffer | null = null;
+  if (driveIds.length > 0) {
+    try {
+      if (driveIds.length === 1) {
+        const source = await resolveGoogleDriveDownloadSource(driveIds[0]);
+        if (source.buffer) {
+          if (expectPdf && !hasPdfSignature(source.buffer)) {
+            throw new Error('Google Drive PDF missing %PDF- header.');
+          }
+          buf = source.buffer;
+        } else if (source.directUrl) {
+          const upstreamHeaders: Record<string, string> = {};
+          if (source.authHeader) upstreamHeaders['Authorization'] = source.authHeader;
+          if (req.headers.range) upstreamHeaders['Range'] = String(req.headers.range);
+
+          let upstream = await fetch(source.directUrl, {
+            headers: upstreamHeaders,
+            redirect: 'follow',
+            signal: AbortSignal.timeout(120_000),
+          });
+          if (!upstream.ok && !source.authHeader) {
+            upstream = await fetch(`https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(driveIds[0])}`, {
+              headers: upstreamHeaders,
+              redirect: 'follow',
+              signal: AbortSignal.timeout(120_000),
+            });
+          }
+          if (upstream.status === 404 || upstream.status === 410) {
+            throw new DriveFileDeletedError(`Google Drive returned HTTP ${upstream.status}.`);
+          }
+          const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+          if (upstream.ok && !ct.includes('text/html') && !ct.includes('application/json') && upstream.body) {
+            res.status(upstream.status);
+            res.setHeader('Content-Type', contentType || ct || 'application/octet-stream');
+            res.setHeader('Content-Disposition', disposition(mode, fileName));
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.setHeader('X-Content-Type-Options', 'nosniff');
+            const acceptRanges = upstream.headers.get('accept-ranges');
+            res.setHeader('Accept-Ranges', acceptRanges || 'bytes');
+            const contentRange = upstream.headers.get('content-range');
+            if (contentRange) res.setHeader('Content-Range', contentRange);
+            const contentLength = upstream.headers.get('content-length');
+            if (contentLength) res.setHeader('Content-Length', contentLength);
+            const reader = upstream.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0) res.write(Buffer.from(value));
+            }
+            res.end();
+            return;
+          }
+        }
+      }
+      if (!buf) {
+        const chunks: Buffer[] = [];
+        for (let i = 0; i < driveIds.length; i++) {
+          chunks.push(await fetchFromGoogleDrive(driveIds[i], expectPdf && i === 0));
+        }
+        buf = Buffer.concat(chunks);
+      }
+    } catch (err) {
+      if (err instanceof DriveFileDeletedError) {
+        deleteRecordByKindAndId(kind, id);
+        res.status(404).json({ error: 'ፋይሉ ከGoogle Drive ስለተሰረዘ ከስርዓቱም ተሰርዟል።' });
+        return;
+      }
+      console.error('Google Drive download failed:', err);
+      res.status(502).json({ error: 'ፋይሉን ከGoogle Drive ማውረድ አልተቻለም።' });
+      return;
+    }
+  } else if (hasDrive && kind !== 'finance') {
+    res.status(502).json({ error: 'ይህ ፋይል በGoogle Drive ላይ አልተገኘም።' });
+    return;
+  } else if (storedFile?.buffer) {
+    if (expectPdf && !hasPdfSignature(storedFile.buffer)) {
+      res.status(502).json({ error: 'ፋይሉ ትክክለኛ የPDF ቅርጸት የለውም።' });
+      return;
+    }
+    buf = storedFile.buffer;
+  }
+
+  if (!buf) {
+    res.status(404).json({ error: 'ፋይሉ አልተገኘም።' });
+    return;
+  }
+
+  const total = buf.length;
+  const range = req.headers.range;
+
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Disposition', disposition(mode, fileName));
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  if (range) {
+    const match = range.match(/bytes=(\d*)-(\d*)/);
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (start >= 0 && start <= end && end < total) {
+        const chunk = buf.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        res.send(chunk);
+        return;
+      }
+    }
+  }
+
+  res.setHeader('Content-Length', String(total));
+  res.send(buf);
+}
+
+app.get('/api/files/download', asyncHandler(async (req, res) => {
+  await serveStoredFile(req, res, 'attachment');
+}));
+app.get('/api/files/preview', asyncHandler(async (req, res) => {
+  await serveStoredFile(req, res, 'inline');
+}));
+
+let cachedFfmpegAvailable: boolean | null = null;
+async function checkFfmpegAvailable(): Promise<boolean> {
+  if (cachedFfmpegAvailable !== null) return cachedFfmpegAvailable;
+  try {
+    await execFileAsync('ffmpeg', ['-version'], { timeout: 5000 });
+    await execFileAsync('ffprobe', ['-version'], { timeout: 5000 });
+    cachedFfmpegAvailable = true;
+  } catch {
+    cachedFfmpegAvailable = false;
+  }
+  return cachedFfmpegAvailable;
+}
+
+function formatServerTimeForFile(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}h${pad(mins)}m${pad(secs)}s` : `${pad(mins)}m${pad(secs)}s`;
+}
+
+function formatServerTimeLabel(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+// File upload endpoints
+app.get('/api/files/upload-config', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.json({ enabled: false, directUpload: false, telegramEnabled: false, serverMediaSplit: false, driveCount: 0, scriptUrl: null });
+    return;
+  }
+  const hasDrive = Boolean(getValidatedDriveScriptUrl());
+  const serverMediaSplit = await checkFfmpegAvailable();
+  res.json({
+    enabled: hasDrive,
+    directUpload: hasDrive,
+    telegramEnabled: isTelegramConfigured(),
+    serverMediaSplit,
+    driveCount: hasDrive ? 1 : 0,
+    scriptUrl: null,
+  });
+}));
+
+async function handleCreateUploadSession(req: AuthedRequest, res: Response) {
+  const traceId = makeTraceId();
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const fileName = preserveFileName(body.fileName || body.originalFileName || body.originalName);
+  const mimeType = String(body.mimeType || mimeFor(fileName) || 'application/octet-stream').trim();
+  const fileSize = Number(body.fileSize);
+  if (!fileName || !Number.isSafeInteger(fileSize) || fileSize <= 0) {
+    res.status(400).json({ error: 'የፋይል መረጃው ትክክል አይደለም።' });
+    return;
+  }
+  const validation = validateUpload(fileName, mimeType, fileSize);
+  if (validation.error) {
+    res.status(413).json({ error: validation.error });
+    return;
+  }
+  const targetDeptId = String(body.deptId || (req.actor.role === 'dept_head' ? req.actor.department : '') || '').trim();
+  if (targetDeptId) {
+    const perms = getDeptPermission(targetDeptId);
+    const cat = filePermissionCategory(fileName, mimeType);
+    const allowed =
+      cat === 'pdf'
+        ? perms.allowPdf
+        : cat === 'excel'
+        ? perms.allowExcel
+        : cat === 'ppt'
+        ? perms.allowPpt
+        : cat === 'audio'
+        ? perms.allowAudio
+        : cat === 'video'
+        ? perms.allowVideo
+        : perms.allowDoc;
+    if (!allowed) {
+      res.status(403).json({ error: `ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።` });
+      return;
+    }
+  }
+  const result = await createGoogleDriveUploadSession(fileName, mimeType, fileSize, { deptId: targetDeptId, grade: body.grade });
+  if (result.error || !result.uploadUrl) {
+    logHealthEvent({
+      traceId,
+      stage: 'GAS_DRIVE_UPLOAD',
+      targetNode: 'D1',
+      message: result.error || 'Google Drive upload session creation failed',
+      statusCode: result.status || 502,
+    });
+    res.status(result.status || 502).json(buildFaultEnvelope(traceId, 'GAS_DRIVE_UPLOAD', 'D1', result.error || 'Google Drive የመጫኛ ክፍለ ጊዜ መፍጠር አልቻለም።'));
+    return;
+  }
+  res.json({ uploadUrl: result.uploadUrl, driveId: 'D1' });
+}
+
+app.post('/api/files/create-upload-session', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  await handleCreateUploadSession(req, res);
+}));
+app.post('/api/files/upload-session', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  await handleCreateUploadSession(req, res);
+}));
+
+app.post('/api/files/register-drive-upload', requireAuth, (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
+  const googleDriveFileId = String(body.googleDriveFileId || '').trim();
+  const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName);
+  const mimeType = String(body.mimeType || mimeFor(originalName)).trim();
+  const fileSize = Number(body.fileSize);
+  const storageMode = String(body.storageMode || 'dual');
+
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) || !/^[A-Za-z0-9_-]{10,191}$/.test(googleDriveFileId)) {
+    res.status(400).json({ error: 'የGoogle Drive ፋይል መለያ ትክክል አይደለም።' });
+    return;
+  }
+  if (!originalName || !Number.isSafeInteger(fileSize) || fileSize <= 0) {
+    res.status(400).json({ error: 'የፋይል መረጃው ትክክል አይደለም።' });
+    return;
+  }
+  const validation = validateUpload(originalName, mimeType, fileSize);
+  if (validation.error) {
+    res.status(413).json({ error: validation.error });
+    return;
+  }
+
+  const stage: UploadStage = {
+    uploadId,
+    userId: req.actor.id,
+    originalName,
+    mimeType,
+    fileSize,
+    totalChunks: 1,
+    chunks: new Map([[0, null]]),
+    googleDriveFileIds: new Map([[0, googleDriveFileId]]),
+    expectedDriveChunks: 1,
+    telegramFileIds: new Map([[0, null]]),
+    finalized: true,
+    createdAt: Date.now(),
+  };
+  store.uploads.set(uploadId, stage);
+
+  if (storageMode !== 'gdrive_temp' && !body.telegramSegmented) {
+    void mirrorDriveFileToTelegramBackground({
+      uploadId,
+      googleDriveFileId,
+      fileName: originalName,
+      mimeType,
+    });
+  }
+
+  res.status(201).json({
+    ok: true,
+    uploadId,
+    originalFileName: originalName,
+    mimeType,
+    fileSize,
+    totalChunks: 1,
+    fileId: `${uploadId}:0`,
+    driveId: String(body.driveId || 'D1'),
+    googleDriveFileId,
+    telegramFileId: null,
+  });
+});
+
+app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const uploadId = String(body.uploadId || '').trim();
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) {
+    res.status(400).json({ error: 'የመጫኛ መለያ ትክክል አይደለም።' });
+    return;
+  }
+  const stage = store.uploads.get(uploadId);
+  if (!stage || stage.userId !== req.actor.id) {
+    res.status(404).json({ error: 'የመጫኛ መለያ አልተገኘም።' });
+    return;
+  }
+  if (stage.telegramParts && stage.telegramParts.some((p) => Boolean(p?.telegramFileId))) {
+    res.json({ ok: true, telegramFileId: stage.telegramParts[0]?.telegramFileId || null, alreadySent: true });
+    return;
+  }
+  const tgCfg = getTelegramConfig();
+  if (!tgCfg.autoRelayOnDriveUpload) {
+    res.json({ ok: true, skipped: true, reason: 'Auto-relay is disabled by administrator.' });
+    return;
+  }
+  if (!tgCfg.botToken || !tgCfg.chatId) {
+    res.json({ ok: true, skipped: true, reason: 'Telegram bot token and chat ID are not configured yet; Drive original is preserved.' });
+    return;
+  }
+  if (stage.fileSize > 20 * 1024 * 1024) {
+    res.json({ ok: true, skipped: true, reason: 'Telegram single-file relay is limited to 20 MiB; Drive original is preserved.' });
+    return;
+  }
+  if (body.skipTelegram || stage.cancelled) {
+    res.json({ ok: true, skipped: true });
+    return;
+  }
+
+  const googleDriveFileId = stage.googleDriveFileIds.get(0) || null;
+  const safeName = preserveFileName(stage.originalName);
+  try {
+    let telegramFileId: string | null = null;
+    if (googleDriveFileId && getValidatedDriveScriptUrl()) {
+      try {
+        const relay = await callDriveAppsScriptAction('relayToTelegram', {
+          fileId: googleDriveFileId,
+          botToken: tgCfg.botToken,
+          chatId: tgCfg.chatId,
+          fileName: safeName,
+        });
+        if (relay?.ok && relay.telegramFileId) {
+          telegramFileId = String(relay.telegramFileId);
+        }
+      } catch (err) {
+        console.warn('Apps Script relayToTelegram failed, falling back to server relay:', err);
+      }
+    }
+
+    if (!telegramFileId) {
+      let buf: Buffer | null = null;
+      const ordered: Buffer[] = [];
+      for (let i = 0; i < stage.totalChunks; i++) {
+        const c = stage.chunks.get(i);
+        if (c) ordered.push(c);
+      }
+      if (ordered.length === stage.totalChunks && ordered.length > 0) {
+        buf = Buffer.concat(ordered);
+      } else if (googleDriveFileId) {
+        buf = await fetchFromGoogleDrive(googleDriveFileId, isPdfMimeOrName(safeName, stage.mimeType));
+      }
+      if (buf && buf.length > 0) {
+        telegramFileId = await uploadChunkToTelegram(buf, safeName, stage.mimeType);
+      }
+    }
+
+    if (!telegramFileId) {
+      res.status(502).json({ ok: false, drivePreserved: true, warning: 'Drive upload succeeded, but Telegram relay did not return a file ID.' });
+      return;
+    }
+
+    const partRecords: TelegramPartRecord[] = [{
+      partIndex: 0,
+      partLabel: safeName,
+      partFilename: safeName,
+      telegramFileId,
+    }];
+    attachTelegramFileIdToRecords(uploadId, 0, telegramFileId);
+    stage.telegramParts = partRecords;
+    if (stage.storageKey) {
+      const stored = store.storedFiles.get(stage.storageKey);
+      if (stored) stored.telegramParts = partRecords.slice();
+    }
+    for (const collection of [store.resources, store.materials, store.reports]) {
+      for (const row of collection.values()) {
+        if (row.uploadId === uploadId || (stage.storageKey && row.storageKey === stage.storageKey)) {
+          row.telegramParts = partRecords.slice();
+          row.telegramFileIds = [telegramFileId];
+        }
+      }
+    }
+    res.json({ ok: true, telegramFileId });
+  } catch (err: any) {
+    res.status(502).json({
+      ok: false,
+      drivePreserved: true,
+      warning: 'Google Drive upload succeeded, but Telegram relay failed.',
+      error: String(err?.message || err),
+    });
+  }
+}));
+
+app.post('/api/files/upload-telegram-part', requireAuth, uploadMiddleware.single('file'), asyncHandler(async (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const file = req.file;
+  const uploadId = String(body.uploadId || '').trim();
+  const partIndex = Number(body.partIndex);
+  const totalParts = Number(body.totalParts);
+  const partFilename = preserveFileName(body.partFilename || body.originalName || file?.originalname);
+  const partLabel = String(body.partLabel || partFilename).trim().slice(0, 127);
+  const mimeType = String(body.mimeType || file?.mimetype || mimeFor(partFilename)).trim();
+
+  if (
+    !file ||
+    !file.buffer ||
+    file.buffer.length === 0 ||
+    !uploadId ||
+    !/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) ||
+    !Number.isInteger(partIndex) ||
+    !Number.isInteger(totalParts) ||
+    totalParts < 1 ||
+    totalParts > 64 ||
+    partIndex < 0 ||
+    partIndex >= totalParts
+  ) {
+    res.status(400).json({ error: 'የTelegram ቪዲዮ ክፍሉ መረጃ ትክክል አይደለም።' });
+    return;
+  }
+  if (file.buffer.length > UPLOAD_CHUNK_SIZE) {
+    res.status(413).json({ error: 'እያንዳንዱ የTelegram ክፍል ≤18 MB መሆን አለበት።' });
+    return;
+  }
+
+  const stage = store.uploads.get(uploadId);
+  if (!stage) {
+    res.status(404).json({ error: 'የመጫኛ ክፍለ ጊዜ አልተገኘም።' });
+    return;
+  }
+  if (stage.userId !== req.actor.id) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+
+  const tgFileId = isTelegramConfigured()
+    ? await uploadChunkToTelegram(file.buffer, partFilename, mimeType)
+    : null;
+
+  if (isTelegramConfigured() && !tgFileId) {
+    res.status(502).json({ error: 'የ15 MB የቪዲዮ ክፍሉን ወደ Telegram ማስቀመጥ አልተቻለም።' });
+    return;
+  }
+
+  if (!stage.telegramParts) stage.telegramParts = [];
+  if (!stage.telegramPartBuffers) stage.telegramPartBuffers = new Map();
+
+  stage.telegramFileIds.set(partIndex, tgFileId);
+  const partRecord: TelegramPartRecord = {
+    partIndex,
+    partLabel,
+    partFilename,
+    telegramFileId: tgFileId,
+  };
+  const existingIdx = stage.telegramParts.findIndex((p) => p.partIndex === partIndex);
+  if (existingIdx >= 0) stage.telegramParts[existingIdx] = partRecord;
+  else stage.telegramParts.push(partRecord);
+  stage.telegramParts.sort((a, b) => a.partIndex - b.partIndex);
+
+  if (!tgFileId) {
+    stage.telegramPartBuffers.set(partIndex, file.buffer);
+  }
+
+  if (stage.storageKey) {
+    const stored = store.storedFiles.get(stage.storageKey);
+    if (stored) {
+      stored.telegramFileIds[partIndex] = tgFileId;
+      stored.telegramParts = stage.telegramParts.slice();
+      if (!tgFileId) {
+        if (!stored.telegramPartBuffers) stored.telegramPartBuffers = new Map();
+        stored.telegramPartBuffers.set(partIndex, file.buffer);
+      }
+    }
+  }
+  for (const collection of [store.resources, store.materials]) {
+    for (const row of collection.values()) {
+      if (row.uploadId === uploadId || (stage.storageKey && row.storageKey === stage.storageKey)) {
+        if (!Array.isArray(row.telegramFileIds)) row.telegramFileIds = [];
+        row.telegramFileIds[partIndex] = tgFileId;
+        row.telegramParts = stage.telegramParts.slice();
+      }
+    }
+  }
+
+  res.status(201).json({
+    ok: true,
+    partIndex,
+    telegramFileId: tgFileId,
+    partFilename,
+    partLabel,
+  });
+}));
+
+app.post('/api/files/prepare-telegram-parts', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const uploadId = String(req.body?.uploadId || '').trim();
+  const stage = store.uploads.get(uploadId);
+  if (!stage) {
+    res.status(404).json({ error: 'የመጫኛ ክፍለ ጊዜ አልተገኘም።' });
+    return;
+  }
+  if (stage.userId !== req.actor.id) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (!(await checkFfmpegAvailable())) {
+    res.status(501).json({ error: 'Server ffmpeg segmentation is not available.' });
+    return;
+  }
+
+  let sourceBuffer: Buffer | null = null;
+  const ordered: Buffer[] = [];
+  for (let i = 0; i < stage.totalChunks; i++) {
+    const b = stage.chunks.get(i);
+    if (b) ordered.push(b);
+  }
+  if (ordered.length === stage.totalChunks && ordered.length > 0) {
+    sourceBuffer = ordered.length === 1 ? ordered[0] : Buffer.concat(ordered);
+  } else if (stage.googleDriveFileIds.get(0)) {
+    try {
+      sourceBuffer = await fetchFromGoogleDrive(stage.googleDriveFileIds.get(0)!, false);
+    } catch (err) {
+      console.warn('Could not fetch source file from Drive for ffmpeg segmentation:', err);
+    }
+  }
+  if (!sourceBuffer || sourceBuffer.length === 0) {
+    res.status(409).json({ error: 'ሙሉው ፋይል በአገልጋዩ ላይ ገና አልተገኘም።' });
+    return;
+  }
+
+  const MAX_PART_BYTES = 14_500_000;
+  const safeName = preserveFileName(stage.originalName);
+  const dotIdx = safeName.lastIndexOf('.');
+  const baseName = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
+  const srcExt = dotIdx > 0 ? safeName.slice(dotIdx + 1).toLowerCase() : 'mp4';
+  const rType = resourceType(safeName, stage.mimeType);
+  const isAudioOnly = rType === 'audio';
+  const workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'senbet-seg-'));
+
+  try {
+    const inputPath = path.join(workDir, `input.${srcExt || 'bin'}`);
+    await fs.promises.writeFile(inputPath, sourceBuffer);
+
+    const { stdout: probeOut } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type', '-of', 'json', inputPath],
+      { timeout: 15_000 }
+    );
+    const probeData: any = JSON.parse(probeOut || '{}');
+    const totalDurSec = Math.max(1, Number(probeData?.format?.duration || 0));
+    const hasVideoStream = Array.isArray(probeData?.streams)
+      ? probeData.streams.some((s: any) => s.codec_type === 'video')
+      : !isAudioOnly;
+    const outExt = hasVideoStream ? 'mp4' : srcExt === 'mp3' ? 'mp3' : 'm4a';
+    const outMime = hasVideoStream ? 'video/mp4' : outExt === 'mp3' ? 'audio/mpeg' : 'audio/mp4';
+
+    const readSegments = async (patternPrefix: string) => {
+      const files = (await fs.promises.readdir(workDir))
+        .filter((f) => f.startsWith(patternPrefix))
+        .sort();
+      const list: Array<{ path: string; size: number; durSec: number }> = [];
+      for (const f of files) {
+        const fp = path.join(workDir, f);
+        const st = await fs.promises.stat(fp);
+        let segDur = 0;
+        try {
+          const { stdout: dOut } = await execFileAsync(
+            'ffprobe',
+            ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', fp],
+            { timeout: 10_000 }
+          );
+          segDur = Number(String(dOut || '').trim()) || 0;
+        } catch {
+          segDur = 0;
+        }
+        list.push({ path: fp, size: st.size, durSec: segDur });
+      }
+      return list;
+    };
+
+    let segTimeSec = Math.max(4, Math.min(300, Math.floor((totalDurSec * 10_500_000) / Math.max(1, sourceBuffer.length))));
+    let segments: Array<{ path: string; size: number; durSec: number }> = [];
+
+    if (hasVideoStream) {
+      // 1. Try lossless stream copy first if keyframes happen to fit under 14.5 MB
+      const copyPrefix = 'copy_';
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-v',
+            'error',
+            '-i',
+            inputPath,
+            '-c',
+            'copy',
+            '-f',
+            'segment',
+            '-segment_time',
+            String(segTimeSec),
+            '-reset_timestamps',
+            '1',
+            '-movflags',
+            '+faststart',
+            path.join(workDir, `${copyPrefix}%03d.mp4`),
+          ],
+          { timeout: 60_000 }
+        );
+        segments = await readSegments(copyPrefix);
+      } catch {
+        segments = [];
+      }
+
+      if (segments.length === 0 || segments.some((s) => s.size <= 0 || s.size > MAX_PART_BYTES)) {
+        // 2. Re-encode cleanly with forced 2s keyframes so every segment is <14.5 MB and independently playable
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const encPrefix = `enc${attempt}_`;
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-v',
+              'error',
+              '-i',
+              inputPath,
+              '-c:v',
+              'libx264',
+              '-preset',
+              'veryfast',
+              '-crf',
+              attempt === 0 ? '23' : '27',
+              '-pix_fmt',
+              'yuv420p',
+              '-g',
+              '48',
+              '-keyint_min',
+              '48',
+              '-sc_threshold',
+              '0',
+              '-force_key_frames',
+              'expr:gte(t,n_forced*2)',
+              '-c:a',
+              'aac',
+              '-b:a',
+              '128k',
+              '-f',
+              'segment',
+              '-segment_time',
+              String(segTimeSec),
+              '-reset_timestamps',
+              '1',
+              '-movflags',
+              '+faststart',
+              path.join(workDir, `${encPrefix}%03d.mp4`),
+            ],
+            { timeout: 240_000 }
+          );
+          segments = await readSegments(encPrefix);
+          const maxSegSize = Math.max(0, ...segments.map((s) => s.size));
+          if (segments.length > 0 && maxSegSize <= MAX_PART_BYTES && segments.every((s) => s.size > 0)) {
+            break;
+          }
+          if (maxSegSize > MAX_PART_BYTES) {
+            segTimeSec = Math.max(2, Math.floor((segTimeSec * 10_000_000) / maxSegSize));
+          }
+        }
+      }
+    } else {
+      const audioPrefix = 'aud_';
+      const audioArgs =
+        outExt === 'mp3'
+          ? ['-c:a', 'libmp3lame', '-b:a', '192k']
+          : ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'];
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-v',
+          'error',
+          '-i',
+          inputPath,
+          '-vn',
+          ...audioArgs,
+          '-f',
+          'segment',
+          '-segment_time',
+          String(segTimeSec),
+          '-reset_timestamps',
+          '1',
+          path.join(workDir, `${audioPrefix}%03d.${outExt}`),
+        ],
+        { timeout: 180_000 }
+      );
+      segments = await readSegments(audioPrefix);
+    }
+
+    if (segments.length === 0 || segments.some((s) => s.size <= 0 || s.size > MAX_PART_BYTES)) {
+      res.status(502).json({ error: 'ፋይሉን ወደ <15 MB ክፍሎች መከፋፈል አልተቻለም።' });
+      return;
+    }
+
+    if (!stage.telegramParts) stage.telegramParts = [];
+    if (!stage.telegramPartBuffers) stage.telegramPartBuffers = new Map();
+
+    let elapsed = 0;
+    const partRecords: TelegramPartRecord[] = [];
+    for (let idx = 0; idx < segments.length; idx++) {
+      const seg = segments[idx];
+      const segBuf = await fs.promises.readFile(seg.path);
+      const startSec = elapsed;
+      const endSec = elapsed + Math.max(0.5, seg.durSec || totalDurSec / segments.length);
+      elapsed = endSec;
+      const partFilename = `${baseName}_${formatServerTimeForFile(startSec)}-${formatServerTimeForFile(endSec)}.${outExt}`;
+      const partLabel = `${formatServerTimeLabel(startSec)} – ${formatServerTimeLabel(endSec)}`;
+
+      const tgFileId = isTelegramConfigured()
+        ? await uploadChunkToTelegram(segBuf, partFilename, outMime)
+        : null;
+      if (isTelegramConfigured() && !tgFileId) {
+        res.status(502).json({ error: 'የተከፈለውን ክፍል ወደ Telegram ማስቀመጥ አልተቻለም።' });
+        return;
+      }
+
+      stage.telegramFileIds.set(idx, tgFileId);
+      if (!tgFileId) {
+        stage.telegramPartBuffers.set(idx, segBuf);
+      }
+      partRecords.push({
+        partIndex: idx,
+        partLabel,
+        partFilename,
+        telegramFileId: tgFileId,
+      });
+    }
+
+    stage.telegramParts = partRecords;
+    if (stage.storageKey) {
+      const stored = store.storedFiles.get(stage.storageKey);
+      if (stored) {
+        stored.telegramParts = partRecords.slice();
+        stored.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+        stored.telegramPartBuffers = new Map(stage.telegramPartBuffers);
+      }
+    }
+    for (const collection of [store.resources, store.materials]) {
+      for (const row of collection.values()) {
+        if (row.uploadId === uploadId || (stage.storageKey && row.storageKey === stage.storageKey)) {
+          row.telegramParts = partRecords.slice();
+          row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+        }
+      }
+    }
+
+    res.status(201).json({ ok: true, partsCount: partRecords.length });
+  } catch (err) {
+    console.error('Server ffmpeg segmentation failed:', err);
+    res.status(502).json({ error: 'ፋይሉን በአገልጋዩ ላይ ወደ ትክክለኛ ክፍሎች መከፋፈል አልተቻለም።' });
+  } finally {
+    await fs.promises.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}));
+
+app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file'), (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const file = req.file;
+  const uploadId = String(body.uploadId || '').trim();
+  const chunkIndex = Number(body.chunkIndex);
+  const totalChunks = Number(body.totalChunks);
+  const fileSize = Number(body.fileSize);
+  const originalName = preserveFileName(body.originalName || body.originalFileName || file?.originalname);
+  const mimeType = String(body.mimeType || file?.mimetype || mimeFor(originalName)).trim();
+
+  const validation = validateUpload(originalName, mimeType, fileSize);
+  if (validation.error) {
+    res.status(413).json({ error: validation.error });
+    return;
+  }
+  if (
+    !file ||
+    !uploadId ||
+    !/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) ||
+    !Number.isInteger(chunkIndex) ||
+    !Number.isInteger(totalChunks) ||
+    !Number.isSafeInteger(fileSize) ||
+    fileSize <= 0 ||
+    totalChunks !== Math.ceil(fileSize / UPLOAD_CHUNK_SIZE) ||
+    chunkIndex < 0 ||
+    chunkIndex >= totalChunks
+  ) {
+    res.status(400).json({ error: 'የፋይል ክፍሉ መረጃ ትክክል አይደለም።' });
+    return;
+  }
+  if (file.buffer.length > UPLOAD_CHUNK_SIZE) {
+    res.status(413).json({ error: 'Each upload chunk must be 18 MiB or smaller.' });
+    return;
+  }
+  const expectedChunkSize = Math.min(UPLOAD_CHUNK_SIZE, fileSize - chunkIndex * UPLOAD_CHUNK_SIZE);
+  if (file.buffer.length !== expectedChunkSize) {
+    res.status(400).json({ error: 'የፋይል ክፍሉ መጠን ከተጠበቀው ጋር አይዛመድም።' });
+    return;
+  }
+  if (chunkIndex === 0) {
+    const magicErr = verifyUploadMagicBytes(originalName, mimeType, file.buffer);
+    if (magicErr) {
+      res.status(400).json({ error: magicErr });
+      return;
+    }
+  }
+
+  let stage = store.uploads.get(uploadId);
+  if (stage && (stage.userId !== req.actor.id || stage.fileSize !== fileSize || stage.totalChunks !== totalChunks || stage.originalName !== originalName)) {
+    res.status(409).json({ error: 'ይህ የመጫኛ መለያ ከዚህ ፋይል ጋር አይዛመድም።' });
+    return;
+  }
+  if (!stage) {
+    stage = {
+      uploadId,
+      userId: req.actor.id,
+      originalName,
+      mimeType,
+      fileSize,
+      totalChunks,
+      chunks: new Map(),
+      googleDriveFileIds: new Map(),
+      telegramFileIds: new Map(),
+      finalized: false,
+      createdAt: Date.now(),
+    };
+    store.uploads.set(uploadId, stage);
+  }
+  stage.chunks.set(chunkIndex, file.buffer);
+  res.json({ ok: true, chunkIndex, fileId: `${uploadId}:${chunkIndex}`, driveId: 'D1' });
+});
+
+app.post('/api/files/finalize', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const uploadId = String(req.body?.uploadId || '').trim();
+  const stage = store.uploads.get(uploadId);
+  if (!stage) {
+    res.status(404).json({ error: 'የመጫኛ ክፍለ ጊዜ አልተገኘም።' });
+    return;
+  }
+  if (stage.userId !== req.actor.id) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (stage.chunks.size !== stage.totalChunks) {
+    res.status(409).json({ error: 'ሁሉም የፋይል ክፍሎች ገና አልተጫኑም።' });
+    return;
+  }
+
+  const ordered: Buffer[] = [];
+  for (let i = 0; i < stage.totalChunks; i++) {
+    const b = stage.chunks.get(i);
+    if (!b) {
+      res.status(409).json({ error: 'ሁሉም የፋይል ክፍሎች ገና አልተጫኑም።' });
+      return;
+    }
+    ordered.push(b);
+  }
+  const fullBuffer = ordered.length === 1 ? ordered[0] : Buffer.concat(ordered);
+  const magicErr = verifyUploadMagicBytes(stage.originalName, stage.mimeType, fullBuffer);
+  if (magicErr) {
+    res.status(400).json({ error: magicErr });
+    return;
+  }
+
+  const hasDrive = Boolean(getValidatedDriveScriptUrl());
+  let googleDriveFileId: string | null = stage.googleDriveFileIds.get(0) || null;
+  let immediateTelegramFileId: string | null = stage.telegramFileIds.get(0) || null;
+  if (hasDrive && !googleDriveFileId) {
+    const driveUpload = await uploadOriginalFileToGoogleDrive(fullBuffer, stage.originalName, stage.mimeType, {
+      skipTelegram: req.body?.storageMode === 'gdrive_temp' || Boolean(req.body?.skipTelegram),
+    });
+    if (!driveUpload.fileId) {
+      res.status(502).json({ error: driveUpload.error || 'ፋይሉን ወደ Google Drive መጫን አልተቻለም።' });
+      return;
+    }
+    googleDriveFileId = driveUpload.fileId;
+    stage.googleDriveFileIds.set(0, googleDriveFileId);
+    stage.expectedDriveChunks = 1;
+    attachGoogleDriveFileIdToRecords(stage.uploadId, 0, googleDriveFileId);
+    setExpectedDriveChunksOnRecords(stage.uploadId, 1);
+    if (driveUpload.telegramFileId) {
+      immediateTelegramFileId = driveUpload.telegramFileId;
+      stage.telegramParts = [{
+        partIndex: 0,
+        partLabel: stage.originalName,
+        partFilename: stage.originalName,
+        telegramFileId: driveUpload.telegramFileId,
+      }];
+      attachTelegramFileIdToRecords(stage.uploadId, 0, driveUpload.telegramFileId);
+    }
+  }
+
+  stage.finalized = true;
+
+  if (googleDriveFileId && !immediateTelegramFileId && req.body?.storageMode !== 'gdrive_temp' && !req.body?.skipTelegram) {
+    void mirrorDriveFileToTelegramBackground({
+      uploadId: stage.uploadId,
+      googleDriveFileId,
+      fileName: stage.originalName,
+      mimeType: stage.mimeType,
+    });
+  }
+
+  res.json({
+    uploadId: stage.uploadId,
+    originalFileName: stage.originalName,
+    mimeType: stage.mimeType,
+    fileSize: stage.fileSize,
+    totalChunks: stage.totalChunks,
+    driveId: 'D1',
+    googleDriveFileId,
+    telegramFileId: immediateTelegramFileId,
+  });
+}));
+
+app.post('/api/files/upload', requireAuth, uploadMiddleware.single('file'), asyncHandler(async (req: AuthedRequest, res) => {
+  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  let buffer: Buffer | null = req.file?.buffer || null;
+  if (!buffer && typeof body.base64 === 'string') {
+    buffer = Buffer.from(body.base64, 'base64');
+  }
+  if (!buffer || buffer.length === 0) {
+    res.status(400).json({ error: 'ፋይል አልተሰጠም።' });
+    return;
+  }
+
+  const originalName = preserveFileName(body.originalName || body.originalFileName || req.file?.originalname);
+  const mimeType = String(body.mimeType || req.file?.mimetype || mimeFor(originalName)).trim();
+  const validation = validateUpload(originalName, mimeType, buffer.length);
+  if (validation.error) {
+    res.status(413).json({ error: validation.error });
+    return;
+  }
+  if (buffer.length > UPLOAD_CHUNK_SIZE) {
+    res.status(413).json({ error: 'Files larger than 18 MiB must be uploaded in chunks.' });
+    return;
+  }
+  const magicErr = verifyUploadMagicBytes(originalName, mimeType, buffer);
+  if (magicErr) {
+    res.status(400).json({ error: magicErr });
+    return;
+  }
+
+  const uploadId = String(body.uploadId || crypto.randomUUID());
+  const hasDrive = Boolean(getValidatedDriveScriptUrl());
+  let driveFileId: string | null = null;
+  let immediateTelegramFileId: string | null = null;
+  if (hasDrive) {
+    const driveUpload = await uploadOriginalFileToGoogleDrive(buffer, originalName, mimeType, {
+      deptId: body.deptId ? String(body.deptId) : undefined,
+      grade: body.grade != null ? String(body.grade) : undefined,
+      skipTelegram: body.storageMode === 'gdrive_temp' || Boolean(body.skipTelegram),
+    });
+    if (!driveUpload.fileId) {
+      res.status(502).json({ error: driveUpload.error || 'ፋይሉን ወደ Google Drive መጫን አልተቻለም።' });
+      return;
+    }
+    driveFileId = driveUpload.fileId;
+    immediateTelegramFileId = driveUpload.telegramFileId || null;
+  }
+
+  const stage: UploadStage = {
+    uploadId,
+    userId: req.actor.id,
+    originalName,
+    mimeType,
+    fileSize: buffer.length,
+    totalChunks: 1,
+    chunks: new Map([[0, buffer]]),
+    googleDriveFileIds: new Map([[0, driveFileId]]),
+    expectedDriveChunks: driveFileId ? 1 : undefined,
+    telegramFileIds: new Map([[0, immediateTelegramFileId]]),
+    telegramParts: immediateTelegramFileId
+      ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: immediateTelegramFileId }]
+      : undefined,
+    finalized: true,
+    createdAt: Date.now(),
+  };
+  store.uploads.set(uploadId, stage);
+
+  if (driveFileId && !immediateTelegramFileId && body.storageMode !== 'gdrive_temp' && !body.skipTelegram) {
+    void mirrorDriveFileToTelegramBackground({
+      uploadId,
+      googleDriveFileId: driveFileId,
+      fileName: originalName,
+      mimeType,
+    });
+  }
+
+  res.status(201).json({
+    ok: true,
+    uploadId,
+    originalFileName: originalName,
+    mimeType,
+    fileSize: buffer.length,
+    totalChunks: 1,
+    fileId: `${uploadId}:0`,
+    driveId: 'D1',
+    googleDriveFileId: driveFileId,
+    telegramFileId: immediateTelegramFileId,
+  });
+}));
+
+// Admin migration status
+app.get('/api/admin/tidb-migration', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የዋና ሀላፊ ፈቃድ ያስፈልጋል።' });
+    return;
+  }
+  res.json({ database: 'In-Memory Store', migration: 'None', complete: true, processedCount: 0 });
+});
+
+app.post('/api/admin/tidb-migration', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የዋና ሀላፊ ፈቃድ ያስፈልጋል።' });
+    return;
+  }
+  res.json({ database: 'In-Memory Store', migration: 'None', complete: true, processedCount: 0 });
+});
+
+// Departments, Sub-Departments & Per-Dept Permissions
+app.get('/api/departments', requireAuth, (_req, res) => {
+  const rows = Array.from(store.departments.values()).sort((x, y) =>
+    String(x.createdAt).localeCompare(String(y.createdAt))
+  );
+  const permissions: Record<string, any> = {};
+  for (const d of rows) {
+    permissions[d.id] = getDeptPermission(d.id);
+  }
+  res.json({
+    departments: rows.map((d) => ({ ...d, allowsMedia: Boolean(d.allowsMedia), permissions: permissions[d.id] })),
+    permissions,
+    subDepartments: Array.from(store.subDepartments.values()),
+  });
+});
+
+app.post('/api/departments', requireAuth, (req: AuthedRequest, res) => {
+  if (!['head', 'deputy'].includes(req.actor.role)) {
+    res.status(403).json({ error: 'አዲስ የስራ ክፍል ለመፍጠር የሀላፊ ፈቃድ ያስፈልጋል።' });
+    return;
+  }
+  const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+  if (!label) {
+    res.status(400).json({ error: 'እባክዎ የአዲሱን የስራ ክፍል ስም ያስገቡ።' });
+    return;
+  }
+  const existing = Array.from(store.departments.values()).find((d) => d.label.toLowerCase() === label.toLowerCase());
+  if (existing) {
+    res.json({ department: { ...existing, allowsMedia: Boolean(existing.allowsMedia), permissions: getDeptPermission(existing.id) } });
+    return;
+  }
+  const d = {
+    id: `dept_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 4)}`,
+    label,
+    description: String(req.body?.description || '').trim(),
+    allowsMedia: Boolean(req.body?.allowsMedia),
+    createdAt: now(),
+  };
+  store.departments.set(d.id, d);
+  const p = {
+    ...defaultDeptPermission(d.id),
+    allowVideo: Boolean(d.allowsMedia),
+    allowAudio: Boolean(d.allowsMedia),
+  };
+  store.deptPermissions.set(d.id, p);
+  recordAuditLog(req.actor, 'DEPT_CREATE', 'department', d.id, label);
+  res.status(201).json({ department: { ...d, permissions: p } });
+});
+
+app.get('/api/sub-departments', requireAuth, (_req, res) => {
+  res.json({ subDepartments: Array.from(store.subDepartments.values()) });
+});
+
+app.post('/api/sub-departments', requireAuth, (req: AuthedRequest, res) => {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role) && req.actor.role !== 'dept_head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const parentDeptId = req.actor.role === 'dept_head' ? req.actor.department : String(body.parentDeptId || '');
+  const name = String(body.name || '').trim();
+  if (!parentDeptId || !name) {
+    res.status(400).json({ error: 'ዋና ክፍል እና የንዑስ ክፍል ስም ያስገቡ።' });
+    return;
+  }
+  const sub = {
+    id: `sub_${crypto.randomUUID().slice(0, 8)}`,
+    parentDeptId,
+    name,
+    description: String(body.description || '').trim(),
+    leaderUserId: body.leaderUserId ? Number(body.leaderUserId) : null,
+    createdAt: now(),
+  };
+  store.subDepartments.set(sub.id, sub);
+  recordAuditLog(req.actor, 'SUBDEPT_CREATE', 'sub_department', sub.id, `${parentDeptId}: ${name}`);
+  res.status(201).json({ subDepartment: sub });
+});
+
+app.delete('/api/sub-departments/:id', requireAuth, (req: AuthedRequest, res) => {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role) && req.actor.role !== 'dept_head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  store.subDepartments.delete(String(req.params.id));
+  res.json({ ok: true });
+});
+
+app.get('/api/dept-permissions/:deptId', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ permission: getDeptPermission(String(req.params.deptId)) });
+});
+
+function handleUpdateDeptPermissions(req: AuthedRequest, res: Response) {
+  if (!['head', 'deputy'].includes(req.actor.role)) {
+    res.status(403).json({ error: 'የክፍል ፈቃዶችን መቀየር የሚችለው ዋና ሀላፊ ወይም ምክትል ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const deptId = String(req.params.deptId);
+  const body = req.body || {};
+  const current = getDeptPermission(deptId);
+  const next = {
+    ...current,
+    deptId,
+    allowPdf: body.allowPdf !== undefined ? Boolean(body.allowPdf) : current.allowPdf,
+    allowExcel: body.allowExcel !== undefined ? Boolean(body.allowExcel) : current.allowExcel,
+    allowDoc: body.allowDoc !== undefined ? Boolean(body.allowDoc) : current.allowDoc,
+    allowPpt: body.allowPpt !== undefined ? Boolean(body.allowPpt) : current.allowPpt,
+    allowVideo: body.allowVideo !== undefined ? Boolean(body.allowVideo) : current.allowVideo,
+    allowAudio: body.allowAudio !== undefined ? Boolean(body.allowAudio) : current.allowAudio,
+    allowTelegram: body.allowTelegram !== undefined ? Boolean(body.allowTelegram) : current.allowTelegram,
+    allowGdriveTemp: body.allowGdriveTemp !== undefined ? Boolean(body.allowGdriveTemp) : current.allowGdriveTemp,
+    updatedAt: now(),
+  };
+  store.deptPermissions.set(deptId, next);
+  const dept = store.departments.get(deptId);
+  if (dept) {
+    dept.allowsMedia = Boolean(next.allowVideo || next.allowAudio);
+    store.departments.set(deptId, dept);
+  }
+  recordAuditLog(req.actor, 'DEPT_PERM_UPDATE', 'dept_permissions', deptId, next);
+  res.json({ permission: next });
+}
+app.put('/api/dept-permissions/:deptId', requireAuth, handleUpdateDeptPermissions);
+app.patch('/api/dept-permissions/:deptId', requireAuth, handleUpdateDeptPermissions);
+
+// Registration Vetting Queue & Registrar Assignment
+app.get('/api/registrations', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const isRegistrarAccess = ADMIN_STAFF_ROLES.includes(actor.role) || (actor.role === 'dept_head' && actor.department === 'member_admin');
+  let rows = Array.from(store.registrationRequests.values()).sort(sortNewest);
+  if (!isRegistrarAccess) {
+    rows = rows.filter((r) => Number(r.assignedRegistrarId) === Number(actor.id));
+  }
+  const users = Array.from(store.users.values());
+  const enriched = rows.map((r) => ({
+    ...r,
+    assignedRegistrarName: users.find((u) => Number(u.id) === Number(r.assignedRegistrarId))?.fullName || null,
+  }));
+  res.json({ registrations: enriched });
+});
+
+app.patch('/api/registrations/:id/assign', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  if (!ADMIN_STAFF_ROLES.includes(actor.role) && !(actor.role === 'dept_head' && actor.department === 'member_admin')) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const reqRow = store.registrationRequests.get(Number(req.params.id));
+  if (!reqRow) {
+    res.status(404).json({ error: 'የምዝገባ ጥያቄው አልተገኘም።' });
+    return;
+  }
+  reqRow.assignedRegistrarId = req.body?.registrarId ? Number(req.body.registrarId) : null;
+  reqRow.updatedAt = now();
+  store.registrationRequests.set(reqRow.id, reqRow);
+  recordAuditLog(actor, 'REGISTRATION_ASSIGN', 'registration_request', reqRow.id, `Assigned to user ${reqRow.assignedRegistrarId}`);
+  res.json({ request: reqRow });
+});
+
+app.post('/api/registrations/:id/approve', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const reqRow = store.registrationRequests.get(Number(req.params.id));
+  if (!reqRow) {
+    res.status(404).json({ error: 'የምዝገባ ጥያቄው አልተገኘም።' });
+    return;
+  }
+  const isAuthorized =
+    ADMIN_STAFF_ROLES.includes(actor.role) ||
+    (actor.role === 'dept_head' && actor.department === 'member_admin') ||
+    Number(reqRow.assignedRegistrarId) === Number(actor.id);
+  if (!isAuthorized) {
+    res.status(403).json({ error: 'ይህን ምዝገባ ለማጽደቅ ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (String(reqRow.fullName || '').split(/\s+/).filter(Boolean).length < 3) {
+    res.status(400).json({ error: 'ሙሉ ስም እስከ አያት (3 ስሞች) አልተሟላም።' });
+    return;
+  }
+  const body = req.body || {};
+  const finalGrade = body.assignedGrade ? Number(body.assignedGrade) : reqRow.calculatedGrade;
+  const student = store.users.get(Number(reqRow.userId));
+  if (student) {
+    student.status = 'ACTIVE';
+    student.assignedGrade = finalGrade;
+    store.users.set(student.id, student);
+  }
+  reqRow.status = 'APPROVED';
+  reqRow.calculatedGrade = finalGrade;
+  reqRow.division = division(finalGrade);
+  reqRow.verifiedFullName = Boolean(body.verifiedFullName ?? true);
+  reqRow.verifiedGrade = Boolean(body.verifiedGrade ?? true);
+  reqRow.verifiedEmail = Boolean(body.verifiedEmail ?? true);
+  reqRow.notes = String(body.notes || '').trim();
+  reqRow.updatedAt = now();
+  store.registrationRequests.set(reqRow.id, reqRow);
+  recordAuditLog(actor, 'REGISTRATION_APPROVE', 'registration_request', reqRow.id, `${reqRow.fullName} -> Grade ${finalGrade}`);
+  res.json({ ok: true, request: reqRow });
+});
+
+app.post('/api/registrations/:id/reject', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const reqRow = store.registrationRequests.get(Number(req.params.id));
+  if (!reqRow) {
+    res.status(404).json({ error: 'የምዝገባ ጥያቄው አልተገኘም።' });
+    return;
+  }
+  const isAuthorized =
+    ADMIN_STAFF_ROLES.includes(actor.role) ||
+    (actor.role === 'dept_head' && actor.department === 'member_admin') ||
+    Number(reqRow.assignedRegistrarId) === Number(actor.id);
+  if (!isAuthorized) {
+    res.status(403).json({ error: 'ይህን ምዝገባ ለመሰረዝ ፈቃድ የለዎትም።' });
+    return;
+  }
+  store.users.delete(Number(reqRow.userId));
+  reqRow.status = 'REJECTED';
+  reqRow.notes = String(req.body?.notes || '').trim();
+  reqRow.updatedAt = now();
+  store.registrationRequests.set(reqRow.id, reqRow);
+  recordAuditLog(actor, 'REGISTRATION_REJECT', 'registration_request', reqRow.id, `${reqRow.fullName}: ${reqRow.notes}`);
+  res.json({ ok: true, request: reqRow });
+});
+
+// Teacher Assignments & Student Transfers
+app.get('/api/teacher-assignments', requireAuth, (_req, res) => {
+  const rows = Array.from(store.teacherAssignments.values()).sort(sortNewest);
+  const users = Array.from(store.users.values());
+  res.json({
+    assignments: rows.map((r) => ({
+      ...r,
+      teacherName: users.find((u) => Number(u.id) === Number(r.teacherId))?.fullName || '',
+    })),
+  });
+});
+
+app.post('/api/teacher-assignments', requireAuth, (req: AuthedRequest, res) => {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const teacherId = Number(body.teacherId);
+  const grade = Number(body.grade);
+  const subject = String(body.subject || '').trim();
+  if (!teacherId || !grade || !subject) {
+    res.status(400).json({ error: 'መምህር፣ ክፍል እና የትምህርት ዓይነት ያስገቡ።' });
+    return;
+  }
+  const teacher = store.users.get(teacherId);
+  if (!teacher || teacher.role !== 'teacher') {
+    res.status(404).json({ error: 'መምህሩ አልተገኘም።' });
+    return;
+  }
+  const id = nextId('teacher_assignments');
+  const row = {
+    id,
+    teacherId,
+    grade,
+    subject,
+    term: String(body.term || '2018 ዓ.ም').trim(),
+    division: division(grade),
+    assignedBy: req.actor.id,
+    createdAt: now(),
+  };
+  store.teacherAssignments.set(id, row);
+  teacher.assignedGrade = grade;
+  teacher.subject = subject;
+  store.users.set(teacher.id, teacher);
+  recordAuditLog(req.actor, 'TEACHER_ASSIGN', 'teacher_assignment', id, `${teacher.fullName} -> ${grade}ኛ ክፍል (${subject})`);
+  res.status(201).json({ assignment: { ...row, teacherName: teacher.fullName } });
+});
+
+app.delete('/api/teacher-assignments/:id', requireAuth, (req: AuthedRequest, res) => {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  store.teacherAssignments.delete(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.get('/api/student-transfers', requireAuth, (_req, res) => {
+  const rows = Array.from(store.studentTransfers.values()).sort(sortNewest);
+  const users = Array.from(store.users.values());
+  res.json({
+    transfers: rows.map((r) => ({
+      ...r,
+      studentName: users.find((u) => Number(u.id) === Number(r.studentId))?.fullName || '',
+      transferredByName: users.find((u) => Number(u.id) === Number(r.transferredBy))?.fullName || '',
+    })),
+  });
+});
+
+app.post('/api/student-transfers', requireAuth, (req: AuthedRequest, res) => {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role) && req.actor.role !== 'dept_head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const studentId = Number(body.studentId);
+  const toGrade = Number(body.toGrade);
+  if (!studentId || toGrade < 1 || toGrade > 12) {
+    res.status(400).json({ error: 'ትክክለኛ ተማሪና አዲስ ክፍል (1-12) ይምረጡ።' });
+    return;
+  }
+  const student = store.users.get(studentId);
+  if (!student || student.role !== 'student') {
+    res.status(404).json({ error: 'ተማሪው አልተገኘም።' });
+    return;
+  }
+  const fromGrade = Number(student.assignedGrade || 1);
+  const id = nextId('student_transfers');
+  const row = {
+    id,
+    studentId,
+    fromGrade,
+    toGrade,
+    reason: String(body.reason || 'ዓመታዊ ዝውውር').trim(),
+    transferredBy: req.actor.id,
+    createdAt: now(),
+  };
+  store.studentTransfers.set(id, row);
+  student.assignedGrade = toGrade;
+  store.users.set(student.id, student);
+  recordAuditLog(req.actor, 'STUDENT_TRANSFER', 'student_transfer', id, `${student.fullName}: ${fromGrade}ኛ -> ${toGrade}ኛ`);
+  res.status(201).json({ transfer: { ...row, studentName: student.fullName, transferredByName: req.actor.fullName } });
+});
+
+// Admin stats
+app.get('/api/admin/stats', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'የአስተዳደር ስታቲስቲክስን ለማየት ፈቃድ ያስፈልጋል።' });
+    return;
+  }
+  await syncDeletedDriveRecords();
+  const users = Array.from(store.users.values());
+  const resources = Array.from(store.resources.values());
+  const reports = Array.from(store.reports.values());
+  const atts = Array.from(store.attendance.values());
+  const students = users.filter((u) => u.role === 'student' && u.status !== 'PENDING');
+
+  const studentsPerGrade = Array.from({ length: 12 }, (_, i) => {
+    const g = i + 1;
+    return {
+      grade: g,
+      label: `${g}ኛ ክፍል`,
+      division: division(g),
+      count: students.filter((s) => s.assignedGrade === g).length,
+    };
+  });
+
+  const divisionTotals = (
+    [
+      ['wetani', 'ወጣኒ (1ኛ - 4ኛ)'],
+      ['maekelawi', 'ማእከላዊ (5ኛ - 6ኛ)'],
+      ['wetat', 'ወጣት (7ኛ - 12ኛ)'],
+    ] as const
+  ).map(([d, label]) => ({
+    division: d,
+    label,
+    count: studentsPerGrade.filter((x) => x.division === d).reduce((n, x) => n + x.count, 0),
+  }));
+
+  const dates = [...new Set(atts.map((x) => x.date))].sort().slice(-30);
+  const attendanceTrends = dates.map((date) => {
+    const rows = atts.filter((x) => x.date === date);
+    const present = rows.filter((x) => x.status === 'present').length;
+    const absent = rows.filter((x) => x.status === 'absent').length;
+    const late = rows.filter((x) => x.status === 'late').length;
+    const excused = rows.filter((x) => x.status === 'excused').length;
+    const total = rows.length;
+    return { date, present, absent, late, excused, total, rate: total ? Math.round(((present + late) / total) * 100) : 0 };
+  });
+
+  const total = atts.length;
+  const attended = atts.filter((x) => ['present', 'late'].includes(x.status)).length;
+  res.json({
+    summary: {
+      totalStudents: students.length,
+      totalTeachers: users.filter((x) => x.role === 'teacher').length,
+      totalDeptMembers: users.filter((x) => ['dept_head', 'dept_member'].includes(x.role)).length,
+      attendanceRate: total ? Math.round((attended / total) * 100) : 0,
+      pendingReports: reports.filter((x) => x.status === 'pending').length,
+      totalResources: resources.length,
+    },
+    studentsPerGrade,
+    divisionTotals,
+    attendanceTrends,
+  });
+}));
+
+// Users
+app.get('/api/users', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const users = Array.from(store.users.values());
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    res.json({
+      users: users
+        .sort((x, y) => String(x.role).localeCompare(String(y.role)) || (x.assignedGrade || 0) - (y.assignedGrade || 0) || y.id - x.id)
+        .map(safeUser),
+    });
+    return;
+  }
+  if (actor.role === 'teacher') {
+    res.json({
+      users: actor.assignedGrade
+        ? users.filter((u) => u.role === 'student' && u.status !== 'PENDING' && u.assignedGrade === actor.assignedGrade).sort(sortName).map(safeUser)
+        : [],
+    });
+    return;
+  }
+  if (actor.role === 'dept_head') {
+    if (actor.department === 'member_admin') {
+      res.json({ users: users.slice().sort(sortName).map(safeUser) });
+      return;
+    }
+    res.json({
+      users: actor.department
+        ? users
+            .filter((u) => u.department === actor.department && ['dept_head', 'dept_member'].includes(u.role))
+            .sort((x, y) => String(x.role).localeCompare(String(y.role)) || sortName(x, y))
+            .map(safeUser)
+        : [],
+    });
+    return;
+  }
+  res.status(403).json({ error: 'ይህን መረጃ ለማየት ፈቃድ የለዎትም።' });
+});
+
+app.post('/api/users', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (!body.username || !body.password || !body.fullName) {
+    res.status(400).json({ error: 'ሙሉ ስም፣ የመግቢያ ስም እና የይለፍ ቃል ያስፈልጋሉ።' });
+    return;
+  }
+  const users = Array.from(store.users.values());
+  const username = String(body.username).trim();
+  const email = body.email ? String(body.email).trim().toLowerCase() : null;
+  if (users.some((u) => u.username === username)) {
+    res.status(409).json({ error: 'ይህ የመግቢያ ስም (Username) አስቀድሞ አለ።' });
+    return;
+  }
+  if (email && users.some((u) => u.email && String(u.email).toLowerCase() === email)) {
+    res.status(409).json({ error: 'ይህ ኢሜይል አድራሻ አስቀድሞ አለ።' });
+    return;
+  }
+
+  let role: string;
+  let dept = body.department || null;
+  let grade = body.assignedGrade ? Number(body.assignedGrade) : null;
+
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    if (!ALL_ROLES.includes(body.role)) {
+      res.status(400).json({ error: 'ትክክለኛ የስራ ድርሻ (Role) ይምረጡ።' });
+      return;
+    }
+    if (body.role === 'head' && actor.role !== 'head') {
+      res.status(403).json({ error: 'ዋና ሀላፊ መፍጠር የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+      return;
+    }
+    role = body.role;
+    if (role === 'student' && !grade && body.age) grade = gradeByAge(Number(body.age));
+  } else if (actor.role === 'dept_head' && actor.department) {
+    role = 'dept_member';
+    dept = actor.department;
+    grade = null;
+  } else {
+    res.status(403).json({ error: 'አዲስ አባል ወይም መምህር ለመመዝገብ ፈቃድ የለዎትም።' });
+    return;
+  }
+
+  const salt = crypto.randomBytes(16);
+  const peppered = Boolean(process.env.PASSWORD_PEPPER);
+  const id = nextId('users');
+  const u = {
+    id,
+    username,
+    email,
+    passwordHash: await hashPassword(String(body.password), salt, peppered),
+    passwordSalt: Array.from(salt),
+    peppered,
+    fullName: String(body.fullName).trim(),
+    role,
+    status: body.status || 'ACTIVE',
+    mustChangePassword: Boolean(body.mustChangePassword),
+    tokenVersion: 1,
+    age: body.age ? Number(body.age) : null,
+    educationLevel: body.educationLevel ? String(body.educationLevel).trim() : null,
+    assignedGrade: grade,
+    department: dept,
+    subDeptId: body.subDeptId || null,
+    subject: role === 'teacher' && body.subject ? String(body.subject).trim() : null,
+    phone: body.phone ? String(body.phone).trim() : null,
+    createdAt: now(),
+  };
+  store.users.set(id, u);
+  recordAuditLog(actor, 'USER_CREATE', 'user', id, `${u.fullName} (${u.role})`);
+  res.status(201).json({ user: safeUser(u) });
+}));
+
+app.patch('/api/users/:id', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const targetId = Number(req.params.id);
+  const u = store.users.get(targetId);
+  if (!u) {
+    res.status(404).json({ error: 'ተጠቃሚው አልተገኘም።' });
+    return;
+  }
+  if (!ADMIN_STAFF_ROLES.includes(actor.role) && actor.id !== targetId) {
+    res.status(403).json({ error: 'የሌላ ተጠቃሚ መረጃ ለማስተካከል ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const users = Array.from(store.users.values());
+  if (body.username && body.username.trim() !== u.username && users.some((x) => x.id !== targetId && x.username === String(body.username).trim())) {
+    res.status(409).json({ error: 'ይህ የመግቢያ ስም (Username) በሌላ ሰው ተይዟል።' });
+    return;
+  }
+
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    if (body.role !== undefined && !ALL_ROLES.includes(body.role)) {
+      res.status(400).json({ error: 'ትክክለኛ የስራ ድርሻ (Role) ይምረጡ።' });
+      return;
+    }
+    for (const k of ['fullName', 'username', 'email', 'age', 'educationLevel', 'assignedGrade', 'department', 'subDeptId', 'role', 'status', 'phone']) {
+      if (body[k] !== undefined) {
+        if (['age', 'assignedGrade'].includes(k)) {
+          u[k] = body[k] === '' || body[k] === null ? null : Number(body[k]);
+        } else if (k === 'email') {
+          u[k] = body[k] ? String(body[k]).trim().toLowerCase() : null;
+        } else {
+          u[k] = body[k] ? String(body[k]).trim() : null;
+        }
+      }
+    }
+    if (body.mustChangePassword !== undefined) u.mustChangePassword = Boolean(body.mustChangePassword);
+    if (u.role === 'teacher' && body.subject !== undefined) u.subject = body.subject ? String(body.subject).trim() : null;
+    else if (u.role !== 'teacher') u.subject = null;
+  } else {
+    for (const k of ['fullName', 'educationLevel', 'phone', 'email']) {
+      if (body[k] !== undefined) u[k] = body[k] ? String(body[k]).trim() : null;
+    }
+  }
+
+  if (body.password) {
+    const salt = crypto.randomBytes(16);
+    const peppered = Boolean(process.env.PASSWORD_PEPPER);
+    u.passwordHash = await hashPassword(String(body.password), salt, peppered);
+    u.passwordSalt = Array.from(salt);
+    u.peppered = peppered;
+    u.tokenVersion = Number(u.tokenVersion || 1) + 1;
+    delete u.password;
+    invalidateUserSessions(targetId);
+  }
+  store.users.set(targetId, u);
+  res.json({ user: safeUser(u) });
+}));
+
+app.delete('/api/users/:id', requireAuth, (req: AuthedRequest, res) => {
+  const targetId = Number(req.params.id);
+  if (!['head', 'deputy'].includes(req.actor.role)) {
+    res.status(403).json({ error: 'መለያ ለመሰረዝ የሀላፊ ፈቃድ ያስፈልጋል።' });
+    return;
+  }
+  if (req.actor.id === targetId) {
+    res.status(400).json({ error: 'የራስዎን መለያ መሰረዝ አይችሉም።' });
+    return;
+  }
+  store.users.delete(targetId);
+  invalidateUserSessions(targetId);
+  recordAuditLog(req.actor, 'USER_DELETE', 'user', targetId, 'User deleted');
+  res.json({ ok: true });
+});
+
+// Resources
+app.get('/api/resources', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  await syncDeletedDriveRecords();
+  const actor = req.actor;
+  let rows = Array.from(store.resources.values())
+    .map((r) => {
+      const u = store.users.get(r.uploadedBy);
+      return { ...r, uploaderName: u?.fullName || '', uploaderRole: u?.role || '' };
+    })
+    .sort(sortNewest);
+
+  if (actor.role === 'student' && actor.assignedGrade) {
+    const d = division(actor.assignedGrade);
+    rows = rows.filter((r) => (r.targetGrade == null && ['all', d].includes(r.targetDivision)) || r.targetGrade === actor.assignedGrade);
+  }
+  res.json({ resources: rows.map((r) => publicFileRecord(r, 'resource')) });
+}));
+
+app.post('/api/resources', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (!['head', 'deputy', 'secretary', 'teacher', 'dept_head'].includes(actor.role)) {
+    res.status(403).json({ error: 'የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (!String(body.title || '').trim()) {
+    res.status(400).json({ error: 'እባክዎ የትምህርት ግብአቱን ርዕስ ያስገቡ።' });
+    return;
+  }
+  const stored = finalizeToStoredFile(String(body.uploadId || '').trim(), actor.id);
+  if (!stored) {
+    res.status(400).json({ error: 'እባክዎ ፋይሉን በትክክል ይጫኑና ይጨርሱ።' });
+    return;
+  }
+  const rType = resourceType(stored.fileName, stored.mimeType, body.resourceType || body.fileType);
+  if (!rType) {
+    res.status(400).json({ error: 'የተፈቀዱት የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ Audio እና Video ናቸው።' });
+    return;
+  }
+
+  let grade = body.targetGrade ? Number(body.targetGrade) : null;
+  let div = body.targetDivision || 'all';
+  if (actor.role === 'teacher' && actor.assignedGrade && !grade && div === 'all') grade = actor.assignedGrade;
+  if (grade) div = division(grade);
+
+  const rawGroupId = body.groupId ?? body.group_id;
+  const groupId = rawGroupId ? String(rawGroupId).trim().slice(0, 80) : null;
+  const rawPartIndex = body.partIndex ?? body.part_index;
+  const parsedPartIndex = rawPartIndex !== undefined && rawPartIndex !== null && rawPartIndex !== '' ? Number(rawPartIndex) : null;
+  const partIndex = parsedPartIndex !== null && Number.isInteger(parsedPartIndex) ? parsedPartIndex : null;
+  const rawPartLabel = body.partLabel ?? body.part_label;
+  const partLabel = rawPartLabel ? String(rawPartLabel).trim().slice(0, 127) : null;
+  const rawPartFilename = body.partFilename ?? body.part_filename;
+  const partFilename = rawPartFilename ? preserveFileName(rawPartFilename) : (groupId ? stored.fileName : null);
+
+  const id = nextId('resources');
+  const r = {
+    id,
+    title: String(body.title).trim(),
+    description: String(body.description || '').trim(),
+    resourceType: rType,
+    fileUrl: '',
+    fileName: stored.fileName,
+    uploadId: stored.uploadId,
+    storageKey: stored.fileKey,
+    googleDriveFileIds: stored.googleDriveFileIds,
+    expectedDriveChunks: stored.expectedDriveChunks,
+    telegramFileIds: stored.telegramFileIds,
+    telegramParts: stored.telegramParts,
+    targetGrade: grade,
+    targetDivision: div,
+    uploadedBy: actor.id,
+    groupId,
+    partIndex,
+    partLabel,
+    partFilename,
+    expiresAt: Date.now() + FILE_TTL_MS,
+    createdAt: now(),
+  };
+  store.resources.set(id, r);
+  res.status(201).json({
+    resource: { ...publicFileRecord(r, 'resource'), uploaderName: actor.fullName, uploaderRole: actor.role },
+  });
+});
+
+app.delete('/api/resources/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const r = store.resources.get(id);
+  if (!r) {
+    res.status(404).json({ error: 'ግብአቱ አልተገኘም።' });
+    return;
+  }
+  if (!['head', 'deputy'].includes(req.actor.role) && r.uploadedBy !== req.actor.id) {
+    res.status(403).json({ error: 'ይህን ግብአት ለመሰረዝ ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (r.uploadId) {
+    const stage = store.uploads.get(r.uploadId);
+    if (stage) {
+      stage.cancelled = true;
+      store.uploads.delete(r.uploadId);
+    }
+  }
+  if (Array.isArray(r.googleDriveFileIds)) void trashGoogleDriveFiles(r.googleDriveFileIds);
+  if (r.storageKey) store.storedFiles.delete(r.storageKey);
+  store.resources.delete(id);
+  res.json({ ok: true });
+});
+
+// Exams
+app.get('/api/exams', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const grade = req.query.grade ? Number(req.query.grade) : null;
+  let rows = Array.from(store.exams.values());
+
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    if (grade) rows = rows.filter((e) => e.grade === grade);
+  } else if (actor.role === 'teacher') {
+    rows = actor.assignedGrade ? rows.filter((e) => e.grade === actor.assignedGrade) : [];
+  } else if (actor.role === 'student') {
+    rows = rows.filter((e) => e.studentId === actor.id);
+  } else {
+    rows = [];
+  }
+
+  rows = rows.map((e) => ({
+    ...e,
+    studentName: store.users.get(e.studentId)?.fullName || '',
+    recordedByName: store.users.get(e.recordedBy)?.fullName || '',
+  }));
+
+  rows.sort((x, y) =>
+    ['teacher', ...ADMIN_STAFF_ROLES].includes(actor.role)
+      ? x.grade - y.grade || String(x.studentName).localeCompare(String(y.studentName)) || y.id - x.id
+      : y.id - x.id
+  );
+  res.json({ exams: rows });
+});
+
+app.post('/api/exams', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (!['head', 'deputy', 'teacher'].includes(actor.role)) {
+    res.status(403).json({ error: 'የፈተና ውጤት ለመመዝገብ ፈቃድ የለዎትም።' });
+    return;
+  }
+  const student = store.users.get(Number(body.studentId));
+  if (!student || student.role !== 'student' || !student.assignedGrade) {
+    res.status(404).json({ error: 'ተማሪው አልተገኘም።' });
+    return;
+  }
+  if (actor.role === 'teacher' && actor.assignedGrade !== student.assignedGrade) {
+    res.status(403).json({ error: 'እርስዎ ከተመደቡበት ክፍል ውጪ ላሉ ተማሪዎች ውጤት ማስገባት አይችሉም።' });
+    return;
+  }
+  const score = Number(body.score);
+  const max = Number(body.maxScore || 100);
+  if (Number.isNaN(score) || score < 0 || score > max) {
+    res.status(400).json({ error: `ውጤቱ ከ0 እስከ ${max} መካከል መሆን አለበት።` });
+    return;
+  }
+  const id = nextId('exams');
+  const e = {
+    id,
+    studentId: student.id,
+    grade: student.assignedGrade,
+    subject: String(body.subject || 'አጠቃላይ ትምህርት').trim(),
+    examTitle: String(body.examTitle || 'ፈተና').trim(),
+    score,
+    maxScore: max,
+    term: String(body.term || '1ኛ መንፈቅ ዓመት').trim(),
+    remarks: String(body.remarks || '').trim(),
+    recordedBy: actor.id,
+    updatedAt: now(),
+  };
+  store.exams.set(id, e);
+  res.status(201).json({ exam: { ...e, studentName: student.fullName, recordedByName: actor.fullName } });
+});
+
+app.patch('/api/exams/:id', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const id = Number(req.params.id);
+  const e = store.exams.get(id);
+  if (!e) {
+    res.status(404).json({ error: 'የፈተና ውጤቱ አልተገኘም።' });
+    return;
+  }
+  if (!['head', 'deputy'].includes(actor.role) && !(actor.role === 'teacher' && actor.assignedGrade === e.grade)) {
+    res.status(403).json({ error: 'ይህን ውጤት ለማስተካከል ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const max = body.maxScore !== undefined ? Number(body.maxScore) : e.maxScore;
+  const score = body.score !== undefined ? Number(body.score) : e.score;
+  if (Number.isNaN(score) || score < 0 || score > max) {
+    res.status(400).json({ error: `ውጤቱ ከ0 እስከ ${max} መካከል መሆን አለበት።` });
+    return;
+  }
+  for (const k of ['subject', 'examTitle', 'term', 'remarks']) {
+    if (body[k] !== undefined) e[k] = String(body[k]).trim();
+  }
+  e.score = score;
+  e.maxScore = max;
+  e.updatedAt = now();
+  store.exams.set(id, e);
+  res.json({
+    exam: {
+      ...e,
+      studentName: store.users.get(e.studentId)?.fullName || '',
+      recordedByName: store.users.get(e.recordedBy)?.fullName || '',
+    },
+  });
+});
+
+app.delete('/api/exams/:id', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const id = Number(req.params.id);
+  const e = store.exams.get(id);
+  if (!e) {
+    res.status(404).json({ error: 'የፈተና ውጤቱ አልተገኘም።' });
+    return;
+  }
+  if (!['head', 'deputy'].includes(actor.role) && !(actor.role === 'teacher' && actor.assignedGrade === e.grade)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  store.exams.delete(id);
+  res.json({ ok: true });
+});
+
+// Attendance (Excel-like Batch Grid + 3 Consecutive Absences Alert)
+function computeAbsenceAlerts(attendanceRows: any[], users: any[]) {
+  const byStudent = new Map<number, any[]>();
+  for (const row of attendanceRows) {
+    if (!byStudent.has(row.studentId)) byStudent.set(row.studentId, []);
+    byStudent.get(row.studentId)!.push(row);
+  }
+  const alerts: any[] = [];
+  for (const [studentId, list] of byStudent.entries()) {
+    const sorted = list.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    let streak = 0;
+    const recentDates: string[] = [];
+    for (const item of sorted) {
+      if (item.status === 'absent') {
+        streak++;
+        recentDates.push(item.date);
+      } else {
+        break;
+      }
+    }
+    if (streak >= 3) {
+      const stu = users.find((u) => Number(u.id) === Number(studentId));
+      alerts.push({
+        studentId,
+        studentName: stu?.fullName || '',
+        grade: stu?.assignedGrade || sorted[0]?.grade || 1,
+        consecutiveAbsences: streak,
+        recentDates: recentDates.slice(0, 5),
+      });
+    }
+  }
+  return alerts.sort((a, b) => b.consecutiveAbsences - a.consecutiveAbsences);
+}
+
+app.get('/api/attendance', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const date = req.query.date ? String(req.query.date) : null;
+  const grade = req.query.grade ? Number(req.query.grade) : null;
+  const allAtt = Array.from(store.attendance.values());
+  let rows = allAtt.slice();
+
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    if (grade) rows = rows.filter((x) => x.grade === grade);
+    if (date) rows = rows.filter((x) => x.date === date);
+  } else if (actor.role === 'teacher') {
+    rows = actor.assignedGrade ? rows.filter((x) => x.grade === actor.assignedGrade && (!date || x.date === date)) : [];
+  } else if (actor.role === 'student') {
+    rows = rows.filter((x) => x.studentId === actor.id);
+  } else {
+    rows = [];
+  }
+
+  rows = rows
+    .map((x) => ({
+      ...x,
+      studentName: store.users.get(x.studentId)?.fullName || '',
+      recordedByName: store.users.get(x.recordedBy)?.fullName || '',
+    }))
+    .sort((x, y) => String(y.date).localeCompare(String(x.date)) || x.grade - y.grade || String(x.studentName).localeCompare(String(y.studentName)));
+
+  const users = Array.from(store.users.values());
+  const absenceAlerts =
+    store.systemSettings.absence_alerts && ['head', 'deputy', 'secretary', 'teacher'].includes(actor.role)
+      ? computeAbsenceAlerts(actor.role === 'teacher' ? allAtt.filter((r) => r.grade === actor.assignedGrade) : allAtt, users)
+      : [];
+
+  res.json({ attendance: rows, absenceAlerts });
+});
+
+app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (!['head', 'deputy', 'secretary', 'teacher'].includes(actor.role)) {
+    res.status(403).json({ error: 'አቴንዳንስ ለመመዝገብ ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (!Array.isArray(body.entries) || !body.entries.length) {
+    res.status(400).json({ error: 'እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።' });
+    return;
+  }
+
+  let saved = 0;
+  for (const item of body.entries) {
+    const targetDate = String(item.date || body.date || '').trim();
+    if (!targetDate) continue;
+    const s = store.users.get(Number(item.studentId));
+    if (!s || s.role !== 'student' || !s.assignedGrade) continue;
+    if (actor.role === 'teacher' && actor.assignedGrade !== s.assignedGrade) {
+      res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።' });
+      return;
+    }
+    const existing = Array.from(store.attendance.values()).find((x) => x.studentId === s.id && x.date === targetDate);
+    const id = existing?.id || nextId('attendance');
+    const row = {
+      ...(existing || {}),
+      id,
+      studentId: s.id,
+      grade: s.assignedGrade,
+      date: targetDate,
+      status: item.status,
+      note: item.note || '',
+      recordedBy: actor.id,
+      createdAt: existing?.createdAt || now(),
+    };
+    store.attendance.set(id, row);
+    saved++;
+  }
+  recordAuditLog(actor, 'ATTENDANCE_BATCH_SAVE', 'attendance', `${saved}_cells`, `Saved ${saved} attendance cells`);
+  res.json({ ok: true, saved });
+});
+
+// Reports
+app.get('/api/reports', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  await syncDeletedDriveRecords();
+  const actor = req.actor;
+  let rows = Array.from(store.reports.values()).map((r) => ({
+    ...r,
+    submitterName: store.users.get(r.submittedBy)?.fullName || '',
+  }));
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    // all
+  } else if (actor.role === 'dept_head' && actor.department) {
+    rows = rows.filter((x) => x.department === actor.department);
+  } else {
+    rows = [];
+  }
+  rows.sort(sortNewest);
+  res.json({ reports: rows.map((r) => publicFileRecord(r, 'report')) });
+}));
+
+app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (actor.role !== 'dept_head' || !actor.department) {
+    res.status(403).json({ error: 'ሪፖርት ማቅረብ የሚችሉት የክፍል ተመዳቢ ሀላፊዎች ብቻ ናቸው።' });
+    return;
+  }
+  if (!body.title || !body.content) {
+    res.status(400).json({ error: 'እባክዎ የሪፖርቱን ርዕስና የፅሁፍ ዝርዝር ያስገቡ።' });
+    return;
+  }
+
+  let pdfName: string | null = null;
+  let storageKey: string | null = null;
+  let uploadId: string | null = null;
+  let googleDriveFileIds: Array<string | null> = [];
+  let expectedDriveChunks: number | undefined;
+  let telegramFileIds: Array<string | null> = [];
+  if (body.uploadId) {
+    const stored = finalizeToStoredFile(String(body.uploadId).trim(), actor.id);
+    if (!stored || resourceType(stored.fileName, stored.mimeType, 'pdf') !== 'pdf') {
+      res.status(400).json({ error: 'ለሪፖርት ማያያዣ የተፈቀደው PDF ፋይል ብቻ ነው።' });
+      return;
+    }
+    pdfName = stored.fileName;
+    storageKey = stored.fileKey;
+    uploadId = stored.uploadId;
+    googleDriveFileIds = stored.googleDriveFileIds;
+    expectedDriveChunks = stored.expectedDriveChunks;
+    telegramFileIds = stored.telegramFileIds;
+  }
+
+  const id = nextId('reports');
+  const r = {
+    id,
+    department: actor.department,
+    submittedBy: actor.id,
+    title: String(body.title).trim(),
+    content: String(body.content).trim(),
+    pdfUrl: null,
+    pdfName,
+    uploadId,
+    storageKey,
+    googleDriveFileIds,
+    expectedDriveChunks,
+    telegramFileIds,
+    expiresAt: storageKey ? Date.now() + FILE_TTL_MS : null,
+    status: 'pending',
+    createdAt: now(),
+  };
+  store.reports.set(id, r);
+  res.status(201).json({ report: { ...publicFileRecord(r, 'report'), submitterName: actor.fullName } });
+});
+
+function handleReviewReport(req: AuthedRequest, res: Response) {
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const r = store.reports.get(Number(req.params.id));
+  if (r) {
+    r.status = req.body?.status === 'reviewed' ? 'reviewed' : 'pending';
+    store.reports.set(r.id, r);
+  }
+  res.json({ ok: true });
+}
+
+function handleDeleteReport(req: AuthedRequest, res: Response) {
+  const id = Number(req.params.id);
+  const r = store.reports.get(id);
+  if (!r) {
+    res.status(404).json({ error: 'ሪፖርቱ አልተገኘም።' });
+    return;
+  }
+  if (!['head', 'deputy'].includes(req.actor.role) && !(req.actor.role === 'dept_head' && r.submittedBy === req.actor.id)) {
+    res.status(403).json({ error: 'ይህን ሪፖርት ለመሰረዝ ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (Array.isArray(r.googleDriveFileIds)) void trashGoogleDriveFiles(r.googleDriveFileIds);
+  if (r.storageKey) store.storedFiles.delete(r.storageKey);
+  store.reports.delete(id);
+  res.json({ ok: true });
+}
+
+app.patch('/api/reports/:id', requireAuth, handleReviewReport);
+app.patch('/api/departments/reports/:id', requireAuth, handleReviewReport);
+app.delete('/api/reports/:id', requireAuth, handleDeleteReport);
+app.delete('/api/departments/reports/:id', requireAuth, handleDeleteReport);
+
+// Directives
+app.get('/api/directives', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  let rows = Array.from(store.directives.values()).map((d) => {
+    const u = store.users.get(d.senderId);
+    return { ...d, senderName: u?.fullName || '', senderRole: u?.role || '' };
+  });
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    // all
+  } else if (actor.role === 'dept_head' && actor.department) {
+    rows = rows.filter((d) => d.targetDepartment === actor.department);
+  } else if (actor.role === 'dept_member' && actor.department) {
+    rows = rows.filter((d) => d.targetDepartment === actor.department && d.targetScope === 'dept_members');
+  } else {
+    rows = [];
+  }
+  rows.sort(sortNewest);
+  res.json({ directives: rows });
+});
+
+app.post('/api/directives', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (!body.title || !body.body) {
+    res.status(400).json({ error: 'እባክዎ የትዕዛዙን ርዕስና ዝርዝር መልእክት ያስገቡ።' });
+    return;
+  }
+  let target: string;
+  let scope: 'dept_head' | 'dept_members';
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    if (!body.targetDepartment) {
+      res.status(400).json({ error: 'እባክዎ ትዕዛዙ የሚላክለትን ክፍል ይምረጡ።' });
+      return;
+    }
+    target = body.targetDepartment;
+    scope = 'dept_head';
+  } else if (actor.role === 'dept_head' && actor.department) {
+    target = actor.department;
+    scope = 'dept_members';
+  } else {
+    res.status(403).json({ error: 'ትዕዛዝ ለማስተላለፍ ፈቃድ የለዎትም።' });
+    return;
+  }
+  const id = nextId('directives');
+  const d = {
+    id,
+    senderId: actor.id,
+    targetDepartment: target,
+    targetScope: scope,
+    title: String(body.title).trim(),
+    body: String(body.body).trim(),
+    status: 'active',
+    createdAt: now(),
+  };
+  store.directives.set(id, d);
+  res.status(201).json({ directive: { ...d, senderName: actor.fullName, senderRole: actor.role } });
+});
+
+app.patch('/api/directives/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const d = store.directives.get(id);
+  if (!d) {
+    res.status(404).json({ error: 'ትዕዛዙ አልተገኘም።' });
+    return;
+  }
+  if (!ADMIN_STAFF_ROLES.includes(req.actor.role) && req.actor.department !== d.targetDepartment) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  d.status = 'acknowledged';
+  store.directives.set(id, d);
+  res.json({ ok: true });
+});
+
+// Department materials
+app.get('/api/dept-materials', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  await syncDeletedDriveRecords();
+  const actor = req.actor;
+  let rows = Array.from(store.materials.values()).map((m) => ({
+    ...m,
+    uploaderName: store.users.get(m.uploadedBy)?.fullName || '',
+  }));
+  if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    // all
+  } else if (['dept_head', 'dept_member'].includes(actor.role) && actor.department) {
+    rows = rows.filter((m) => m.department === actor.department);
+  } else {
+    rows = [];
+  }
+  rows.sort(sortNewest);
+  res.json({ materials: rows.map((m) => publicFileRecord(m, 'material')) });
+}));
+
+app.post('/api/dept-materials', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  if (actor.role !== 'dept_head' || !actor.department) {
+    res.status(403).json({ error: 'ለክፍል አባላት ፋይል መስጠት የሚችሉት የክፍሉ ተመዳቢ ሀላፊዎች ብቻ ናቸው።' });
+    return;
+  }
+  if (!body.title || !body.uploadId) {
+    res.status(400).json({ error: 'እባክዎ ርዕስና ፋይል ያስገቡ።' });
+    return;
+  }
+  const stored = finalizeToStoredFile(String(body.uploadId).trim(), actor.id);
+  const rType = stored ? resourceType(stored.fileName, stored.mimeType, body.fileType || body.resourceType) : null;
+  if (!stored || !rType) {
+    res.status(400).json({ error: 'የማይታወቅ የፋይል አይነት ነው።' });
+    return;
+  }
+  const perms = getDeptPermission(actor.department);
+  const cat = filePermissionCategory(stored.fileName, stored.mimeType);
+  const allowed =
+    cat === 'pdf'
+      ? perms.allowPdf
+      : cat === 'excel'
+      ? perms.allowExcel
+      : cat === 'ppt'
+      ? perms.allowPpt
+      : cat === 'audio'
+      ? perms.allowAudio
+      : cat === 'video'
+      ? perms.allowVideo
+      : perms.allowDoc;
+  if (!allowed) {
+    res.status(403).json({ error: `ለዚህ ክፍል (${cat}) አይነት ፋይል መጫን አልተፈቀደም።` });
+    return;
+  }
+
+  const rawGroupId = body.groupId ?? body.group_id;
+  const groupId = rawGroupId ? String(rawGroupId).trim().slice(0, 80) : null;
+  const rawPartIndex = body.partIndex ?? body.part_index;
+  const parsedPartIndex = rawPartIndex !== undefined && rawPartIndex !== null && rawPartIndex !== '' ? Number(rawPartIndex) : null;
+  const partIndex = parsedPartIndex !== null && Number.isInteger(parsedPartIndex) ? parsedPartIndex : null;
+  const rawPartLabel = body.partLabel ?? body.part_label;
+  const partLabel = rawPartLabel ? String(rawPartLabel).trim().slice(0, 127) : null;
+  const rawPartFilename = body.partFilename ?? body.part_filename;
+  const partFilename = rawPartFilename ? preserveFileName(rawPartFilename) : (groupId ? stored.fileName : null);
+
+  const id = nextId('materials');
+  const m = {
+    id,
+    department: actor.department,
+    title: String(body.title).trim(),
+    description: String(body.description || '').trim(),
+    fileType: rType,
+    fileUrl: '',
+    fileName: stored.fileName,
+    uploadId: stored.uploadId,
+    storageKey: stored.fileKey,
+    googleDriveFileIds: stored.googleDriveFileIds,
+    expectedDriveChunks: stored.expectedDriveChunks,
+    telegramFileIds: stored.telegramFileIds,
+    telegramParts: stored.telegramParts,
+    uploadedBy: actor.id,
+    groupId,
+    partIndex,
+    partLabel,
+    partFilename,
+    expiresAt: Date.now() + FILE_TTL_MS,
+    createdAt: now(),
+  };
+  store.materials.set(id, m);
+  res.status(201).json({ material: { ...publicFileRecord(m, 'material'), uploaderName: actor.fullName } });
+});
+
+function handleDeleteMaterial(req: AuthedRequest, res: Response) {
+  const id = Number(req.params.id);
+  const m = store.materials.get(id);
+  if (!m) {
+    res.status(404).json({ error: 'ፋይሉ አልተገኘም።' });
+    return;
+  }
+  if (!['head', 'deputy'].includes(req.actor.role) && m.uploadedBy !== req.actor.id) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  if (m.uploadId) {
+    const stage = store.uploads.get(m.uploadId);
+    if (stage) {
+      stage.cancelled = true;
+      store.uploads.delete(m.uploadId);
+    }
+  }
+  if (Array.isArray(m.googleDriveFileIds)) void trashGoogleDriveFiles(m.googleDriveFileIds);
+  if (m.storageKey) store.storedFiles.delete(m.storageKey);
+  store.materials.delete(id);
+  res.json({ ok: true });
+}
+
+app.delete('/api/dept-materials/:id', requireAuth, handleDeleteMaterial);
+app.delete('/api/departments/materials/:id', requireAuth, handleDeleteMaterial);
+
+// Targeted messages
+app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  let rows = Array.from(store.messages.values())
+    .map((m) => {
+      const u = store.users.get(m.senderId);
+      return { ...m, senderName: u?.fullName || '', senderRole: u?.role || '', senderDepartment: u?.department || null };
+    })
+    .sort(sortNewest);
+
+  const can = ADMIN_STAFF_ROLES.includes(actor.role) || (['dept_head', 'dept_member'].includes(actor.role) && actor.department === 'member_admin');
+  if (!can) {
+    rows = rows.filter((m) => {
+      if (m.targetType === 'all') return true;
+      if (actor.role === 'student' && actor.assignedGrade) {
+        if (m.targetType === 'grade' && Number(m.targetValue) === actor.assignedGrade) return true;
+        if (m.targetType === 'division' && m.targetValue === division(actor.assignedGrade)) return true;
+      }
+      if (actor.role === 'teacher') {
+        if (m.targetType === 'teachers') return true;
+        if (actor.assignedGrade && m.targetType === 'grade' && Number(m.targetValue) === actor.assignedGrade) return true;
+        if (actor.assignedGrade && m.targetType === 'division' && m.targetValue === division(actor.assignedGrade)) return true;
+      }
+      if (['dept_head', 'dept_member'].includes(actor.role) && actor.department && m.targetType === 'department' && m.targetValue === actor.department) {
+        return true;
+      }
+      return false;
+    });
+  }
+  res.json({ messages: rows });
+});
+
+app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  const can = ADMIN_STAFF_ROLES.includes(actor.role) || (['dept_head', 'dept_member'].includes(actor.role) && actor.department === 'member_admin');
+  if (!can) {
+    res.status(403).json({
+      error: 'መልእክት ለሁሉም ክፍላት ማስተላለፍ የሚችሉት የሰንበት ትምህርት ቤት ሀላፊ፣ የአባላት አስተዳደር ሀላፊ እና የአባላት አስተዳደር ክፍል አባላት ብቻ ናቸው።',
+    });
+    return;
+  }
+  if (!body.targetType || !body.targetValue || !body.title || !body.body) {
+    res.status(400).json({ error: 'እባክዎ ተቀባይ ክፍል፣ ርዕስ እና መልእክት ያስገቡ።' });
+    return;
+  }
+  const id = nextId('messages');
+  const m = {
+    id,
+    senderId: actor.id,
+    targetType: String(body.targetType),
+    targetValue: String(body.targetValue),
+    title: String(body.title).trim(),
+    body: String(body.body).trim(),
+    createdAt: now(),
+  };
+  store.messages.set(id, m);
+  res.status(201).json({
+    message: { ...m, senderName: actor.fullName, senderRole: actor.role, senderDepartment: actor.department || null },
+  });
+});
+
+// Finance Double-Entry & Immutable Ledger
+function financeAccess(actor: any, write = false): string | null {
+  if (!['head', 'deputy', 'accountant'].includes(actor?.role)) return 'የፋይናንስ መረጃን ለማየት ፈቃድ የለዎትም።';
+  if (write && !['accountant', 'head'].includes(actor.role)) return 'የሂሳብ መዝገብ ለመቀየር የሂሳብ ሹም ወይም የዋና ሀላፊ ፈቃድ ያስፈልጋል።';
+  return null;
+}
+
+function publicTransaction(tx: any) {
+  const { receiptStorageKey: _rsk, ...rest } = tx;
+  return rest;
+}
+
+app.get('/api/finance', requireAuth, (req: AuthedRequest, res) => {
+  const denied = financeAccess(req.actor, false);
+  if (denied) {
+    res.status(403).json({ error: denied });
+    return;
+  }
+  const month = String(req.query.month || new Date().toISOString().slice(0, 7));
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    res.status(400).json({ error: 'የወሩ ቅርጽ ትክክል አይደለም።' });
+    return;
+  }
+  const from = String(req.query.from || '');
+  const to = String(req.query.to || '');
+  const type = String(req.query.type || '');
+  const category = String(req.query.category || '');
+
+  const allTx = Array.from(store.financeTransactions.values());
+  let totalIncomeCents = 0;
+  let totalExpenseCents = 0;
+  for (const t of allTx) {
+    if (t.status === 'voided') continue;
+    const cents = Number(t.amountCents ?? Math.round(Number(t.amount || 0) * 100));
+    if (t.type === 'income') totalIncomeCents += cents;
+    else if (t.type === 'expense') totalExpenseCents += cents;
+  }
+
+  let filtered = allTx.slice();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(from)) filtered = filtered.filter((t) => t.transactionDate >= from);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(to)) filtered = filtered.filter((t) => t.transactionDate <= to);
+  if (['income', 'expense'].includes(type)) filtered = filtered.filter((t) => t.type === type);
+  if (category) filtered = filtered.filter((t) => t.category === category || t.categoryId === category);
+
+  filtered.sort((a, b) => String(b.transactionDate).localeCompare(String(a.transactionDate)) || String(b.createdAt).localeCompare(String(a.createdAt)));
+
+  const members = Array.from(store.users.values()).filter((u) => ['student', 'dept_member'].includes(u.role) && u.status !== 'PENDING');
+  const contributions = members
+    .map((u) => {
+      const c = store.memberContributions.get(`${u.id}:${month}`);
+      return {
+        memberId: u.id,
+        memberName: u.fullName,
+        role: u.role,
+        grade: u.assignedGrade || null,
+        status: c?.status || 'unpaid',
+        amount: Number(c?.amount || 0),
+        expectedCents: Number(c?.expectedCents || 0),
+        paidCents: Number(c?.paidCents || 0),
+        transactionId: c?.transactionId || null,
+        paidAt: c?.paidAt || null,
+      };
+    })
+    .sort((a, b) => a.memberName.localeCompare(b.memberName));
+
+  res.json({
+    accounts: Array.from(store.financeAccounts.values()),
+    categories: Array.from(store.financeCategories.values()),
+    transactions: filtered.map(publicTransaction),
+    summary: {
+      totalIncome: totalIncomeCents / 100,
+      totalExpenses: totalExpenseCents / 100,
+      balance: (totalIncomeCents - totalExpenseCents) / 100,
+    },
+    contributions,
+    auditLogs: store.auditLogs.filter((l) => String(l.entity_type || '').startsWith('finance')).slice(0, 100),
+    month,
+    canWrite: ['accountant', 'head'].includes(req.actor.role),
+  });
+});
+
+app.post('/api/finance/accounts', requireAuth, (req: AuthedRequest, res) => {
+  const denied = financeAccess(req.actor, true);
+  if (denied) {
+    res.status(403).json({ error: denied });
+    return;
+  }
+  const body = req.body || {};
+  const name = String(body.name || '').trim();
+  const accountType = ['cash', 'bank', 'mobile'].includes(body.accountType) ? body.accountType : 'cash';
+  if (!name) {
+    res.status(400).json({ error: 'የሂሳብ መዝገብ ስም ያስገቡ።' });
+    return;
+  }
+  const id = `acc_${crypto.randomUUID().slice(0, 8)}`;
+  const account = { id, name, accountType, currentBalanceCents: 0, isActive: true, createdAt: now() };
+  store.financeAccounts.set(id, account);
+  recordAuditLog(req.actor, 'FINANCE_ACCOUNT_CREATE', 'finance_account', id, name);
+  res.status(201).json({ account });
+});
+
+app.post('/api/finance/transactions', requireAuth, (req: AuthedRequest, res) => {
+  const denied = financeAccess(req.actor, true);
+  if (denied) {
+    res.status(403).json({ error: denied });
+    return;
+  }
+  const body = req.body || {};
+  const type = body.type;
+  const category = String(body.category || body.categoryId || 'other');
+  const accountId = String(body.accountId || 'acc_cash');
+  const amountCents = body.amountCents != null ? Math.round(Number(body.amountCents)) : Math.round(Number(body.amount || 0) * 100);
+  const date = String(body.transactionDate || new Date().toISOString().slice(0, 10));
+
+  if (!['income', 'expense'].includes(type) || !Number.isInteger(amountCents) || amountCents <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    res.status(400).json({ error: 'የገቢ/ወጪ መረጃውን በትክክል ያስገቡ።' });
+    return;
+  }
+
+  let receiptStorageKey: string | null = null;
+  let receiptFileName: string | null = null;
+  if (body.receiptUploadId) {
+    const stored = finalizeToStoredFile(String(body.receiptUploadId).trim(), req.actor.id);
+    if (!stored) {
+      res.status(400).json({ error: 'የደረሰኙ ፋይል አልተገኘም፤ እባክዎ እንደገና ይጫኑ።' });
+      return;
+    }
+    receiptStorageKey = stored.fileKey;
+    receiptFileName = stored.fileName;
+  }
+
+  const status = body.requireApproval ? 'pending' : 'approved';
+  const id = crypto.randomUUID().replace(/-/g, '');
+  const txCode = `TX-${date.slice(0, 4)}-${id.slice(0, 5).toUpperCase()}`;
+  const tx = {
+    id,
+    txCode,
+    type,
+    category,
+    accountId,
+    categoryId: category,
+    amount: amountCents / 100,
+    amountCents,
+    description: String(body.description || '').trim(),
+    partyName: String(body.partyName || '').trim(),
+    memberId: body.memberId ? Number(body.memberId) : null,
+    dateEt: String(body.dateEt || ''),
+    transactionDate: date,
+    status,
+    reversalOfId: null,
+    recordedBy: String(req.actor.id),
+    approvedBy: status === 'approved' ? String(req.actor.id) : null,
+    receiptFileName,
+    receiptStorageKey,
+    createdAt: now(),
+  };
+  store.financeTransactions.set(id, tx);
+  if (status === 'approved') {
+    const acc = store.financeAccounts.get(accountId);
+    if (acc) {
+      acc.currentBalanceCents += type === 'income' ? amountCents : -amountCents;
+      store.financeAccounts.set(accountId, acc);
+    }
+  }
+  recordAuditLog(req.actor, 'FINANCE_TX_CREATE', 'finance_transaction', id, `${txCode} ${type} ${(amountCents / 100).toFixed(2)} (${status})`);
+  res.status(201).json({ ok: true, id, txCode, transaction: publicTransaction(tx) });
+});
+
+app.post('/api/finance/transactions/:id/approve', requireAuth, (req: AuthedRequest, res) => {
+  const denied = financeAccess(req.actor, true);
+  if (denied) {
+    res.status(403).json({ error: denied });
+    return;
+  }
+  const id = String(req.params.id);
+  const tx = store.financeTransactions.get(id);
+  if (!tx) {
+    res.status(404).json({ error: 'ግብይቱ አልተገኘም።' });
+    return;
+  }
+  if (tx.status !== 'pending') {
+    res.status(409).json({ error: 'ይህ ግብይት ቀድሞ ተወስኗል።' });
+    return;
+  }
+  tx.status = 'approved';
+  tx.approvedBy = String(req.actor.id);
+  store.financeTransactions.set(id, tx);
+  const acc = store.financeAccounts.get(tx.accountId || 'acc_cash');
+  if (acc) {
+    acc.currentBalanceCents += tx.type === 'income' ? Number(tx.amountCents || 0) : -Number(tx.amountCents || 0);
+    store.financeAccounts.set(acc.id, acc);
+  }
+  recordAuditLog(req.actor, 'FINANCE_TX_APPROVE', 'finance_transaction', id, `Approved ${tx.txCode || id}`);
+  res.json({ ok: true });
+});
+
+app.post('/api/finance/transactions/:id/reverse', requireAuth, (req: AuthedRequest, res) => {
+  const denied = financeAccess(req.actor, true);
+  if (denied) {
+    res.status(403).json({ error: denied });
+    return;
+  }
+  const id = String(req.params.id);
+  const tx = store.financeTransactions.get(id);
+  if (!tx) {
+    res.status(404).json({ error: 'ግብይቱ አልተገኘም።' });
+    return;
+  }
+  if (tx.status === 'voided') {
+    res.status(409).json({ error: 'ይህ ግብይት ቀድሞ ተሰርዟል (Voided)።' });
+    return;
+  }
+  const reason = String(req.body?.reason || 'ማስተካከያ (Reversal)').trim();
+  const revId = crypto.randomUUID().replace(/-/g, '');
+  const revCode = `REV-${tx.txCode || id.slice(0, 6)}`;
+  const origCents = Number(tx.amountCents ?? Math.round(Number(tx.amount || 0) * 100));
+  const oppType = tx.type === 'income' ? 'expense' : 'income';
+
+  const wasApproved = tx.status === 'approved';
+  tx.status = 'voided';
+  store.financeTransactions.set(id, tx);
+
+  const revTx = {
+    id: revId,
+    txCode: revCode,
+    type: oppType,
+    category: tx.category,
+    accountId: tx.accountId || 'acc_cash',
+    categoryId: tx.categoryId || tx.category,
+    amount: origCents / 100,
+    amountCents: origCents,
+    description: `Reversal of ${tx.txCode || id}: ${reason}`,
+    partyName: tx.partyName || '',
+    memberId: tx.memberId || null,
+    dateEt: tx.dateEt || '',
+    transactionDate: now().slice(0, 10),
+    status: 'approved',
+    reversalOfId: id,
+    recordedBy: String(req.actor.id),
+    approvedBy: String(req.actor.id),
+    receiptFileName: null,
+    receiptStorageKey: null,
+    createdAt: now(),
+  };
+  store.financeTransactions.set(revId, revTx);
+
+  if (wasApproved) {
+    const acc = store.financeAccounts.get(tx.accountId || 'acc_cash');
+    if (acc) {
+      acc.currentBalanceCents += tx.type === 'income' ? -origCents : origCents;
+      store.financeAccounts.set(acc.id, acc);
+    }
+  }
+  recordAuditLog(req.actor, 'FINANCE_TX_REVERSE', 'finance_transaction', id, `Reversed ${tx.txCode || id} -> ${revCode}: ${reason}`);
+  res.json({ ok: true, reversalId: revId, reversalCode: revCode });
+});
+
+app.delete('/api/finance/transactions/:id', requireAuth, (_req, res) => {
+  res.status(405).json({ error: 'ግብይት በቀጥታ አይሰረዝም (Immutable Ledger)፤ እባክዎ በተቃራኒ ማስተካከያ (Reversal) ይጠቀሙ።' });
+});
+
+app.post('/api/finance/contributions', requireAuth, (req: AuthedRequest, res) => {
+  const denied = financeAccess(req.actor, true);
+  if (denied) {
+    res.status(403).json({ error: denied });
+    return;
+  }
+  const body = req.body || {};
+  const memberId = String(body.memberId || '');
+  const month = String(body.month || '');
+  const status = body.status === 'paid' ? 'paid' : 'unpaid';
+  const amount = Number(body.amount || 0);
+
+  if (!/^\d+$/.test(memberId) || !/^\d{4}-\d{2}$/.test(month) || !Number.isFinite(amount) || amount < 0) {
+    res.status(400).json({ error: 'የወርሃዊ መዋጮ መረጃው ትክክል አይደለም።' });
+    return;
+  }
+  const user = store.users.get(Number(memberId));
+  if (!user || !['student', 'dept_member'].includes(user.role)) {
+    res.status(404).json({ error: 'አባሉ አልተገኘም።' });
+    return;
+  }
+
+  const amountCents = Math.round(amount * 100);
+  const key = `${memberId}:${month}`;
+  const old = store.memberContributions.get(key);
+  let transactionId: string | null = old?.transactionId || null;
+
+  if (status === 'paid' && !transactionId && amountCents > 0) {
+    transactionId = crypto.randomUUID().replace(/-/g, '');
+    const txCode = `DUE-${month.replace('-', '')}-${memberId}`;
+    store.financeTransactions.set(transactionId, {
+      id: transactionId,
+      txCode,
+      type: 'income',
+      category: 'monthly_contribution',
+      accountId: 'acc_cash',
+      categoryId: 'cat_monthly',
+      amount,
+      amountCents,
+      description: `ወርሃዊ መዋጮ (${month})`,
+      partyName: user.fullName,
+      memberId: Number(memberId),
+      dateEt: '',
+      transactionDate: `${month}-01`,
+      status: 'approved',
+      reversalOfId: null,
+      recordedBy: String(req.actor.id),
+      approvedBy: String(req.actor.id),
+      receiptFileName: null,
+      receiptStorageKey: null,
+      createdAt: now(),
+    });
+    const cash = store.financeAccounts.get('acc_cash');
+    if (cash) {
+      cash.currentBalanceCents += amountCents;
+      store.financeAccounts.set('acc_cash', cash);
+    }
+  }
+
+  store.memberContributions.set(key, {
+    memberId: Number(memberId),
+    month,
+    status,
+    amount,
+    expectedCents: amountCents,
+    paidCents: status === 'paid' ? amountCents : 0,
+    transactionId,
+    recordedBy: String(req.actor.id),
+    paidAt: status === 'paid' ? now().slice(0, 10) : null,
+  });
+
+  recordAuditLog(req.actor, 'FINANCE_DUES_UPDATE', 'finance_dues', `${memberId}:${month}`, `${user.fullName}: ${status} ${amount}`);
+  res.json({ ok: true, memberId: Number(memberId), month, status, amount, transactionId });
+});
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use('/api', (err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (res.headersSent) return;
+  if (err?.type === 'entity.too.large' || err?.code === 'LIMIT_FILE_SIZE') {
+    res.status(413).json({ error: 'የፋይሉ ወይም የመረጃው መጠን ከተፈቀደው ገደብ በልጧል።' });
+    return;
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'የተላከው JSON መረጃ ትክክል አይደለም።' });
+    return;
+  }
+  console.error('Unhandled API error:', err);
+  res.status(Number(err?.status) || 500).json({
+    error: typeof err?.message === 'string' && err.message.trim() ? err.message : 'የአገልጋይ ስህተት ተከስቷል።',
+  });
+});
+
+async function startServer() {
+  await seedDatabase();
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
+      appType: 'spa',
+    });
+    app.get('/@vite/client', asyncHandler(async (_req, res, next) => {
+      const transformed = await vite.transformRequest('/@vite/client');
+      if (!transformed?.code) {
+        next();
+        return;
+      }
+      const patched = transformed.code
+        .replace(/transport\.connect\(createHMRHandler\(handleMessage\)\);?/g, 'void 0;')
+        .replace(/setupForwardConsoleHandler\(transport,\s*forwardConsole\);?/g, 'void 0;');
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(patched);
+    }));
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`SENBET server listening on http://${HOST}:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start SENBET server:', err);
+  process.exit(1);
+});

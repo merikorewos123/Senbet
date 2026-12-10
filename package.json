@@ -1,0 +1,17 @@
+{
+  "name": "senbet-workspace",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "workspaces": [
+    "senbet"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=react-example",
+    "start": "npm run start --workspace=react-example",
+    "build": "npm run build --workspace=react-example",
+    "preview": "npm run preview --workspace=react-example",
+    "clean": "npm run clean --workspace=react-example",
+    "lint": "npm run lint --workspace=react-example"
+  }
+}

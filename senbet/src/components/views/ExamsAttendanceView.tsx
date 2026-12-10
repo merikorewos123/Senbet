@@ -1,0 +1,1133 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Award,
+  Check,
+  ClipboardCheck,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  Plus,
+  Save,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
+import { apiFetch } from '../../utils/api';
+import { exportExamResultsPdf } from '../../utils/pdfExport';
+import { exportUniversal, parseAttendanceExcel, type UniversalExportFormat } from '../../utils/universalExport';
+import {
+  ATTENDANCE_LABELS,
+  formatEthiopianDate,
+  getGradeLabel,
+  getRecentSundays,
+  GRADES,
+  isAdminStaff,
+  isLeadershipRole,
+} from '../../utils/school';
+import type {
+  AbsenceAlert,
+  AttendanceRecord,
+  AttendanceStatus,
+  ExamResult,
+  SystemSettings,
+  UserRecord,
+} from '../../types';
+
+interface ExamsAttendanceViewProps {
+  currentUser: UserRecord;
+  systemSettings?: SystemSettings;
+}
+
+const STATUS_CYCLE: AttendanceStatus[] = ['present', 'absent', 'late', 'excused'];
+
+const STATUS_SHORT: Record<AttendanceStatus, string> = {
+  present: 'P',
+  absent: 'A',
+  late: 'L',
+  excused: 'E',
+};
+
+function cellBadgeClasses(status?: AttendanceStatus): string {
+  if (status === 'present') return 'border-emerald-400/60 bg-emerald-500/25 text-emerald-100';
+  if (status === 'absent') return 'border-rose-400/60 bg-rose-500/25 text-rose-100';
+  if (status === 'late') return 'border-amber-300/60 bg-amber-500/25 text-amber-100';
+  if (status === 'excused') return 'border-sky-400/60 bg-sky-500/25 text-sky-100';
+  return 'border-white/15 bg-white/5 text-white/60';
+}
+
+export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttendanceViewProps) {
+  const shouldReduceMotion = useReducedMotion();
+  const [activeSubTab, setActiveSubTab] = useState<'exams' | 'attendance'>('exams');
+  const [exams, setExams] = useState<ExamResult[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [absenceAlerts, setAbsenceAlerts] = useState<AbsenceAlert[]>([]);
+  const [students, setStudents] = useState<UserRecord[]>([]);
+  const [selectedGrade, setSelectedGrade] = useState<number>(
+    currentUser.role === 'teacher' && currentUser.assignedGrade ? currentUser.assignedGrade : 0
+  );
+  const [loading, setLoading] = useState(true);
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // New exam form
+  const [examStudentId, setExamStudentId] = useState('');
+  const [subject, setSubject] = useState(currentUser.subject || '');
+  const [examTitle, setExamTitle] = useState('');
+  const [score, setScore] = useState('');
+  const [maxScore, setMaxScore] = useState('100');
+  const [term, setTerm] = useState('1ኛ መንፈቅ ዓመት');
+  const [remarks, setRemarks] = useState('');
+
+  // Edit exam inline modal
+  const [editingExam, setEditingExam] = useState<ExamResult | null>(null);
+
+  // Excel-style Multi-Sunday Attendance state
+  const [attDate, setAttDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [dirtyCells, setDirtyCells] = useState<Record<string, { status: AttendanceStatus; note: string }>>({});
+  const [savingAtt, setSavingAtt] = useState(false);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const excelInputRef = useRef<HTMLInputElement>(null);
+
+  const isAdmin = isAdminStaff(currentUser.role);
+  const canManageAttendance = isAdmin || currentUser.role === 'teacher';
+  const canManageExams = isLeadershipRole(currentUser.role) || currentUser.role === 'teacher';
+  const useEthiopian = systemSettings?.ethiopian_calendar !== false;
+  const showAbsenceAlerts = systemSettings?.absence_alerts !== false;
+  const allowUniversalExport = systemSettings?.universal_exports !== false;
+
+  async function loadAll() {
+    setLoading(true);
+    try {
+      const [examRes, attRes] = await Promise.all([
+        apiFetch<{ exams: ExamResult[] }>('/api/exams'),
+        apiFetch<{ attendance: AttendanceRecord[]; absenceAlerts?: AbsenceAlert[] }>('/api/attendance'),
+      ]);
+      setExams(examRes.exams);
+      setAttendance(attRes.attendance);
+      setAbsenceAlerts(attRes.absenceAlerts || []);
+
+      if (canManageAttendance) {
+        const usersRes = await apiFetch<{ users: UserRecord[] }>('/api/users');
+        const onlyStudents = usersRes.users.filter((u) => u.role === 'student' && u.status !== 'PENDING');
+        setStudents(onlyStudents);
+      }
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const sundayCols = useMemo(() => getRecentSundays(6, attDate), [attDate]);
+
+  const visibleStudents = students.filter((s) => {
+    if (currentUser.role === 'teacher') return s.assignedGrade === currentUser.assignedGrade;
+    if (selectedGrade > 0) return s.assignedGrade === selectedGrade;
+    return true;
+  });
+
+  const savedLookup = useMemo(() => {
+    const map = new Map<string, AttendanceRecord>();
+    for (const rec of attendance) {
+      map.set(`${rec.studentId}|${rec.date}`, rec);
+    }
+    return map;
+  }, [attendance]);
+
+  function getCellState(studentId: number, dateIso: string): { status: AttendanceStatus | undefined; note: string } {
+    const key = `${studentId}|${dateIso}`;
+    if (dirtyCells[key]) return dirtyCells[key];
+    const saved = savedLookup.get(key);
+    return saved ? { status: saved.status, note: saved.note || '' } : { status: undefined, note: '' };
+  }
+
+  function setCellStatus(studentId: number, dateIso: string, nextStatus: AttendanceStatus) {
+    const key = `${studentId}|${dateIso}`;
+    const existing = getCellState(studentId, dateIso);
+    setDirtyCells((prev) => ({
+      ...prev,
+      [key]: { status: nextStatus, note: existing.note },
+    }));
+  }
+
+  function cycleCellStatus(studentId: number, dateIso: string) {
+    const cur = getCellState(studentId, dateIso).status;
+    const idx = cur ? STATUS_CYCLE.indexOf(cur) : -1;
+    const next = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
+    setCellStatus(studentId, dateIso, next);
+  }
+
+  function handleCellKeyDown(e: React.KeyboardEvent, studentId: number, dateIso: string) {
+    const k = e.key.toLowerCase();
+    if (k === 'p') {
+      e.preventDefault();
+      setCellStatus(studentId, dateIso, 'present');
+    } else if (k === 'a') {
+      e.preventDefault();
+      setCellStatus(studentId, dateIso, 'absent');
+    } else if (k === 'l') {
+      e.preventDefault();
+      setCellStatus(studentId, dateIso, 'late');
+    } else if (k === 'e') {
+      e.preventDefault();
+      setCellStatus(studentId, dateIso, 'excused');
+    }
+  }
+
+  function markLatestSundayAllPresent() {
+    const latestIso = sundayCols[sundayCols.length - 1]?.iso || attDate;
+    setDirtyCells((prev) => {
+      const next = { ...prev };
+      for (const s of visibleStudents) {
+        const key = `${s.id}|${latestIso}`;
+        const existing = next[key] || { note: savedLookup.get(key)?.note || '' };
+        next[key] = { status: 'present', note: existing.note };
+      }
+      return next;
+    });
+  }
+
+  const visibleExams = exams.filter((e) => {
+    if (isAdmin && selectedGrade > 0) return e.grade === selectedGrade;
+    return true;
+  });
+
+  const visibleAttendanceHistory = attendance.filter((a) => {
+    if (isAdmin && selectedGrade > 0) return a.grade === selectedGrade;
+    return true;
+  });
+
+  const filteredAlerts = absenceAlerts.filter((al) => {
+    if (isAdmin && selectedGrade > 0) return al.grade === selectedGrade;
+    return true;
+  });
+
+  const avgScorePct =
+    visibleExams.length > 0
+      ? Math.round(
+          visibleExams.reduce((acc, item) => acc + (item.maxScore > 0 ? (item.score / item.maxScore) * 100 : 0), 0) /
+            visibleExams.length
+        )
+      : 0;
+
+  const attendanceRatePct =
+    visibleAttendanceHistory.length > 0
+      ? Math.round(
+          (visibleAttendanceHistory.filter((a) => a.status === 'present' || a.status === 'late').length /
+            visibleAttendanceHistory.length) *
+            100
+        )
+      : 0;
+
+  const kpiCards = [
+    ...(canManageAttendance
+      ? [
+          {
+            title: 'የክፍሉ ተማሪዎች',
+            value: visibleStudents.length,
+            sub: currentUser.role === 'teacher' ? getGradeLabel(currentUser.assignedGrade) : 'በተመረጠው ክፍል',
+            icon: Users,
+            gradient: 'from-amber-400 to-orange-500',
+            trendColor: 'text-amber-200',
+          },
+        ]
+      : []),
+    {
+      title: 'የተመዘገቡ ፈተናዎች',
+      value: visibleExams.length,
+      sub: 'የፈተና ውጤት መዝገብ',
+      icon: FileSpreadsheet,
+      gradient: 'from-sky-400 to-indigo-500',
+      trendColor: 'text-sky-200',
+    },
+    {
+      title: 'አማካይ የፈተና ውጤት',
+      value: `${avgScorePct}%`,
+      sub: 'አማካይ አፈጻጸም',
+      icon: Award,
+      gradient: 'from-emerald-400 to-teal-500',
+      trendColor: 'text-emerald-300',
+    },
+    {
+      title: 'የአቴንዳንስ መገኘት',
+      value: `${attendanceRatePct}%`,
+      sub: `${visibleAttendanceHistory.length} ጠቅላላ መዝገቦች`,
+      icon: ClipboardCheck,
+      gradient: 'from-rose-400 to-amber-500',
+      trendColor: 'text-emerald-300',
+    },
+  ];
+
+  async function handleAddExam(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ exam: ExamResult }>('/api/exams', {
+        method: 'POST',
+        body: JSON.stringify({
+          studentId: Number(examStudentId),
+          subject,
+          examTitle,
+          score: Number(score),
+          maxScore: Number(maxScore),
+          term,
+          remarks,
+        }),
+      });
+      setExams((prev) => [res.exam, ...prev]);
+      setScore('');
+      setRemarks('');
+      setStatusMsg('የፈተና ውጤቱ በተሳካ ሁኔታ ተመዝግቧል።');
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    }
+  }
+
+  async function handleUpdateExam(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingExam) return;
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{ exam: ExamResult }>(`/api/exams/${editingExam.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          subject: editingExam.subject,
+          examTitle: editingExam.examTitle,
+          score: Number(editingExam.score),
+          maxScore: Number(editingExam.maxScore),
+          term: editingExam.term,
+          remarks: editingExam.remarks,
+        }),
+      });
+      setExams((prev) => prev.map((x) => (x.id === res.exam.id ? res.exam : x)));
+      setEditingExam(null);
+      setStatusMsg('የፈተና ውጤቱ ተስተካክሏል።');
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    }
+  }
+
+  async function handleDeleteExam(id: number) {
+    try {
+      await apiFetch(`/api/exams/${id}`, { method: 'DELETE' });
+      setExams((prev) => prev.filter((x) => x.id !== id));
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    }
+  }
+
+  async function handleBatchSaveAttendance() {
+    setErrorMsg('');
+    setStatusMsg('');
+    const dirtyEntries = Object.entries(dirtyCells).map(([key, val]) => {
+      const [sid, date] = key.split('|');
+      return {
+        studentId: Number(sid),
+        date,
+        status: val.status,
+        note: val.note,
+      };
+    });
+
+    const latestIso = sundayCols[sundayCols.length - 1]?.iso || attDate;
+    const entries =
+      dirtyEntries.length > 0
+        ? dirtyEntries
+        : visibleStudents.map((s) => ({
+            studentId: s.id,
+            date: latestIso,
+            status: getCellState(s.id, latestIso).status || 'present',
+            note: getCellState(s.id, latestIso).note || '',
+          }));
+
+    if (entries.length === 0) return;
+
+    setSavingAtt(true);
+    try {
+      await apiFetch('/api/attendance/bulk', {
+        method: 'POST',
+        body: JSON.stringify({ entries }),
+      });
+      setDirtyCells({});
+      await loadAll();
+      setStatusMsg(`${entries.length} የአቴንዳንስ ሴሎች በአንድ ጊዜ ተቀምጠዋል።`);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setSavingAtt(false);
+    }
+  }
+
+  async function handleImportExcel(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const latestIso = sundayCols[sundayCols.length - 1]?.iso || attDate;
+      const parsed = await parseAttendanceExcel(file, latestIso);
+      if (parsed.length === 0) {
+        setErrorMsg('ከExcel ፋይሉ ውስጥ የሚነበብ የአቴንዳንስ መረጃ አልተገኘም።');
+        return;
+      }
+
+      let matchedCount = 0;
+      setDirtyCells((prev) => {
+        const next = { ...prev };
+        for (const item of parsed) {
+          const targetName = item.studentName.trim().toLowerCase();
+          const student = visibleStudents.find(
+            (s) =>
+              s.fullName.trim().toLowerCase() === targetName ||
+              s.fullName.trim().toLowerCase().includes(targetName) ||
+              targetName.includes(s.fullName.trim().toLowerCase())
+          );
+          if (student) {
+            const key = `${student.id}|${item.date}`;
+            next[key] = { status: item.status, note: 'ከExcel የገባ' };
+            matchedCount++;
+          }
+        }
+        return next;
+      });
+
+      if (matchedCount === 0) {
+        setErrorMsg('በExcel ውስጥ ያሉ ስሞች ከክፍሉ ተማሪዎች ጋር አልተዛመዱም።');
+      } else {
+        setStatusMsg(`${matchedCount} የአቴንዳንስ መዝገቦች ከExcel ወደ ሰንጠረዡ ገብተዋል። "ሁሉንም አስቀምጥ" ይጫኑ።`);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Excel ፋይሉን ማንበብ አልተቻለም።');
+    }
+  }
+
+  async function handleExportExams(format: UniversalExportFormat) {
+    setErrorMsg('');
+    setStatusMsg('');
+    setExportingKey(`exams-${format}`);
+    try {
+      if (format === 'pdf') {
+        await exportExamResultsPdf(
+          visibleExams,
+          canManageAttendance ? gradeScopeLabel : currentUser.fullName,
+          currentUser.fullName
+        );
+      } else {
+        const today = new Date().toISOString().slice(0, 10);
+        await exportUniversal({
+          format,
+          title: `የተማሪዎች የፈተና ውጤት መግለጫ (${canManageAttendance ? gradeScopeLabel : currentUser.fullName})`,
+          meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · አዘጋጅ፡ ${currentUser.fullName}`,
+          headers: ['ተ.ቁ', 'ተማሪ', 'ክፍል', 'የትምህርት አይነት', 'ፈተና', 'ውጤት', 'አስተያየት'],
+          rows: visibleExams.map((x, idx) => [
+            idx + 1,
+            x.studentName || '',
+            getGradeLabel(x.grade),
+            x.subject,
+            x.examTitle,
+            `${x.score} / ${x.maxScore}`,
+            x.remarks || '—',
+          ]),
+          filenameBase: `ውጤት_${today}`,
+        });
+      }
+      setStatusMsg(`የፈተና ውጤቱ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'ማውረድ አልተቻለም።');
+    } finally {
+      setExportingKey(null);
+    }
+  }
+
+  async function handleExportAttendance(format: UniversalExportFormat) {
+    setErrorMsg('');
+    setStatusMsg('');
+    setExportingKey(`att-${format}`);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      await exportUniversal({
+        format,
+        title: `የተማሪዎች አቴንዳንስ ሪፖርት (${canManageAttendance ? gradeScopeLabel : currentUser.fullName})`,
+        meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · አዘጋጅ፡ ${currentUser.fullName} · መዝገቦች፡ ${visibleAttendanceHistory.length}`,
+        headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (ዓ.ም)', 'ቀን (ISO)', 'ሁኔታ', 'ማስታወሻ'],
+        rows: visibleAttendanceHistory.map((r, idx) => [
+          idx + 1,
+          r.studentName || '',
+          getGradeLabel(r.grade),
+          formatEthiopianDate(r.date, useEthiopian),
+          r.date,
+          ATTENDANCE_LABELS[r.status] || r.status,
+          r.note || '—',
+        ]),
+        filenameBase: `አቴንዳንስ_${today}`,
+      });
+      setStatusMsg(`የአቴንዳንስ ሪፖርቱ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'ማውረድ አልተቻለም።');
+    } finally {
+      setExportingKey(null);
+    }
+  }
+
+  const gradeScopeLabel =
+    currentUser.role === 'teacher'
+      ? `${getGradeLabel(currentUser.assignedGrade)}${currentUser.subject ? ` - ${currentUser.subject}` : ''}`
+      : selectedGrade > 0
+      ? getGradeLabel(selectedGrade)
+      : 'ሁሉም ክፍሎች (1ኛ - 12ኛ)';
+
+  const dirtyCount = Object.keys(dirtyCells).length;
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-bold text-white">የፈተና ውጤት እና Excel-መሰል አቴንዳንስ</h2>
+          <p className="mt-0.5 text-xs text-white/70">
+            {currentUser.role === 'student'
+              ? `${getGradeLabel(currentUser.assignedGrade)} — የራስዎ የፈተና ውጤቶችና የአቴንዳንስ መዝገብ`
+              : currentUser.role === 'teacher'
+              ? `የተመደቡበት ክፍል፡ ${getGradeLabel(currentUser.assignedGrade)}`
+              : 'የሁሉም ክፍሎች (1ኛ - 12ኛ) የተማሪዎች ውጤትና አቴንዳንስ መቆጣጠሪያ'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {isAdmin && (
+            <select
+              value={selectedGrade}
+              onChange={(e) => setSelectedGrade(Number(e.target.value))}
+              className="glass-input px-3 py-2 text-xs font-medium"
+            >
+              <option value={0} className="bg-slate-900 text-white">
+                ሁሉም ክፍሎች (1ኛ - 12ኛ)
+              </option>
+              {GRADES.map((g) => (
+                <option key={g} value={g} className="bg-slate-900 text-white">
+                  {getGradeLabel(g)}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="flex items-center gap-1 rounded-full border border-white/20 bg-white/10 p-1 backdrop-blur-md">
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('exams')}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === 'exams' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
+              }`}
+            >
+              የፈተና ውጤት
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('attendance')}
+              className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeSubTab === 'attendance' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
+              }`}
+            >
+              Excel-መሰል አቴንዳንስ
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Stat Strip */}
+      <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${kpiCards.length === 4 ? 'lg:grid-cols-4' : 'lg:grid-cols-3'}`}>
+        {kpiCards.map((card, idx) => {
+          const Icon = card.icon;
+          return (
+            <motion.div
+              key={card.title}
+              initial={shouldReduceMotion ? { opacity: 1 } : { opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.24, delay: shouldReduceMotion ? 0 : idx * 0.05 }}
+              whileHover={shouldReduceMotion ? undefined : { y: -4 }}
+              className="glass-card rounded-2xl p-5"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="truncate text-xs text-white/70">{card.title}</p>
+                  <h3 className="mt-1.5 font-mono text-2xl font-bold text-white tabular-nums">{card.value}</h3>
+                  <p className={`mt-1.5 flex items-center gap-1 text-[11px] font-medium ${card.trendColor}`}>
+                    <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{card.sub}</span>
+                  </p>
+                </div>
+                <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br ${card.gradient} text-white shadow-lg`}>
+                  <Icon className="h-5 w-5" />
+                </div>
+              </div>
+            </motion.div>
+          );
+        })}
+      </div>
+
+      {statusMsg && (
+        <div className="rounded-xl border border-emerald-400/35 bg-emerald-950/60 px-4 py-2.5 text-xs font-medium text-emerald-100 backdrop-blur-md">
+          {statusMsg}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-xl border border-red-400/35 bg-red-950/60 px-4 py-2.5 text-xs font-medium text-red-100 backdrop-blur-md">
+          {errorMsg}
+        </div>
+      )}
+
+      {activeSubTab === 'exams' && (
+        <div className="space-y-6">
+          {canManageExams && (
+            <form onSubmit={handleAddExam} className="glass-card rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 pb-3">
+                <h3 className="text-sm font-bold text-white">አዲስ የፈተና ውጤት መመዝገቢያ</h3>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-white/75">ተማሪ ይምረጡ</label>
+                  <select
+                    required
+                    value={examStudentId}
+                    onChange={(e) => setExamStudentId(e.target.value)}
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  >
+                    <option value="" className="bg-slate-900 text-white">-- ተማሪ ይምረጡ --</option>
+                    {visibleStudents.map((s) => (
+                      <option key={s.id} value={s.id} className="bg-slate-900 text-white">
+                        {s.fullName} ({getGradeLabel(s.assignedGrade)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-white/75">የትምህርት አይነት</label>
+                  <input
+                    type="text"
+                    required
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    placeholder="ለምሳሌ፡ ግዕዝ / ታሪክ"
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-white/75">የፈተና ስም</label>
+                  <input
+                    type="text"
+                    required
+                    value={examTitle}
+                    onChange={(e) => setExamTitle(e.target.value)}
+                    placeholder="የአጋማሽ / የማጠቃለያ"
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-white/75">ያገኘው ውጤት</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0}
+                    required
+                    value={score}
+                    onChange={(e) => setScore(e.target.value)}
+                    placeholder="0 - 100"
+                    className="glass-input mt-1 w-full px-3 py-2 font-mono text-xs tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-white/75">ከጠቅላላ (Max)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={maxScore}
+                    onChange={(e) => setMaxScore(e.target.value)}
+                    className="glass-input mt-1 w-full px-3 py-2 font-mono text-xs tabular-nums"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-white/75">መንፈቅ ዓመት</label>
+                  <input
+                    type="text"
+                    value={term}
+                    onChange={(e) => setTerm(e.target.value)}
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-semibold text-white/75">አስተያየት</label>
+                  <input
+                    type="text"
+                    value={remarks}
+                    onChange={(e) => setRemarks(e.target.value)}
+                    placeholder="በጣም ጥሩ / ማሻሻል አለበት..."
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div className="flex items-end">
+                  <button type="submit" className="glass-btn-primary w-full">
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>ውጤት መዝግብ</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          {/* Exam Results Table */}
+          <div className="glass-card overflow-hidden rounded-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 px-5 py-3.5">
+              <h3 className="text-sm font-bold text-white">የተመዘገቡ የፈተና ውጤቶች ({visibleExams.length})</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingKey !== null}
+                  onClick={() => handleExportExams('pdf')}
+                  className="glass-btn-secondary"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>PDF</span>
+                </button>
+                {allowUniversalExport && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={exportingKey !== null}
+                      onClick={() => handleExportExams('docx')}
+                      className="glass-btn-secondary"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>DOCX</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exportingKey !== null}
+                      onClick={() => handleExportExams('xlsx')}
+                      className="glass-btn-secondary"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>XLSX</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {loading ? (
+              <div className="p-8 text-center text-xs text-white/65">በመጫን ላይ...</div>
+            ) : visibleExams.length === 0 ? (
+              <div className="p-8 text-center text-xs text-white/65">ምንም የፈተና ውጤት አልተመዘገበም።</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/15 bg-white/5 text-white/75">
+                    <tr>
+                      <th className="px-4 py-3 font-semibold">ተማሪ</th>
+                      <th className="px-4 py-3 font-semibold">ክፍል</th>
+                      <th className="px-4 py-3 font-semibold">የትምህርት አይነት</th>
+                      <th className="px-4 py-3 font-semibold">ፈተና</th>
+                      <th className="px-4 py-3 font-semibold text-right">ውጤት</th>
+                      <th className="px-4 py-3 font-semibold">አስተያየት</th>
+                      {canManageExams && <th className="px-4 py-3 font-semibold text-right">ድርጊት</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/10">
+                    {visibleExams.map((ex) => (
+                      <tr key={ex.id} className="hover:bg-white/[0.04]">
+                        <td className="px-4 py-3 font-semibold text-white">{ex.studentName}</td>
+                        <td className="px-4 py-3 text-white/75">{getGradeLabel(ex.grade)}</td>
+                        <td className="px-4 py-3 text-white/90">{ex.subject}</td>
+                        <td className="px-4 py-3 text-white/75">{ex.examTitle}</td>
+                        <td className="px-4 py-3 text-right font-mono font-bold text-amber-200 tabular-nums">
+                          {ex.score} / {ex.maxScore}
+                        </td>
+                        <td className="px-4 py-3 text-white/75">{ex.remarks || '—'}</td>
+                        {canManageExams && (
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingExam(ex)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                              >
+                                <Edit3 className="h-3 w-3" />
+                                <span>አስተካክል</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteExam(ex.id)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-400/30 bg-red-500/15 text-red-200 hover:bg-red-500/30"
+                                aria-label="ሰርዝ"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeSubTab === 'attendance' && (
+        <div className="space-y-6">
+          {/* Consecutive 3+ Absence Alerts */}
+          {canManageAttendance && showAbsenceAlerts && filteredAlerts.length > 0 && (
+            <div className="rounded-2xl border border-rose-400/35 bg-rose-950/35 p-4 backdrop-blur-md">
+              <div className="flex items-center gap-2 text-rose-200">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <h3 className="text-xs font-bold">
+                  3 እና ከዚያ በላይ ተከታታይ ሰንበት የቀሩ ተማሪዎች ማንቂያ ({filteredAlerts.length})
+                </h3>
+              </div>
+              <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredAlerts.map((al) => (
+                  <div
+                    key={al.studentId}
+                    className="rounded-xl border border-rose-300/20 bg-white/5 px-3 py-2 text-xs"
+                  >
+                    <p className="font-semibold text-white">
+                      {al.studentName} · <span className="text-amber-200">{getGradeLabel(al.grade)}</span>
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-rose-200 font-mono tabular-nums">
+                      {al.consecutiveAbsences} ተከታታይ ቀናት ቀርቷል
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Excel-Style Multi-Sunday Spreadsheet Grid */}
+          {canManageAttendance && (
+            <div className="glass-card rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
+                <div>
+                  <h3 className="text-sm font-bold text-white">ባለ 6-ሰንበት Excel-መሰል የአቴንዳንስ ሰንጠረዥ</h3>
+                  <p className="mt-0.5 text-[11px] text-white/65">
+                    ሴሉን ጠቅ በማድረግ ወይም በኪቦርድ (<span className="font-mono text-emerald-300">P</span>=ተገኝቷል ·{' '}
+                    <span className="font-mono text-rose-300">A</span>=ቀርቷል ·{' '}
+                    <span className="font-mono text-amber-300">L</span>=አርፍዷል ·{' '}
+                    <span className="font-mono text-sky-300">E</span>=በፈቃድ) ይሙሉ
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    value={attDate}
+                    onChange={(e) => setAttDate(e.target.value)}
+                    aria-label="መነሻ ቀን"
+                    className="glass-input px-3 py-1.5 font-mono text-xs [color-scheme:dark]"
+                  />
+
+                  <input
+                    ref={excelInputRef}
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    onChange={handleImportExcel}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => excelInputRef.current?.click()}
+                    className="glass-btn-secondary"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>ከExcel አስገባ</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={markLatestSundayAllPresent}
+                    className="glass-btn-secondary"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>የዛሬን ሁሉንም P አድርግ</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={savingAtt || visibleStudents.length === 0}
+                    onClick={handleBatchSaveAttendance}
+                    className="glass-btn-primary"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>
+                      {savingAtt
+                        ? 'በማስቀመጥ ላይ...'
+                        : dirtyCount > 0
+                        ? `ሁሉንም አስቀምጥ (${dirtyCount})`
+                        : 'ሁሉንም አስቀምጥ (Batch Save)'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {visibleStudents.length === 0 ? (
+                <p className="py-6 text-center text-xs text-white/65">በዚህ ክፍል ውስጥ የተመዘገበ ተማሪ የለም።</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="border-b border-white/15 bg-white/5 text-white/80">
+                      <tr>
+                        <th className="px-3 py-2.5 font-semibold sticky left-0 bg-slate-900/90 backdrop-blur-md">
+                          ተማሪ
+                        </th>
+                        <th className="px-3 py-2.5 font-semibold">ክፍል</th>
+                        {sundayCols.map((col) => (
+                          <th key={col.iso} className="px-2 py-2.5 text-center font-semibold min-w-[96px]">
+                            <div className="text-[11px] text-amber-200">
+                              {useEthiopian ? col.ethiopian : col.iso}
+                            </div>
+                            <div className="font-mono text-[10px] text-white/50 tabular-nums">{col.iso}</div>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/10">
+                      {visibleStudents.map((st) => (
+                        <tr key={st.id} className="hover:bg-white/[0.03]">
+                          <td className="px-3 py-2 font-semibold text-white sticky left-0 bg-slate-950/75 backdrop-blur-md">
+                            {st.fullName}
+                          </td>
+                          <td className="px-3 py-2 text-white/70 whitespace-nowrap">
+                            {getGradeLabel(st.assignedGrade)}
+                          </td>
+                          {sundayCols.map((col) => {
+                            const cell = getCellState(st.id, col.iso);
+                            const isDirty = Boolean(dirtyCells[`${st.id}|${col.iso}`]);
+                            return (
+                              <td key={col.iso} className="px-1.5 py-1.5 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => cycleCellStatus(st.id, col.iso)}
+                                  onKeyDown={(e) => handleCellKeyDown(e, st.id, col.iso)}
+                                  title={`${st.fullName} · ${col.iso} — ${
+                                    cell.status ? ATTENDANCE_LABELS[cell.status] : 'አልተሞላም'
+                                  }`}
+                                  className={`w-full rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-amber-300/70 ${cellBadgeClasses(
+                                    cell.status
+                                  )} ${isDirty ? 'ring-1 ring-amber-300/80' : ''}`}
+                                >
+                                  <span className="font-mono">
+                                    {cell.status ? `${STATUS_SHORT[cell.status]} · ${ATTENDANCE_LABELS[cell.status].slice(0, 4)}` : '—'}
+                                  </span>
+                                </button>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Attendance History Table */}
+          <div className="glass-card overflow-hidden rounded-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 px-5 py-3.5">
+              <h3 className="text-sm font-bold text-white">
+                የተመዘገቡ የአቴንዳንስ ታሪኮች ({visibleAttendanceHistory.length})
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingKey !== null}
+                  onClick={() => handleExportAttendance('pdf')}
+                  className="glass-btn-secondary"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>PDF</span>
+                </button>
+                {allowUniversalExport && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={exportingKey !== null}
+                      onClick={() => handleExportAttendance('docx')}
+                      className="glass-btn-secondary"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>DOCX</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={exportingKey !== null}
+                      onClick={() => handleExportAttendance('xlsx')}
+                      className="glass-btn-secondary"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>XLSX</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {visibleAttendanceHistory.length === 0 ? (
+              <div className="p-8 text-center text-xs text-white/65">ምንም አቴንዳንስ አልተመዘገበም።</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-white/15 bg-white/5 text-white/75">
+                    <tr>
+                      <th className="px-4 py-3 font-semibold">ቀን</th>
+                      <th className="px-4 py-3 font-semibold">ተማሪ</th>
+                      <th className="px-4 py-3 font-semibold">ክፍል</th>
+                      <th className="px-4 py-3 font-semibold">ሁኔታ</th>
+                      <th className="px-4 py-3 font-semibold">ማስታወሻ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/10">
+                    {visibleAttendanceHistory.map((rec) => (
+                      <tr key={rec.id} className="hover:bg-white/[0.04]">
+                        <td className="px-4 py-3 font-mono text-white/80 tabular-nums">
+                          {formatEthiopianDate(rec.date, useEthiopian)}
+                        </td>
+                        <td className="px-4 py-3 font-semibold text-white">{rec.studentName}</td>
+                        <td className="px-4 py-3 text-white/75">{getGradeLabel(rec.grade)}</td>
+                        <td className="px-4 py-3 font-semibold">
+                          <span
+                            className={
+                              rec.status === 'present'
+                                ? 'text-emerald-300'
+                                : rec.status === 'absent'
+                                ? 'text-rose-300'
+                                : rec.status === 'late'
+                                ? 'text-amber-300'
+                                : 'text-sky-300'
+                            }
+                          >
+                            {ATTENDANCE_LABELS[rec.status]}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-white/70">{rec.note || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Edit Exam Modal */}
+      {editingExam && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form onSubmit={handleUpdateExam} className="glass-window w-full max-w-lg rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-white/15 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-white">የፈተና ውጤት ማስተካከያ</h3>
+                <p className="text-xs text-white/70">{editingExam.studentName}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingExam(null)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-white/80">የትምህርት አይነት</label>
+                <input
+                  type="text"
+                  required
+                  value={editingExam.subject}
+                  onChange={(e) => setEditingExam({ ...editingExam, subject: e.target.value })}
+                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-white/80">የፈተና ስም</label>
+                <input
+                  type="text"
+                  required
+                  value={editingExam.examTitle}
+                  onChange={(e) => setEditingExam({ ...editingExam, examTitle: e.target.value })}
+                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-white/80">ውጤት</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  required
+                  value={editingExam.score}
+                  onChange={(e) => setEditingExam({ ...editingExam, score: Number(e.target.value) })}
+                  className="glass-input mt-1 w-full px-3 py-2 font-mono text-xs tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-white/80">ከጠቅላላ</label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={editingExam.maxScore}
+                  onChange={(e) => setEditingExam({ ...editingExam, maxScore: Number(e.target.value) })}
+                  className="glass-input mt-1 w-full px-3 py-2 font-mono text-xs tabular-nums"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-white/80">አስተያየት</label>
+                <input
+                  type="text"
+                  value={editingExam.remarks}
+                  onChange={(e) => setEditingExam({ ...editingExam, remarks: e.target.value })}
+                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingExam(null)} className="glass-btn-secondary">
+                ተወው
+              </button>
+              <button type="submit" className="glass-btn-primary">
+                <Check className="h-3.5 w-3.5" />
+                <span>ለውጡን አስቀምጥ</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
