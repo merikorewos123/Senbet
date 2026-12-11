@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'senbet/**'
+      - 'wrangler.jsonc'
       - '.github/workflows/deploy-senbet.yml'
   workflow_dispatch:
 

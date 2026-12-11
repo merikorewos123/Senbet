@@ -1,0 +1,14 @@
+wrangler.jsonc
+wrangler.toml
+*.gs
+Code.gs
+.env*
+bun.lock
+package.json
+package-lock.json
+tsconfig.json
+metadata.json
+README.md
+server.ts
+worker.js
+vite.config.ts
