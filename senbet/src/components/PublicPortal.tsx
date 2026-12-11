@@ -27,7 +27,7 @@ import {
 import type { SystemSettings, UserRecord } from '../types';
 
 interface PublicPortalProps {
-  onAuthenticated: (user: UserRecord, settings?: SystemSettings) => void;
+  onAuthenticated: (user: UserRecord, settings?: SystemSettings, options?: { isFreshLogin?: boolean }) => void;
 }
 
 type AuthMode = 'login' | 'register' | 'forgot';
@@ -223,7 +223,7 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
         body: JSON.stringify({ username: usernameVal, password: passwordVal }),
       });
       setStoredToken(res.token);
-      onAuthenticated(res.user, res.settings);
+      onAuthenticated(res.user, res.settings, { isFreshLogin: true });
     } catch (err: any) {
       setLoginError(err.message);
     } finally {

@@ -415,6 +415,35 @@ function configureTelegram(payload) {
   };
 }
 
+function detectTelegramUploadMethod(fileName, mimeType, sizeBytes) {
+  var lowerName = String(fileName || '').toLowerCase();
+  var lowerMime = String(mimeType || '').toLowerCase();
+  if ((/^image\/(jpeg|jpg|png|webp)$/.test(lowerMime) || /\.(jpe?g|png|webp)$/.test(lowerName)) && Number(sizeBytes || 0) <= 10 * 1024 * 1024) {
+    return { endpoint: 'sendPhoto', field: 'photo' };
+  }
+  if (/^audio\//.test(lowerMime) || /\.(mp3|m4a|ogg|wav|aac|flac)$/.test(lowerName)) {
+    return { endpoint: 'sendAudio', field: 'audio' };
+  }
+  if (/^video\//.test(lowerMime) || /\.(mp4|mov|webm|mkv)$/.test(lowerName)) {
+    return { endpoint: 'sendVideo', field: 'video' };
+  }
+  return { endpoint: 'sendDocument', field: 'document' };
+}
+
+function extractTelegramFileIdFromResult(result) {
+  if (!result) return null;
+  if (result.document && result.document.file_id) return result.document.file_id;
+  if (result.video && result.video.file_id) return result.video.file_id;
+  if (result.audio && result.audio.file_id) return result.audio.file_id;
+  if (result.voice && result.voice.file_id) return result.voice.file_id;
+  if (result.animation && result.animation.file_id) return result.animation.file_id;
+  if (result.photo && result.photo.length) {
+    var largest = result.photo[result.photo.length - 1];
+    if (largest && largest.file_id) return largest.file_id;
+  }
+  return null;
+}
+
 function relayDriveFileToTelegram(payload) {
   var fileId = String((payload && payload.fileId) || '').trim();
   var tg = getTelegramConfigFromProps(payload);
@@ -433,36 +462,54 @@ function relayDriveFileToTelegram(payload) {
   }
   var size = Number(file.getSize() || 0);
   // Telegram Bot API getFile download limit: keep the relay at or below 20 MiB.
-  // Check the actual Drive file size here as well as in the Worker.
   if (size > 20 * 1024 * 1024) {
     return { ok: false, skipped: true, error: 'File exceeds Telegram 20 MiB relay limit; original remains in Google Drive.' };
   }
+  var mimeType = String((payload && payload.mimeType) || file.getMimeType() || 'application/octet-stream');
   var blob = file.getBlob().setName(partName);
-  var endpoint = 'https://api.telegram.org/bot' + encodeURIComponent(botToken) + '/sendDocument';
-  var res = UrlFetchApp.fetch(endpoint, {
-    method: 'post',
-    payload: {
+  var primaryMethod = detectTelegramUploadMethod(partName, mimeType, size);
+  var attempts = [primaryMethod];
+  if (primaryMethod.endpoint !== 'sendDocument') {
+    attempts.push({ endpoint: 'sendDocument', field: 'document' });
+  }
+
+  var lastData = null;
+  var lastHttp = 0;
+  for (var i = 0; i < attempts.length; i++) {
+    var methodCfg = attempts[i];
+    var endpoint = 'https://api.telegram.org/bot' + encodeURIComponent(botToken) + '/' + methodCfg.endpoint;
+    var postPayload = {
       chat_id: chatId,
-      caption: partName,
-      document: blob
-    },
-    muteHttpExceptions: true
-  });
-  var data = JSON.parse(res.getContentText() || '{}');
-  if (!data || !data.ok || !data.result) {
-    return { ok: false, error: (data && data.description) || ('Telegram relay HTTP ' + res.getResponseCode()) };
+      caption: partName
+    };
+    postPayload[methodCfg.field] = blob;
+    var res = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      payload: postPayload,
+      muteHttpExceptions: true
+    });
+    lastHttp = res.getResponseCode();
+    lastData = JSON.parse(res.getContentText() || '{}');
+    if (lastData && lastData.ok && lastData.result) {
+      var tgId = extractTelegramFileIdFromResult(lastData.result);
+      var msgId = lastData.result.message_id ? Number(lastData.result.message_id) : null;
+      if (tgId) {
+        markDriveFileSyncedToTelegram(fileId, tgId);
+      }
+      return {
+        ok: Boolean(tgId),
+        telegramFileId: tgId,
+        telegramMessageId: msgId,
+        telegramBackedUpAt: new Date().toISOString(),
+        fileName: partName,
+        size: size
+      };
+    }
   }
-  var tgId =
-    (data.result.document && data.result.document.file_id) ||
-    (data.result.video && data.result.video.file_id) ||
-    (data.result.audio && data.result.audio.file_id) ||
-    (data.result.voice && data.result.voice.file_id) ||
-    (data.result.animation && data.result.animation.file_id) ||
-    null;
-  if (tgId) {
-    markDriveFileSyncedToTelegram(fileId, tgId);
-  }
-  return { ok: Boolean(tgId), telegramFileId: tgId, fileName: partName, size: size };
+  return {
+    ok: false,
+    error: (lastData && lastData.description) || ('Telegram relay HTTP ' + lastHttp)
+  };
 }
 
 function syncDriveFolderToTelegram(payload) {
@@ -510,6 +557,7 @@ function syncDriveFolderToTelegram(payload) {
         var relayRes = relayDriveFileToTelegram({
           fileId: fId,
           fileName: fName,
+          mimeType: file.getMimeType(),
           botToken: tg.botToken,
           chatId: tg.chatId
         });
@@ -520,7 +568,9 @@ function syncDriveFolderToTelegram(payload) {
             mimeType: file.getMimeType(),
             size: fSize,
             folderName: currentFolder.getName(),
-            telegramFileId: relayRes.telegramFileId
+            telegramFileId: relayRes.telegramFileId,
+            telegramMessageId: relayRes.telegramMessageId || null,
+            telegramBackedUpAt: relayRes.telegramBackedUpAt || null
           });
         } else {
           failed.push({ fileId: fId, fileName: fName, error: (relayRes && relayRes.error) || 'Relay failed' });
@@ -638,6 +688,8 @@ function uploadBase64(payload) {
   var blob = Utilities.newBlob(bytes, mimeType, fileName);
   var file = DriveApp.getFolderById(targetFolderId).createFile(blob);
   var telegramFileId = null;
+  var telegramMessageId = null;
+  var telegramBackedUpAt = null;
   var telegramError = null;
   if (payload.autoRelayToTelegram !== false) {
     var tg = getTelegramConfigFromProps(payload);
@@ -646,11 +698,14 @@ function uploadBase64(payload) {
         var relayRes = relayDriveFileToTelegram({
           fileId: file.getId(),
           fileName: file.getName(),
+          mimeType: mimeType,
           botToken: tg.botToken,
           chatId: tg.chatId
         });
         if (relayRes && relayRes.ok && relayRes.telegramFileId) {
           telegramFileId = relayRes.telegramFileId;
+          telegramMessageId = relayRes.telegramMessageId || null;
+          telegramBackedUpAt = relayRes.telegramBackedUpAt || null;
         } else if (relayRes && relayRes.error) {
           telegramError = relayRes.error;
         }
@@ -666,6 +721,8 @@ function uploadBase64(payload) {
     mimeType: file.getMimeType(),
     folderId: targetFolderId,
     telegramFileId: telegramFileId,
+    telegramMessageId: telegramMessageId,
+    telegramBackedUpAt: telegramBackedUpAt,
     telegramError: telegramError
   };
 }

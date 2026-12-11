@@ -10,6 +10,7 @@ import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { PDFDocument } from 'pdf-lib';
+import { connect as connectTiDb } from '@tidbcloud/serverless';
 
 const execFileAsync = promisify(execFile);
 
@@ -195,8 +196,12 @@ function verifyUploadMagicBytes(name: string, mime: string, bytes: Buffer | Uint
   return null;
 }
 
-function signGasPayload(payload: Record<string, any>) {
-  const secret = String(store?.otpConfig?.gasHmacSecret || process.env.GAS_HMAC_SECRET || '').trim();
+function signGasPayload(payload: Record<string, any>, overrideSecret?: string) {
+  const secret = String(
+    overrideSecret !== undefined
+      ? overrideSecret
+      : store?.otpConfig?.gasHmacSecret || process.env.GAS_HMAC_SECRET || ''
+  ).trim();
   if (!secret) return payload;
   const ts = Date.now();
   const nonce = crypto.randomUUID().replace(/-/g, '');
@@ -227,6 +232,113 @@ function getValidatedDriveScriptUrl(overrideRaw?: string): URL | null {
   return null;
 }
 
+const RESERVATION_LOCK_MS = 15 * 60 * 1000;
+
+function sanitizeTiDbHost(rawHost: unknown): string {
+  return String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, '')
+    .split('/')[0]
+    .split('?')[0]
+    .replace(/:\d+$/, '');
+}
+
+function isValidTiDbHost(rawHost: unknown): boolean {
+  const host = sanitizeTiDbHost(rawHost);
+  if (!host || host.length > 253 || !host.includes('.')) return false;
+  if (!/^[a-z0-9.-]+$/.test(host)) return false;
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return false;
+  if (host.includes(':')) return false;
+  return true;
+}
+
+function normalizeShardSlot(item: any, fallbackIdx = 0) {
+  let orgIndex = Number(item?.orgIndex);
+  let starterIndex = Number(item?.starterIndex);
+  const rawId = String(item?.shardId || '').trim();
+  const idMatch = rawId.match(/^org(\d{2})_s([1-5])$/i);
+  if (idMatch) {
+    if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Number(idMatch[1]);
+    if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = Number(idMatch[2]);
+  }
+  if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Math.min(10, Math.floor(fallbackIdx / 5) + 1);
+  if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = (fallbackIdx % 5) + 1;
+  const shardId = `org${String(orgIndex).padStart(2, '0')}_s${starterIndex}`;
+  const maxBytes = Number(item?.maxBytes) > 0 ? Number(item.maxBytes) : SHARD_SOFT_CAP_BYTES;
+  return {
+    shardId,
+    orgIndex,
+    starterIndex,
+    host: sanitizeTiDbHost(item?.host),
+    username: String(item?.username || item?.user || '').trim(),
+    password: String(item?.password || ''),
+    database: String(item?.database || '').trim(),
+    maxBytes,
+    enabled: item?.enabled !== false,
+    updatedAt: item?.updatedAt || null,
+    updatedBy: item?.updatedBy || null,
+  };
+}
+
+function sortShards(list: any[]) {
+  return list.slice().sort((a, b) => (a.orgIndex - b.orgIndex) || (a.starterIndex - b.starterIndex));
+}
+
+function parseEnvTiDbShardsOptional() {
+  const rawJson = String(process.env.TIDB_SHARDS_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const list = JSON.parse(rawJson);
+      if (Array.isArray(list) && list.length > 0) {
+        const valid = list
+          .map((item, idx) => ({ ...normalizeShardSlot(item, idx), source: 'env' }))
+          .filter((s) => s.host && s.username && s.password && s.database);
+        if (valid.length > 0) return sortShards(valid);
+      }
+    } catch {}
+  }
+  const host = sanitizeTiDbHost(process.env.TIDB_HOST);
+  const username = String(process.env.TIDB_USER || '').trim();
+  const password = String(process.env.TIDB_PASSWORD || '');
+  const database = String(process.env.TIDB_DATABASE || '').trim();
+  if (!host || !username || !password || !database) return [];
+  return [{ shardId: 'org01_s1', orgIndex: 1, starterIndex: 1, host, username, password, database, maxBytes: SHARD_SOFT_CAP_BYTES, enabled: true, source: 'env' }];
+}
+
+const TIDB_SHARD_DDL = [
+  'CREATE TABLE IF NOT EXISTS senbet_users (id VARCHAR(191) NOT NULL PRIMARY KEY, username VARCHAR(191) NULL, role VARCHAR(32) NULL, department VARCHAR(191) NULL, assigned_grade INT NULL, full_name VARCHAR(255) NULL, created_at DATETIME NULL, payload LONGTEXT NOT NULL, KEY idx_su_username (username), KEY idx_su_role_grade (role, assigned_grade), KEY idx_su_department (department)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+  'CREATE TABLE IF NOT EXISTS senbet_resources (id VARCHAR(191) NOT NULL PRIMARY KEY, title VARCHAR(255) NULL, resource_type VARCHAR(32) NULL, target_grade INT NULL, target_division VARCHAR(32) NULL, uploaded_by VARCHAR(191) NULL, group_id VARCHAR(80) NULL, part_index INT NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, telegram_file_id VARCHAR(191) NULL, telegram_message_id BIGINT NULL, telegram_backed_up_at DATETIME NULL, backup_status VARCHAR(32) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sr_grade_division (target_grade, target_division), KEY idx_sr_uploaded_by (uploaded_by), KEY idx_sr_group_id (group_id, part_index), KEY idx_sr_created_at (created_at), KEY idx_sr_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+  'CREATE TABLE IF NOT EXISTS senbet_materials (id VARCHAR(191) NOT NULL PRIMARY KEY, department VARCHAR(191) NULL, title VARCHAR(255) NULL, file_type VARCHAR(32) NULL, uploaded_by VARCHAR(191) NULL, group_id VARCHAR(80) NULL, part_index INT NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, telegram_file_id VARCHAR(191) NULL, telegram_message_id BIGINT NULL, telegram_backed_up_at DATETIME NULL, backup_status VARCHAR(32) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sm_department (department), KEY idx_sm_uploaded_by (uploaded_by), KEY idx_sm_group_id (group_id, part_index), KEY idx_sm_created_at (created_at), KEY idx_sm_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+  'CREATE TABLE IF NOT EXISTS senbet_reports (id VARCHAR(191) NOT NULL PRIMARY KEY, department VARCHAR(191) NULL, submitted_by VARCHAR(191) NULL, status VARCHAR(32) NULL, title VARCHAR(255) NULL, telegram_file_id VARCHAR(191) NULL, telegram_message_id BIGINT NULL, telegram_backed_up_at DATETIME NULL, backup_status VARCHAR(32) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sp_department_status (department, status), KEY idx_sp_submitted_by (submitted_by), KEY idx_sp_created_at (created_at), KEY idx_sp_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+  'CREATE TABLE IF NOT EXISTS senbet_records (table_name VARCHAR(64) NOT NULL, record_id VARCHAR(191) NOT NULL, created_at DATETIME NULL, payload LONGTEXT NOT NULL, PRIMARY KEY (table_name, record_id), KEY idx_srec_record_id (record_id), KEY idx_srec_created_at (created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+];
+
+async function execTiDbShardSql(shardCfg: any, statement: string, params?: any) {
+  const conn = connectTiDb({
+    host: shardCfg.host,
+    username: shardCfg.username,
+    password: shardCfg.password,
+    database: shardCfg.database,
+  });
+  return conn.execute(statement, params);
+}
+
+async function initTiDbShardSchema(shardCfg: any) {
+  for (const stmt of TIDB_SHARD_DDL) {
+    await execTiDbShardSql(shardCfg, stmt);
+  }
+}
+
+function sortDriveConfigs(list: any[]) {
+  return list.slice().sort((a, b) => {
+    const na = Number(String(a?.driveId || '').replace(/^D/i, '')) || 999;
+    const nb = Number(String(b?.driveId || '').replace(/^D/i, '')) || 999;
+    return na - nb;
+  });
+}
+
 function getSafeGoogleDownloadUrl(rawUrl: string): URL | null {
   try {
     const parsed = new URL(rawUrl);
@@ -241,6 +353,58 @@ function getSafeGoogleDownloadUrl(rawUrl: string): URL | null {
     // Ignore malformed URL
   }
   return null;
+}
+
+function detectTelegramUploadMethod(fileName: string, mimeType: string, sizeBytes: number) {
+  const lowerName = String(fileName || '').toLowerCase();
+  const lowerMime = String(mimeType || '').toLowerCase();
+  if ((/^image\/(jpeg|jpg|png|webp)$/.test(lowerMime) || /\.(jpe?g|png|webp)$/.test(lowerName)) && Number(sizeBytes || 0) <= 10 * 1024 * 1024) {
+    return { endpoint: 'sendPhoto', field: 'photo' };
+  }
+  if (/^audio\//.test(lowerMime) || /\.(mp3|m4a|ogg|wav|aac|flac)$/.test(lowerName)) {
+    return { endpoint: 'sendAudio', field: 'audio' };
+  }
+  if (/^video\//.test(lowerMime) || /\.(mp4|mov|webm|mkv)$/.test(lowerName)) {
+    return { endpoint: 'sendVideo', field: 'video' };
+  }
+  return { endpoint: 'sendDocument', field: 'document' };
+}
+
+function extractTelegramFileId(result: any): string | null {
+  if (!result) return null;
+  if (result.document?.file_id) return result.document.file_id;
+  if (result.video?.file_id) return result.video.file_id;
+  if (result.audio?.file_id) return result.audio.file_id;
+  if (result.voice?.file_id) return result.voice.file_id;
+  if (result.animation?.file_id) return result.animation.file_id;
+  if (Array.isArray(result.photo) && result.photo.length > 0) {
+    return result.photo[result.photo.length - 1]?.file_id || null;
+  }
+  return null;
+}
+
+function rowTelegramFileId(row: any): string | null {
+  if (typeof row?.telegramFileId === 'string' && row.telegramFileId.trim()) return row.telegramFileId.trim();
+  if (Array.isArray(row?.telegramFileIds)) {
+    const first = row.telegramFileIds.find((x: unknown) => typeof x === 'string' && x.trim());
+    if (first) return String(first).trim();
+  }
+  if (Array.isArray(row?.telegramParts)) {
+    const firstPart = row.telegramParts.find((p: any) => typeof p?.telegramFileId === 'string' && p.telegramFileId.trim());
+    if (firstPart) return String(firstPart.telegramFileId).trim();
+  }
+  return null;
+}
+
+function computeBackupStatus(row: any, _cfg?: any) {
+  const hasDrive = Boolean(
+    extractDriveFileIdFromRecord(row) ||
+    (Array.isArray(row?.googleDriveFileIds) && row.googleDriveFileIds.some((id: unknown) => Boolean(id)))
+  );
+  const hasTg = Boolean(rowTelegramFileId(row));
+  if (hasTg) return 'telegram_backed_up';
+  if (hasDrive) return 'drive_only';
+  return 'pending';
 }
 
 function extractDriveFileIdFromRecord(row: any): string {
@@ -270,9 +434,9 @@ async function uploadChunkToGoogleDrive(
   fileName: string,
   mimeType: string,
   extra?: { deptId?: string; grade?: string | number; skipTelegram?: boolean }
-): Promise<{ fileId: string | null; telegramFileId: string | null }> {
+): Promise<{ fileId: string | null; telegramFileId: string | null; telegramMessageId?: number | null; telegramBackedUpAt?: string | null }> {
   const scriptUrl = getValidatedDriveScriptUrl();
-  if (!scriptUrl) return { fileId: null, telegramFileId: null };
+  if (!scriptUrl) return { fileId: null, telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null };
   const tgCfg = getTelegramConfig();
   const shouldRelayTg = Boolean(
     !extra?.skipTelegram &&
@@ -316,7 +480,7 @@ async function uploadChunkToGoogleDrive(
           await new Promise((resolve) => setTimeout(resolve, 500));
           continue;
         }
-        return { fileId: null, telegramFileId: null };
+        return { fileId: null, telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null };
       }
       const fileId = typeof result.fileId === 'string' && result.fileId.trim()
         ? result.fileId.trim()
@@ -326,7 +490,9 @@ async function uploadChunkToGoogleDrive(
       const telegramFileId = typeof result.telegramFileId === 'string' && result.telegramFileId.trim()
         ? result.telegramFileId.trim()
         : null;
-      return { fileId, telegramFileId };
+      const telegramMessageId = result.telegramMessageId != null ? Number(result.telegramMessageId) : null;
+      const telegramBackedUpAt = result.telegramBackedUpAt ? String(result.telegramBackedUpAt) : (telegramFileId ? now() : null);
+      return { fileId, telegramFileId, telegramMessageId, telegramBackedUpAt };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (attempt === 0) {
@@ -334,10 +500,10 @@ async function uploadChunkToGoogleDrive(
         continue;
       }
       console.warn(`Google Drive uploadBase64 skipped (${msg})`);
-      return { fileId: null, telegramFileId: null };
+      return { fileId: null, telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null };
     }
   }
-  return { fileId: null, telegramFileId: null };
+  return { fileId: null, telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null };
 }
 
 async function uploadBufferToGoogleDriveResumable(
@@ -417,7 +583,7 @@ async function uploadOriginalFileToGoogleDrive(
   fileName: string,
   mimeType: string,
   extra?: { deptId?: string; grade?: string | number; skipTelegram?: boolean }
-): Promise<{ fileId: string | null; telegramFileId?: string | null; error?: string }> {
+): Promise<{ fileId: string | null; telegramFileId?: string | null; telegramMessageId?: number | null; telegramBackedUpAt?: string | null; error?: string }> {
   if (!getValidatedDriveScriptUrl()) {
     return { fileId: null, error: 'Google Drive አልተዋቀረም።' };
   }
@@ -425,7 +591,12 @@ async function uploadOriginalFileToGoogleDrive(
   if (buffer.length <= 20 * 1024 * 1024) {
     const directGas = await uploadChunkToGoogleDrive(buffer, fileName, mimeType, extra);
     if (directGas.fileId) {
-      return { fileId: directGas.fileId, telegramFileId: directGas.telegramFileId };
+      return {
+        fileId: directGas.fileId,
+        telegramFileId: directGas.telegramFileId,
+        telegramMessageId: directGas.telegramMessageId,
+        telegramBackedUpAt: directGas.telegramBackedUpAt,
+      };
     }
   }
   const resumable = await uploadBufferToGoogleDriveResumable(buffer, fileName, mimeType);
@@ -435,7 +606,12 @@ async function uploadOriginalFileToGoogleDrive(
   if (buffer.length > 20 * 1024 * 1024 && buffer.length <= DRIVE_SINGLE_BASE64_LIMIT) {
     const singleGas = await uploadChunkToGoogleDrive(buffer, fileName, mimeType, extra);
     if (singleGas.fileId) {
-      return { fileId: singleGas.fileId, telegramFileId: singleGas.telegramFileId };
+      return {
+        fileId: singleGas.fileId,
+        telegramFileId: singleGas.telegramFileId,
+        telegramMessageId: singleGas.telegramMessageId,
+        telegramBackedUpAt: singleGas.telegramBackedUpAt,
+      };
     }
   }
   if (buffer.length > DRIVE_SINGLE_BASE64_LIMIT && Date.now() < driveUploadSessionUnsupportedUntil) {
@@ -455,13 +631,16 @@ async function createGoogleDriveUploadSession(
   fileName: string,
   mimeType: string,
   fileSize: number,
-  extra?: { deptId?: string; grade?: string | number }
+  extra?: { deptId?: string; grade?: string | number; driveCfg?: any }
 ): Promise<{ uploadUrl?: string; error?: string; status?: number }> {
-  const scriptUrl = getValidatedDriveScriptUrl();
+  const driveCfg = extra?.driveCfg;
+  const scriptUrl = driveCfg?.scriptUrl ? getValidatedDriveScriptUrl(driveCfg.scriptUrl) : getValidatedDriveScriptUrl();
   if (!scriptUrl) {
     return { status: 503, error: 'የGoogle Drive ማገናኛ አልተዋቀረም።' };
   }
   const tgCfg = getTelegramConfig();
+  const folderId = String(driveCfg?.folderId || tgCfg.folderId || '').trim();
+  const hmacOverride = driveCfg?.hmacSecret || undefined;
   try {
     const sessionEndpoint = new URL(scriptUrl.toString());
     sessionEndpoint.searchParams.set('action', 'createUploadSession');
@@ -473,10 +652,10 @@ async function createGoogleDriveUploadSession(
         fileName,
         mimeType,
         fileSize,
-        folderId: tgCfg.folderId || undefined,
+        folderId: folderId || undefined,
         deptId: extra?.deptId || '',
         grade: extra?.grade != null ? String(extra.grade) : '',
-      })),
+      }, hmacOverride)),
       redirect: 'follow',
       signal: AbortSignal.timeout(20_000),
     });
@@ -514,37 +693,47 @@ async function createGoogleDriveUploadSession(
   }
 }
 
-async function uploadChunkToTelegram(buffer: Buffer, fileName: string, mimeType: string): Promise<string | null> {
+async function uploadChunkToTelegramWithMeta(
+  buffer: Buffer,
+  fileName: string,
+  mimeType: string
+): Promise<{ fileId: string; messageId: number | null; backedUpAt: string } | null> {
   const { botToken: tgToken, chatId: tgChatId } = getTelegramConfig();
   if (!tgToken || !tgChatId) return null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const form = new FormData();
-      form.append('chat_id', tgChatId);
-      form.append('document', new Blob([new Uint8Array(buffer)], { type: mimeType || 'application/octet-stream' }), fileName);
-      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/sendDocument`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(90_000),
-      });
-      const data: any = await res.json().catch(() => null);
-      const fileId =
-        data?.result?.document?.file_id ||
-        data?.result?.video?.file_id ||
-        data?.result?.audio?.file_id ||
-        data?.result?.voice?.file_id ||
-        data?.result?.animation?.file_id;
-      if (res.ok && data?.ok && typeof fileId === 'string' && fileId.trim()) {
-        return fileId.trim();
+  const primary = detectTelegramUploadMethod(fileName, mimeType, buffer.length);
+  const methods = primary.endpoint === 'sendDocument' ? [primary] : [primary, { endpoint: 'sendDocument', field: 'document' }];
+  for (const methodCfg of methods) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const form = new FormData();
+        form.append('chat_id', tgChatId);
+        form.append('caption', String(fileName || '').slice(0, 1000));
+        form.append(methodCfg.field, new Blob([new Uint8Array(buffer)], { type: mimeType || 'application/octet-stream' }), fileName);
+        const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/${methodCfg.endpoint}`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(90_000),
+        });
+        const data: any = await res.json().catch(() => null);
+        const fileId = extractTelegramFileId(data?.result);
+        const messageId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
+        if (res.ok && data?.ok && typeof fileId === 'string' && fileId.trim()) {
+          return { fileId: fileId.trim(), messageId, backedUpAt: now() };
+        }
+        console.warn(`Telegram ${methodCfg.endpoint} failed (attempt ${attempt + 1}):`, res.status, data?.description || '');
+        if (res.status < 500 && res.status !== 429) break;
+      } catch (err) {
+        console.warn(`Telegram ${methodCfg.endpoint} error (attempt ${attempt + 1}):`, err);
       }
-      console.warn('Telegram upload failed (attempt ' + (attempt + 1) + '):', res.status, data?.description || '');
-      if (res.status < 500 && res.status !== 429) return null;
-    } catch (err) {
-      console.warn('Telegram upload error (attempt ' + (attempt + 1) + '):', err);
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
     }
-    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
   }
   return null;
+}
+
+async function uploadChunkToTelegram(buffer: Buffer, fileName: string, mimeType: string): Promise<string | null> {
+  const res = await uploadChunkToTelegramWithMeta(buffer, fileName, mimeType);
+  return res?.fileId || null;
 }
 
 async function resolveGoogleDriveDownloadSource(
@@ -904,6 +1093,9 @@ interface UploadStage {
   googleDriveFileIds: Map<number, string | null>;
   expectedDriveChunks?: number;
   telegramFileIds: Map<number, string | null>;
+  telegramMessageId?: number | null;
+  telegramBackedUpAt?: string | null;
+  backupStatus?: string;
   telegramParts?: TelegramPartRecord[];
   telegramPartBuffers?: Map<number, Buffer>;
   storageKey?: string;
@@ -986,6 +1178,9 @@ const store = {
       googleDriveFileIds: Array<string | null>;
       expectedDriveChunks?: number;
       telegramFileIds: Array<string | null>;
+      telegramMessageId?: number | null;
+      telegramBackedUpAt?: string | null;
+      backupStatus?: string;
       telegramParts?: TelegramPartRecord[];
       telegramPartBuffers?: Map<number, Buffer>;
     }
@@ -1008,6 +1203,7 @@ const store = {
     chatId: '',
     folderId: '',
     autoRelayOnDriveUpload: true,
+    telegramBackupEnabled: true,
     botUsername: null as string | null,
     updatedAt: null as string | null,
     updatedBy: null as string | null,
@@ -1018,6 +1214,10 @@ const store = {
     gasOtpUrl: '',
     gasHmacSecret: '',
   },
+  tidbShards: new Map<string, any>(),
+  tidbShardStatus: new Map<string, any>(),
+  driveAccounts: new Map<string, any>(),
+  driveQuotas: new Map<string, any>(),
 };
 
 function getDeptPermission(deptId: string) {
@@ -1143,7 +1343,21 @@ function publicFileRecord(row: any, kind: 'resource' | 'material' | 'report') {
     ...safe
   } = row;
   const download = `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}`;
-  if (kind === 'report') return { ...safe, pdfUrl: row.pdfName ? download : null };
+  const hasDrive = Boolean(
+    extractDriveFileIdFromRecord(row) ||
+    (Array.isArray(row?.googleDriveFileIds) && row.googleDriveFileIds.some((id: unknown) => Boolean(id)))
+  );
+  const resolvedTgId = rowTelegramFileId(row);
+  const hasTelegram = Boolean(resolvedTgId);
+  const backupMeta = {
+    driveBackedUp: hasDrive,
+    telegramBackedUp: hasTelegram,
+    telegramMessageId: row.telegramMessageId != null ? Number(row.telegramMessageId) : null,
+    telegramBackedUpAt: row.telegramBackedUpAt || null,
+    backupStatus: row.backupStatus || computeBackupStatus(row, getTelegramConfig()),
+    restoreUrl: hasTelegram ? `/api/files/telegram-restore?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}` : null,
+  };
+  if (kind === 'report') return { ...safe, ...backupMeta, pdfUrl: row.pdfName ? download : null };
   const safeTelegramParts =
     Array.isArray(telegramParts) && telegramParts.length > 0
       ? telegramParts
@@ -1157,7 +1371,7 @@ function publicFileRecord(row: any, kind: 'resource' | 'material' | 'report') {
             downloadUrl: `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}&tgPart=${encodeURIComponent(p.partIndex)}`,
           }))
       : undefined;
-  return { ...safe, fileUrl: download, ...(safeTelegramParts ? { telegramParts: safeTelegramParts } : {}) };
+  return { ...safe, ...backupMeta, fileUrl: download, ...(safeTelegramParts ? { telegramParts: safeTelegramParts } : {}) };
 }
 
 function getTelegramConfig() {
@@ -1175,13 +1389,18 @@ function getTelegramConfig() {
   const folderId = String(store.telegramConfig.folderId || process.env.GOOGLE_DRIVE_FOLDER_ID || '').trim();
   const source: 'admin' | 'env' | 'none' =
     adminToken && adminChatId ? 'admin' : envToken && envChatId ? 'env' : 'none';
+  const telegramBackupEnabled = store.telegramConfig.telegramBackupEnabled !== undefined
+    ? Boolean(store.telegramConfig.telegramBackupEnabled)
+    : store.telegramConfig.autoRelayOnDriveUpload !== false;
+
   return {
     driveScriptUrl,
     driveScriptSource,
     botToken,
     chatId,
     folderId,
-    autoRelayOnDriveUpload: store.telegramConfig.autoRelayOnDriveUpload !== false,
+    autoRelayOnDriveUpload: telegramBackupEnabled,
+    telegramBackupEnabled,
     botUsername: store.telegramConfig.botUsername,
     updatedAt: store.telegramConfig.updatedAt,
     updatedBy: store.telegramConfig.updatedBy,
@@ -1269,13 +1488,28 @@ async function callDriveAppsScriptAction(action: string, payload: Record<string,
   return parsed;
 }
 
-function attachTelegramFileIdToRecords(uploadId: string, chunkIndex: number, tgFileId: string) {
+function attachTelegramFileIdToRecords(
+  uploadId: string,
+  chunkIndex: number,
+  tgFileId: string,
+  meta?: { messageId?: number | null; backedUpAt?: string | null }
+) {
+  const tgCfg = getTelegramConfig();
+  const backedUpAt = meta?.backedUpAt || now();
   const stage = store.uploads.get(uploadId);
   if (stage) {
     stage.telegramFileIds.set(chunkIndex, tgFileId);
+    if (meta?.messageId !== undefined) stage.telegramMessageId = meta.messageId;
+    stage.telegramBackedUpAt = stage.telegramBackedUpAt || backedUpAt;
+    stage.backupStatus = computeBackupStatus({ ...stage, telegramFileIds: [tgFileId] }, tgCfg);
     if (stage.storageKey) {
       const stored = store.storedFiles.get(stage.storageKey);
-      if (stored) stored.telegramFileIds[chunkIndex] = tgFileId;
+      if (stored) {
+        stored.telegramFileIds[chunkIndex] = tgFileId;
+        if (meta?.messageId !== undefined) stored.telegramMessageId = meta.messageId;
+        stored.telegramBackedUpAt = stored.telegramBackedUpAt || backedUpAt;
+        stored.backupStatus = stage.backupStatus;
+      }
     }
   }
   for (const collection of [store.resources, store.materials, store.reports]) {
@@ -1283,6 +1517,9 @@ function attachTelegramFileIdToRecords(uploadId: string, chunkIndex: number, tgF
       if (row.uploadId === uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
         if (!Array.isArray(row.telegramFileIds)) row.telegramFileIds = [];
         row.telegramFileIds[chunkIndex] = tgFileId;
+        if (meta?.messageId !== undefined) row.telegramMessageId = meta.messageId;
+        row.telegramBackedUpAt = row.telegramBackedUpAt || backedUpAt;
+        row.backupStatus = computeBackupStatus(row, tgCfg);
       }
     }
   }
@@ -1657,7 +1894,10 @@ async function mirrorDriveFileToTelegramBackground(params: {
             partFilename: safeName,
             telegramFileId: String(relay.telegramFileId),
           }];
-          attachTelegramFileIdToRecords(params.uploadId, 0, String(relay.telegramFileId));
+          attachTelegramFileIdToRecords(params.uploadId, 0, String(relay.telegramFileId), {
+            messageId: relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null,
+            backedUpAt: relay.telegramBackedUpAt ? String(relay.telegramBackedUpAt) : now(),
+          });
           if (stage) {
             stage.telegramParts = partRecords;
             if (stage.storageKey) {
@@ -1670,6 +1910,9 @@ async function mirrorDriveFileToTelegramBackground(params: {
               if (row.uploadId === params.uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
                 row.telegramParts = partRecords.slice();
                 row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+                row.telegramMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : row.telegramMessageId ?? null;
+                row.telegramBackedUpAt = row.telegramBackedUpAt || now();
+                row.backupStatus = computeBackupStatus(row, tgCfg);
               }
             }
           }
@@ -1691,14 +1934,17 @@ async function mirrorDriveFileToTelegramBackground(params: {
     const partRecords: TelegramPartRecord[] = [];
     for (const part of parts) {
       if (stage?.cancelled) return;
-      const tgId = await uploadChunkToTelegram(part.buffer, part.partFilename, part.mimeType);
-      if (!tgId) return;
-      attachTelegramFileIdToRecords(params.uploadId, part.partIndex, tgId);
+      const tgMeta = await uploadChunkToTelegramWithMeta(part.buffer, part.partFilename, part.mimeType);
+      if (!tgMeta?.fileId) return;
+      attachTelegramFileIdToRecords(params.uploadId, part.partIndex, tgMeta.fileId, {
+        messageId: tgMeta.messageId,
+        backedUpAt: tgMeta.backedUpAt,
+      });
       partRecords.push({
         partIndex: part.partIndex,
         partLabel: part.partLabel,
         partFilename: part.partFilename,
-        telegramFileId: tgId,
+        telegramFileId: tgMeta.fileId,
       });
     }
     if (stage) {
@@ -1713,6 +1959,8 @@ async function mirrorDriveFileToTelegramBackground(params: {
         if (row.uploadId === params.uploadId || (stage?.storageKey && row.storageKey === stage.storageKey)) {
           row.telegramParts = partRecords.slice();
           row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+          row.telegramBackedUpAt = row.telegramBackedUpAt || now();
+          row.backupStatus = computeBackupStatus(row, tgCfg);
         }
       }
     }
@@ -1734,6 +1982,9 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
       googleDriveFileIds: existing.googleDriveFileIds,
       expectedDriveChunks: existing.expectedDriveChunks,
       telegramFileIds: existing.telegramFileIds,
+      telegramMessageId: existing.telegramMessageId ?? null,
+      telegramBackedUpAt: existing.telegramBackedUpAt ?? null,
+      backupStatus: existing.backupStatus,
       telegramParts: existing.telegramParts,
     };
   }
@@ -1763,6 +2014,12 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
   const fileKey = `file_${crypto.randomUUID()}`;
   const name = preserveFileName(stage.originalName);
   const mime = stage.mimeType || mimeFor(name);
+  const backupStatus =
+    stage.backupStatus ||
+    computeBackupStatus({
+      googleDriveFileIds,
+      telegramFileIds,
+    }, getTelegramConfig());
   stage.storageKey = fileKey;
   store.storedFiles.set(fileKey, {
     buffer,
@@ -1771,6 +2028,9 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
     googleDriveFileIds,
     expectedDriveChunks: stage.expectedDriveChunks ?? (googleDriveFileIds.length > 0 ? googleDriveFileIds.length : undefined),
     telegramFileIds,
+    telegramMessageId: stage.telegramMessageId ?? null,
+    telegramBackedUpAt: stage.telegramBackedUpAt ?? (telegramFileIds.length > 0 ? now() : null),
+    backupStatus,
     telegramParts: stage.telegramParts ? stage.telegramParts.slice() : undefined,
     telegramPartBuffers: stage.telegramPartBuffers ? new Map(stage.telegramPartBuffers) : undefined,
   });
@@ -1782,6 +2042,9 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
     googleDriveFileIds,
     expectedDriveChunks: stage.expectedDriveChunks ?? (googleDriveFileIds.length > 0 ? googleDriveFileIds.length : undefined),
     telegramFileIds,
+    telegramMessageId: stage.telegramMessageId ?? null,
+    telegramBackedUpAt: stage.telegramBackedUpAt ?? (telegramFileIds.length > 0 ? now() : null),
+    backupStatus,
     telegramParts: stage.telegramParts ? stage.telegramParts.slice() : undefined,
   };
 }
@@ -2316,6 +2579,637 @@ function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
 app.put('/api/system-settings', requireAuth, handleUpdateSystemSettings);
 app.patch('/api/system-settings', requireAuth, handleUpdateSystemSettings);
 
+// Multi-TiDB (up to 50 Shards / 250 GiB) & Multi-Drive (D1..Dn) Pool Management
+function getAllConfiguredTiDbShards() {
+  const byId = new Map<string, any>();
+  for (const s of parseEnvTiDbShardsOptional()) byId.set(s.shardId, s);
+  for (const s of store.tidbShards.values()) byId.set(s.shardId, { ...s, source: 'admin' });
+  return sortShards(Array.from(byId.values()));
+}
+
+function getAllDriveAccountEntries() {
+  const tgCfg = getTelegramConfig();
+  const byId = new Map<string, any>();
+  const globalHmac = getOtpEmailConfig().gasHmacSecret;
+
+  const rawJson = String(process.env.GAS_DRIVES_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const list = JSON.parse(rawJson);
+      if (Array.isArray(list)) {
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          const driveId = String(item?.driveId || `D${i + 1}`).trim().toUpperCase();
+          const url = String(item?.scriptUrl || item?.url || '').trim();
+          if (!url || !getValidatedDriveScriptUrl(url)) continue;
+          byId.set(driveId, {
+            driveId,
+            label: String(item?.label || `Drive #${i + 1}`).trim(),
+            scriptUrl: url,
+            folderId: String(item?.folderId || '').trim(),
+            hmacSecret: String(item?.hmacSecret || '').trim() || globalHmac,
+            hasOwnHmacSecret: Boolean(item?.hmacSecret),
+            enabled: item?.enabled !== false,
+            source: 'env',
+            updatedAt: null,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  for (let i = 1; i <= 10; i++) {
+    const envUrl = String(process.env[`GAS_DRIVE_${i}_URL`] || (i === 1 ? process.env.GOOGLE_DRIVE_SCRIPT_URL : '') || '').trim();
+    if (!envUrl || !getValidatedDriveScriptUrl(envUrl)) continue;
+    const driveId = `D${i}`;
+    if (!byId.has(driveId)) {
+      byId.set(driveId, {
+        driveId,
+        label: `Drive #${i}`,
+        scriptUrl: envUrl,
+        folderId: '',
+        hmacSecret: globalHmac,
+        hasOwnHmacSecret: false,
+        enabled: true,
+        source: 'env',
+        updatedAt: null,
+      });
+    }
+  }
+
+  for (const d of store.driveAccounts.values()) {
+    const driveId = String(d?.driveId || '').trim().toUpperCase();
+    const url = String(d?.scriptUrl || '').trim();
+    if (!driveId || !url || !getValidatedDriveScriptUrl(url)) continue;
+    const ownHmac = String(d?.hmacSecret || '').trim();
+    byId.set(driveId, {
+      driveId,
+      label: String(d?.label || `Drive #${driveId.slice(1) || '1'}`).trim(),
+      scriptUrl: url,
+      folderId: String(d?.folderId || '').trim(),
+      hmacSecret: ownHmac || globalHmac,
+      hasOwnHmacSecret: Boolean(ownHmac),
+      enabled: d?.enabled !== false,
+      source: 'admin',
+      updatedAt: d?.updatedAt || null,
+      updatedBy: d?.updatedBy || null,
+    });
+  }
+
+  if (tgCfg.driveScriptUrl && getValidatedDriveScriptUrl(tgCfg.driveScriptUrl) && !byId.has('D1')) {
+    byId.set('D1', {
+      driveId: 'D1',
+      label: 'Drive #1',
+      scriptUrl: tgCfg.driveScriptUrl,
+      folderId: tgCfg.folderId || '',
+      hmacSecret: globalHmac,
+      hasOwnHmacSecret: false,
+      enabled: true,
+      source: tgCfg.driveScriptSource === 'admin' ? 'admin' : 'env',
+      updatedAt: tgCfg.updatedAt || null,
+    });
+  }
+
+  return sortDriveConfigs(Array.from(byId.values()));
+}
+
+function resolveDriveConfigs() {
+  return getAllDriveAccountEntries().filter((d) => d.enabled !== false);
+}
+
+async function callDriveScriptForEntry(driveCfg: { scriptUrl: string; hmacSecret?: string }, payload: Record<string, any>): Promise<any> {
+  const parsed = getValidatedDriveScriptUrl(driveCfg.scriptUrl);
+  if (!parsed) throw new Error('Google Apps Script URL is invalid.');
+  const target = new URL(parsed.toString());
+  target.searchParams.set('action', String(payload.action || ''));
+  const res = await fetch(target.toString(), {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(signGasPayload(payload, driveCfg.hmacSecret)),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(25_000),
+  });
+  const raw = await res.text();
+  let data: any = null;
+  try {
+    data = raw ? JSON.parse(raw) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok || !data || data.error) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function refreshDriveQuotaForEntry(driveCfg: any) {
+  const data = await callDriveScriptForEntry(driveCfg, { action: 'quota' });
+  const limitBytes = Number(data.limitBytes || 16106127360);
+  const usageBytes = Number(data.usageBytes || 0);
+  const availableBytes = Number(data.availableBytes ?? Math.max(0, limitBytes - usageBytes - 262144000));
+  const mailRemainingQuota = Number(data.mailRemainingQuota ?? 100);
+  const status = availableBytes < 100 * 1024 * 1024 ? 'LOW_SPACE' : 'ACTIVE';
+  const rec = {
+    driveId: driveCfg.driveId,
+    limitBytes,
+    usageBytes,
+    availableBytes,
+    pendingReservedBytes: 0,
+    pendingReservedUntil: 0,
+    mailRemainingQuota,
+    status,
+    error: null as string | null,
+    updatedAt: Date.now(),
+  };
+  store.driveQuotas.set(driveCfg.driveId, rec);
+  return rec;
+}
+
+function selectDriveForUploadServer(requiredBytes: number, preferredDriveId?: string, excludeDriveIds?: Set<string>) {
+  const configs = resolveDriveConfigs().filter((c) => !excludeDriveIds?.has(c.driveId));
+  if (!configs.length) return null;
+  const nowMs = Date.now();
+  const minMargin = Number(requiredBytes || 0) + 50 * 1024 * 1024;
+  if (preferredDriveId) {
+    const pref = configs.find((c) => c.driveId === preferredDriveId);
+    const q = store.driveQuotas.get(preferredDriveId);
+    if (pref && q?.status !== 'ERROR') {
+      const reserved = q && q.pendingReservedUntil > nowMs ? Number(q.pendingReservedBytes || 0) : 0;
+      const effAvail = q ? Math.max(0, Number(q.availableBytes || 0) - reserved) : 15 * 1024 * 1024 * 1024;
+      if (effAvail >= minMargin) return pref;
+    }
+  }
+  for (const cfg of configs) {
+    const q = store.driveQuotas.get(cfg.driveId);
+    if (q?.status === 'ERROR') continue;
+    const reserved = q && q.pendingReservedUntil > nowMs ? Number(q.pendingReservedBytes || 0) : 0;
+    const effAvail = q ? Math.max(0, Number(q.availableBytes || 0) - reserved) : 15 * 1024 * 1024 * 1024;
+    if (effAvail >= minMargin) return cfg;
+  }
+  return configs.find((c) => store.driveQuotas.get(c.driveId)?.status !== 'ERROR') || configs[0];
+}
+
+async function collectInfrastructureSnapshot(runProbe = false, traceId?: string) {
+  const activeTrace = traceId || makeTraceId();
+  const allShards = getAllConfiguredTiDbShards();
+  const shardResults: any[] = [];
+  for (const s of allShards) {
+    const cached = store.tidbShardStatus.get(s.shardId) || {};
+    let status = s.enabled === false ? 'DISABLED' : (cached.status || 'ACTIVE');
+    let usedBytes = Number(cached.usedBytes ?? 0);
+    let latencyMs = Number(cached.latencyMs || 0);
+    let lastCheckedAt = cached.lastCheckedAt || null;
+    let errorMsg: string | null = cached.lastError || null;
+    const maxBytes = Number(s.maxBytes || SHARD_SOFT_CAP_BYTES);
+
+    if (runProbe && s.enabled !== false) {
+      const t0 = Date.now();
+      try {
+        const rows: any[] = await execTiDbShardSql(
+          s,
+          'SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?',
+          [s.database]
+        );
+        latencyMs = Date.now() - t0;
+        usedBytes = Number(rows[0]?.used_bytes || 0);
+        status = usedBytes >= maxBytes ? 'FULL' : 'ACTIVE';
+        errorMsg = null;
+        lastCheckedAt = now();
+      } catch (e: any) {
+        latencyMs = Date.now() - t0;
+        status = 'ERROR';
+        errorMsg = String(e?.message || e);
+        lastCheckedAt = now();
+        logHealthEvent({
+          traceId: activeTrace,
+          stage: 'TIDB_SHARD_EXEC',
+          targetNode: s.shardId,
+          message: `ችግሩ በ${s.shardId} TiDB instance ላይ ነው`,
+          details: errorMsg,
+          statusCode: 502,
+        });
+      }
+      store.tidbShardStatus.set(s.shardId, { usedBytes, status, latencyMs, lastCheckedAt, lastError: errorMsg });
+    }
+
+    shardResults.push({
+      shardId: s.shardId,
+      orgIndex: s.orgIndex,
+      starterIndex: s.starterIndex,
+      host: s.host,
+      username: s.username,
+      database: s.database,
+      usedBytes,
+      maxBytes,
+      physicalCapacityBytes: 5 * 1024 * 1024 * 1024,
+      enabled: s.enabled !== false,
+      source: s.source || 'admin',
+      passwordConfigured: Boolean(s.password),
+      passwordMask: maskBotToken(s.password),
+      status,
+      latencyMs,
+      lastCheckedAt,
+      error: errorMsg,
+    });
+  }
+
+  const driveEntries = getAllDriveAccountEntries();
+  const nowMs = Date.now();
+  const driveResults: any[] = [];
+  for (const d of driveEntries) {
+    const q = store.driveQuotas.get(d.driveId);
+    let status = d.enabled === false ? 'DISABLED' : (q?.status || 'ACTIVE');
+    let limitBytes = Number(q?.limitBytes || 16106127360);
+    let usageBytes = Number(q?.usageBytes || 0);
+    let availableBytes = Number(q?.availableBytes ?? 15843983360);
+    let pendingReservedBytes = q && q.pendingReservedUntil > nowMs ? Number(q.pendingReservedBytes || 0) : 0;
+    let pendingReservedUntil = Number(q?.pendingReservedUntil || 0);
+    let mailRemainingQuota = Number(q?.mailRemainingQuota ?? 100);
+    let errorMsg: string | null = q?.error || null;
+
+    if (runProbe && d.enabled !== false) {
+      try {
+        const fresh = await refreshDriveQuotaForEntry(d);
+        limitBytes = fresh.limitBytes;
+        usageBytes = fresh.usageBytes;
+        availableBytes = fresh.availableBytes;
+        mailRemainingQuota = fresh.mailRemainingQuota;
+        status = fresh.status;
+        pendingReservedBytes = 0;
+        pendingReservedUntil = 0;
+        errorMsg = null;
+      } catch (e: any) {
+        status = 'ERROR';
+        errorMsg = String(e?.message || e);
+        store.driveQuotas.set(d.driveId, {
+          ...(q || {}),
+          driveId: d.driveId,
+          status: 'ERROR',
+          error: errorMsg,
+          updatedAt: Date.now(),
+        });
+        logHealthEvent({
+          traceId: activeTrace,
+          stage: 'GAS_DRIVE_QUOTA',
+          targetNode: d.driveId,
+          message: `ችግሩ በ${d.label} (${d.driveId}) ላይ ነው`,
+          details: errorMsg,
+          statusCode: 502,
+        });
+      }
+    }
+
+    driveResults.push({
+      driveId: d.driveId,
+      label: d.label,
+      scriptUrl: d.scriptUrl,
+      folderId: d.folderId || '',
+      enabled: d.enabled !== false,
+      source: d.source || 'admin',
+      hmacSecretConfigured: Boolean(d.hasOwnHmacSecret || d.hmacSecret),
+      hmacSecretMask: d.hasOwnHmacSecret ? maskBotToken(d.hmacSecret) : '',
+      limitBytes,
+      usageBytes,
+      availableBytes,
+      pendingReservedBytes,
+      pendingReservedUntil,
+      mailRemainingQuota,
+      status,
+      updatedAt: d.updatedAt || null,
+      error: errorMsg,
+    });
+  }
+
+  const enabledShards = shardResults.filter((s) => s.enabled);
+  const activeWriteShard = enabledShards.find((s) => s.status === 'ACTIVE' && s.usedBytes < s.maxBytes) || enabledShards[0] || null;
+  const enabledDrives = driveResults.filter((d) => d.enabled);
+  const activeWriteDrive = enabledDrives.find((d) => d.status !== 'ERROR' && Math.max(0, d.availableBytes - d.pendingReservedBytes) > 50 * 1024 * 1024) || enabledDrives[0] || null;
+
+  const pool = {
+    tidb: {
+      configuredCount: shardResults.length,
+      activeCount: enabledShards.length,
+      maxShards: 50,
+      physicalCapacityBytes: enabledShards.length * 5 * 1024 * 1024 * 1024,
+      maxPossibleBytes: 50 * 5 * 1024 * 1024 * 1024,
+      softCapTotalBytes: enabledShards.reduce((sum, s) => sum + s.maxBytes, 0),
+      totalUsedBytes: enabledShards.reduce((sum, s) => sum + s.usedBytes, 0),
+      activeWriteShardId: activeWriteShard?.shardId || null,
+    },
+    drive: {
+      configuredCount: driveResults.length,
+      activeCount: enabledDrives.length,
+      totalLimitBytes: enabledDrives.reduce((sum, d) => sum + d.limitBytes, 0),
+      totalUsageBytes: enabledDrives.reduce((sum, d) => sum + d.usageBytes, 0),
+      totalAvailableBytes: enabledDrives.reduce((sum, d) => sum + Math.max(0, d.availableBytes - d.pendingReservedBytes), 0),
+      totalMailRemainingQuota: enabledDrives.reduce((sum, d) => sum + d.mailRemainingQuota, 0),
+      activeWriteDriveId: activeWriteDrive?.driveId || null,
+    },
+  };
+
+  return { shards: shardResults, drives: driveResults, pool };
+}
+
+app.get('/api/admin/infrastructure', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የመሠረተ ልማት አስተዳደር ለዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const runProbe = req.query.probe === '1';
+  const snap = await collectInfrastructureSnapshot(runProbe);
+  res.json({ ...snap, checkedAt: now() });
+}));
+
+app.post('/api/admin/tidb-shards/test', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const slot = normalizeShardSlot(body);
+  let password = typeof body.password === 'string' ? body.password : '';
+  if (!password) {
+    const existing = getAllConfiguredTiDbShards().find((s) => s.shardId === slot.shardId);
+    password = existing?.password || '';
+  }
+  if (!isValidTiDbHost(slot.host)) {
+    res.status(400).json({ error: 'ትክክለኛ የTiDB Cloud Hostname ያስገቡ (ለምሳሌ gateway01.us-west-2.prod.aws.tidbcloud.com)።' });
+    return;
+  }
+  if (!slot.username || !password || !slot.database) {
+    res.status(400).json({ error: 'Username፣ Password እና Database Name መሙላት አለባቸው።' });
+    return;
+  }
+  const t0 = Date.now();
+  try {
+    const rows: any[] = await execTiDbShardSql(
+      { ...slot, password },
+      'SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?',
+      [slot.database]
+    );
+    const latencyMs = Date.now() - t0;
+    const usedBytes = Number(rows[0]?.used_bytes || 0);
+    res.json({ ok: true, shardId: slot.shardId, usedBytes, maxBytes: slot.maxBytes, status: usedBytes >= slot.maxBytes ? 'FULL' : 'ACTIVE', latencyMs });
+  } catch (e: any) {
+    res.status(502).json({ error: `የTiDB ግንኙነት (${slot.shardId}) አልተሳካም: ${String(e?.message || e)}` });
+  }
+}));
+
+app.post('/api/admin/tidb-shards/rebalance', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const traceId = makeTraceId();
+  const snap = await collectInfrastructureSnapshot(true, traceId);
+  recordAuditLog(req.actor, 'TIDB_SHARDS_REBALANCE', 'tidb_pool', `${snap.shards.length}_shards`, `Refreshed ${snap.shards.length} shards; write target=${snap.pool.tidb.activeWriteShardId || 'none'}`, traceId);
+  res.json({ ok: true, reclaimedRecords: 0, ...snap, checkedAt: now() });
+}));
+
+app.post('/api/admin/tidb-shards', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የTiDB Shard ማከል ወይም መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const body = req.body || {};
+  const existingAll = getAllConfiguredTiDbShards();
+  const slot = normalizeShardSlot(body);
+  const existingShard = existingAll.find((s) => s.shardId === slot.shardId);
+  const password = (typeof body.password === 'string' && body.password.trim()) ? body.password.trim() : (existingShard?.password || '');
+
+  if (!Number.isInteger(slot.orgIndex) || slot.orgIndex < 1 || slot.orgIndex > 10 || !Number.isInteger(slot.starterIndex) || slot.starterIndex < 1 || slot.starterIndex > 5) {
+    res.status(400).json({ error: 'Org ቁጥር (1-10) እና Starter ቁጥር (1-5) ትክክል አይደሉም።' });
+    return;
+  }
+  if (!isValidTiDbHost(slot.host)) {
+    res.status(400).json({ error: 'ትክክለኛ የTiDB Cloud Hostname ያስገቡ (ለምሳሌ gateway01.us-west-2.prod.aws.tidbcloud.com)።' });
+    return;
+  }
+  if (!slot.username || !password || !slot.database) {
+    res.status(400).json({ error: 'Username፣ Password እና Database Name መሙላት አለባቸው።' });
+    return;
+  }
+  if (!existingShard && existingAll.length >= 50) {
+    res.status(400).json({ error: 'ከፍተኛው ገደብ 50 TiDB Shards (250 GiB) ደርሷል።' });
+    return;
+  }
+
+  const newShard = {
+    ...slot,
+    password,
+    source: 'admin',
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+
+  const t0 = Date.now();
+  let usedBytes = 0;
+  let latencyMs = 0;
+  try {
+    const rows: any[] = await execTiDbShardSql(
+      newShard,
+      'SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?',
+      [newShard.database]
+    );
+    latencyMs = Date.now() - t0;
+    usedBytes = Number(rows[0]?.used_bytes || 0);
+  } catch (e: any) {
+    res.status(502).json({ error: `ከ${newShard.shardId} ጋር መገናኘት አልተቻለም: ${String(e?.message || e)}` });
+    return;
+  }
+
+  try {
+    await initTiDbShardSchema(newShard);
+  } catch (e: any) {
+    res.status(502).json({ error: `የ${newShard.shardId} ሰንጠረዦችን ማዘጋጀት አልተቻለም: ${String(e?.message || e)}` });
+    return;
+  }
+
+  store.tidbShards.set(newShard.shardId, newShard);
+  const status = newShard.enabled === false ? 'DISABLED' : (usedBytes >= newShard.maxBytes ? 'FULL' : 'ACTIVE');
+  store.tidbShardStatus.set(newShard.shardId, { usedBytes, status, latencyMs, lastCheckedAt: now(), lastError: null });
+
+  recordAuditLog(req.actor, 'TIDB_SHARD_SAVE', 'tidb_shard', newShard.shardId, `Saved ${newShard.shardId} (${newShard.database})`);
+  const snap = await collectInfrastructureSnapshot(false);
+  res.status(201).json({ ok: true, shardId: newShard.shardId, latencyMs, ...snap });
+}));
+
+app.delete('/api/admin/tidb-shards/:shardId', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const shardId = String(req.params.shardId || '').trim().toLowerCase();
+  if (!/^org\d{2}_s[1-5]$/.test(shardId)) {
+    res.status(400).json({ error: 'የShard ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+  store.tidbShards.delete(shardId);
+  store.tidbShardStatus.delete(shardId);
+  recordAuditLog(req.actor, 'TIDB_SHARD_DELETE', 'tidb_shard', shardId, `Removed TiDB shard ${shardId}`);
+  const snap = await collectInfrastructureSnapshot(false);
+  res.json({ ok: true, ...snap });
+}));
+
+app.post('/api/admin/drive-accounts/test', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const body = req.body || {};
+  const scriptUrl = String(body.scriptUrl || '').trim();
+  const driveId = String(body.driveId || 'D_TEST').trim().toUpperCase();
+  if (!getValidatedDriveScriptUrl(scriptUrl)) {
+    res.status(400).json({ error: 'ትክክለኛ Google Apps Script Web App URL ያስገቡ (https://script.google.com/macros/s/.../exec)።' });
+    return;
+  }
+  let hmacSecret = typeof body.hmacSecret === 'string' ? body.hmacSecret.trim() : '';
+  if (!hmacSecret && body.driveId) {
+    const existingDrive = getAllDriveAccountEntries().find((d) => d.driveId === driveId);
+    hmacSecret = existingDrive?.hmacSecret || '';
+  }
+  try {
+    const quota = await callDriveScriptForEntry({ scriptUrl, hmacSecret: hmacSecret || getOtpEmailConfig().gasHmacSecret }, { action: 'quota' });
+    const limitBytes = Number(quota.limitBytes || 16106127360);
+    const usageBytes = Number(quota.usageBytes || 0);
+    const availableBytes = Number(quota.availableBytes ?? Math.max(0, limitBytes - usageBytes - 262144000));
+    const mailRemainingQuota = Number(quota.mailRemainingQuota ?? 100);
+    res.json({ ok: true, driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota });
+  } catch (e: any) {
+    res.status(502).json({ error: `የGoogle Drive (${driveId}) ሙከራ አልተሳካም: ${String(e?.message || e)}` });
+  }
+}));
+
+app.post('/api/admin/drive-accounts', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የGoogle Drive አካውንት ማከል የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const body = req.body || {};
+  const currentEntries = getAllDriveAccountEntries();
+  let driveId = String(body.driveId || '').trim().toUpperCase();
+  if (!driveId) {
+    let idx = 1;
+    while (currentEntries.some((d) => d.driveId === `D${idx}`)) idx++;
+    driveId = `D${idx}`;
+  }
+  if (!/^D([1-9]\d{0,1})$/.test(driveId)) {
+    res.status(400).json({ error: 'የDrive መለያ ቅርጸት ትክክል አይደለም (D1, D2, D3, ...)።' });
+    return;
+  }
+  const scriptUrl = String(body.scriptUrl || '').trim();
+  if (!getValidatedDriveScriptUrl(scriptUrl)) {
+    res.status(400).json({ error: 'ትክክለኛ Google Apps Script Web App URL ያስገቡ (https://script.google.com/macros/s/.../exec)።' });
+    return;
+  }
+  const folderId = typeof body.folderId === 'string' ? body.folderId.trim() : '';
+  if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
+    res.status(400).json({ error: 'የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+  const existingEntry = currentEntries.find((d) => d.driveId === driveId);
+  const hmacSecret = (typeof body.hmacSecret === 'string' && body.hmacSecret.trim())
+    ? body.hmacSecret.trim()
+    : (existingEntry?.hasOwnHmacSecret ? existingEntry.hmacSecret : '');
+  const label = String(body.label || existingEntry?.label || `Drive #${driveId.slice(1)}`).trim().slice(0, 64);
+  const enabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
+
+  let quotaRes: any = null;
+  try {
+    quotaRes = await refreshDriveQuotaForEntry({
+      driveId,
+      label,
+      scriptUrl,
+      hmacSecret: hmacSecret || getOtpEmailConfig().gasHmacSecret,
+    });
+  } catch (e: any) {
+    res.status(502).json({ error: `የGoogle Drive (${driveId}) ኮታ ማረጋገጫ አልተሳካም: ${String(e?.message || e)}` });
+    return;
+  }
+
+  if (driveId !== 'D1' && !store.driveAccounts.has('D1')) {
+    const curD1 = currentEntries.find((d) => d.driveId === 'D1');
+    if (curD1 && curD1.source === 'admin') {
+      store.driveAccounts.set('D1', {
+        driveId: 'D1',
+        label: curD1.label,
+        scriptUrl: curD1.scriptUrl,
+        folderId: curD1.folderId || '',
+        hmacSecret: curD1.hasOwnHmacSecret ? curD1.hmacSecret : '',
+        enabled: curD1.enabled !== false,
+        updatedAt: curD1.updatedAt || now(),
+        updatedBy: curD1.updatedBy || req.actor.fullName,
+      });
+    }
+  }
+
+  store.driveAccounts.set(driveId, {
+    driveId,
+    label,
+    scriptUrl,
+    folderId,
+    hmacSecret,
+    enabled,
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  });
+
+  if (driveId === 'D1') {
+    store.telegramConfig = {
+      ...store.telegramConfig,
+      driveScriptUrl: scriptUrl,
+      ...(folderId ? { folderId } : {}),
+      updatedAt: now(),
+      updatedBy: req.actor.fullName,
+    };
+  }
+
+  const tgCfg = getTelegramConfig();
+  let gasSynced = false;
+  if (tgCfg.botToken && tgCfg.chatId && enabled) {
+    const syncRes = await callDriveScriptForEntry(
+      { scriptUrl, hmacSecret: hmacSecret || getOtpEmailConfig().gasHmacSecret },
+      {
+        action: 'configureTelegram',
+        botToken: tgCfg.botToken,
+        chatId: tgCfg.chatId,
+        folderId: folderId || tgCfg.folderId || undefined,
+        autoSyncEnabled: tgCfg.autoRelayOnDriveUpload,
+      }
+    ).catch(() => null);
+    gasSynced = Boolean(syncRes?.ok);
+  }
+
+  recordAuditLog(req.actor, 'DRIVE_ACCOUNT_SAVE', 'drive_account', driveId, `Saved ${driveId} (${label})`);
+  const snap = await collectInfrastructureSnapshot(false);
+  res.status(201).json({ ok: true, driveId, quota: quotaRes, gasSynced, ...snap });
+}));
+
+app.delete('/api/admin/drive-accounts/:driveId', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const driveId = String(req.params.driveId || '').trim().toUpperCase();
+  if (!/^D([1-9]\d{0,1})$/.test(driveId)) {
+    res.status(400).json({ error: 'የDrive ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+  store.driveAccounts.delete(driveId);
+  store.driveQuotas.delete(driveId);
+  if (driveId === 'D1') {
+    store.telegramConfig = {
+      ...store.telegramConfig,
+      driveScriptUrl: '',
+      updatedAt: now(),
+      updatedBy: req.actor.fullName,
+    };
+  }
+  recordAuditLog(req.actor, 'DRIVE_ACCOUNT_DELETE', 'drive_account', driveId, `Removed Drive account ${driveId}`);
+  const snap = await collectInfrastructureSnapshot(false);
+  res.json({ ok: true, ...snap });
+}));
+
 // Supreme Head Diagnostics & Fault Localization
 async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
   if (req.actor.role !== 'head') {
@@ -2324,61 +3218,8 @@ async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
   }
   const traceId = makeTraceId();
   const runProbe = req.method === 'POST' || req.query.probe === '1';
-
-  const shards = [
-    {
-      shardId: 'org01_s1',
-      orgIndex: 1,
-      starterIndex: 1,
-      database: process.env.TIDB_DATABASE || 'senbet_local',
-      usedBytes: JSON.stringify(Array.from(store.users.values())).length + JSON.stringify(Array.from(store.resources.values())).length,
-      maxBytes: SHARD_SOFT_CAP_BYTES,
-      status: 'ACTIVE',
-      latencyMs: 1,
-      error: null as string | null,
-    },
-  ];
-
-  const scriptUrl = getValidatedDriveScriptUrl();
-  const drives: any[] = [];
-  if (scriptUrl) {
-    let status = 'ACTIVE';
-    let limitBytes = 16106127360;
-    let usageBytes = 0;
-    let availableBytes = 15843983360;
-    let mailRemainingQuota = 100;
-    let errorMsg: string | null = null;
-    if (runProbe) {
-      try {
-        const probeRes = await fetch(scriptUrl.toString(), {
-          method: 'POST',
-          headers: { 'content-type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify(signGasPayload({ action: 'quota' })),
-          redirect: 'follow',
-          signal: AbortSignal.timeout(15_000),
-        });
-        const data: any = await probeRes.json().catch(() => null);
-        if (!probeRes.ok || !data || data.error) throw new Error(data?.error || `HTTP ${probeRes.status}`);
-        limitBytes = Number(data.limitBytes || limitBytes);
-        usageBytes = Number(data.usageBytes || 0);
-        availableBytes = Number(data.availableBytes ?? Math.max(0, limitBytes - usageBytes - 250 * 1024 * 1024));
-        mailRemainingQuota = Number(data.mailRemainingQuota ?? 100);
-        if (availableBytes < 100 * 1024 * 1024) status = 'LOW_SPACE';
-      } catch (e: any) {
-        status = 'ERROR';
-        errorMsg = String(e?.message || e);
-        logHealthEvent({
-          traceId,
-          stage: 'GAS_DRIVE_QUOTA',
-          targetNode: 'D1',
-          message: 'ችግሩ በDrive #1 (D1) ላይ ነው',
-          details: errorMsg,
-          statusCode: 502,
-        });
-      }
-    }
-    drives.push({ driveId: 'D1', label: 'Drive #1', limitBytes, usageBytes, availableBytes, mailRemainingQuota, status, error: errorMsg });
-  }
+  const infraSnap = await collectInfrastructureSnapshot(runProbe, traceId);
+  const driveConfigs = resolveDriveConfigs();
 
   const tgCfg = getTelegramConfig();
   const tgToken = tgCfg.botToken;
@@ -2391,6 +3232,7 @@ async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
     source: tgCfg.source,
     chatId: tgChatId || null,
     autoRelayOnDriveUpload: tgCfg.autoRelayOnDriveUpload,
+    backupEnabled: tgCfg.telegramBackupEnabled,
   };
   if (tgToken && runProbe) {
     try {
@@ -2404,14 +3246,26 @@ async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
     }
   }
 
+  const trackedRows = [
+    ...Array.from(store.resources.values()),
+    ...Array.from(store.materials.values()),
+    ...Array.from(store.reports.values()).filter((r) => Boolean(r.pdfName || extractDriveFileIdFromRecord(r) || rowTelegramFileId(r))),
+  ];
+  const telegramBackedUpCount = trackedRows.filter((r) => Boolean(rowTelegramFileId(r))).length;
+
   const otpCfg = getOtpEmailConfig();
   res.json({
-    shards,
-    drives,
-    telegram,
+    shards: infraSnap.shards,
+    drives: infraSnap.drives,
+    pool: infraSnap.pool,
+    telegram: {
+      ...telegram,
+      backedUpCount: telegramBackedUpCount,
+      pendingCount: Math.max(0, trackedRows.length - telegramBackedUpCount),
+    },
     resendConfigured: Boolean(otpCfg.resendApiKey),
-    gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || getValidatedDriveScriptUrl()),
-    tidbConfigured: false,
+    gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || driveConfigs.length > 0),
+    tidbConfigured: getAllConfiguredTiDbShards().some((s) => s.enabled),
     healthLogs: store.healthLogs.slice(0, 80),
     auditLogs: store.auditLogs.slice(0, 80),
     checkedAt: now(),
@@ -2433,6 +3287,7 @@ function serializeTelegramConfigResponse() {
     chatId: cfg.chatId,
     folderId: cfg.folderId,
     autoRelayOnDriveUpload: cfg.autoRelayOnDriveUpload,
+    telegramBackupEnabled: cfg.telegramBackupEnabled,
     botUsername: cfg.botUsername,
     source: cfg.source,
     resendConfigured: Boolean(otpCfg.resendApiKey),
@@ -2462,23 +3317,29 @@ async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
   const body = req.body || {};
   const existing = getTelegramConfig();
   const existingOtp = getOtpEmailConfig();
+  const rawScriptUrl = body.driveScriptUrl ?? body.google_drive_script_url;
   const driveScriptUrl =
-    typeof body.driveScriptUrl === 'string'
-      ? body.driveScriptUrl.trim()
+    typeof rawScriptUrl === 'string'
+      ? rawScriptUrl.trim()
       : existing.driveScriptSource === 'admin'
       ? existing.driveScriptUrl
       : '';
-  const rawToken = typeof body.botToken === 'string' ? body.botToken.trim() : '';
+  const rawToken = typeof (body.botToken ?? body.telegram_bot_token) === 'string' ? String(body.botToken ?? body.telegram_bot_token).trim() : '';
   const botToken = rawToken || (existing.source === 'admin' ? existing.botToken : '');
+  const rawChatId = body.chatId ?? body.telegram_chat_id;
   const chatId =
-    typeof body.chatId === 'string'
-      ? body.chatId.trim()
+    typeof rawChatId === 'string'
+      ? rawChatId.trim()
       : existing.source === 'admin'
       ? existing.chatId
       : '';
-  const folderId = typeof body.folderId === 'string' ? body.folderId.trim() : existing.folderId;
-  const autoRelayOnDriveUpload =
-    body.autoRelayOnDriveUpload !== undefined ? Boolean(body.autoRelayOnDriveUpload) : existing.autoRelayOnDriveUpload;
+  const rawFolderId = body.folderId ?? body.google_drive_folder_id;
+  const folderId = typeof rawFolderId === 'string' ? rawFolderId.trim() : existing.folderId;
+  const rawTgEnabled = body.telegramBackupEnabled ?? body.telegram_backup_enabled ?? body.autoRelayOnDriveUpload;
+  const telegramBackupEnabled =
+    rawTgEnabled !== undefined ? Boolean(rawTgEnabled) : existing.telegramBackupEnabled;
+  const autoRelayOnDriveUpload = telegramBackupEnabled;
+
   const rawResendKey = typeof body.resendApiKey === 'string' ? body.resendApiKey.trim() : '';
   const resendApiKey = rawResendKey || existingOtp.resendApiKey;
   const resendFromEmail =
@@ -2530,6 +3391,7 @@ async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
     chatId,
     folderId,
     autoRelayOnDriveUpload,
+    telegramBackupEnabled,
     botUsername,
     updatedAt: now(),
     updatedBy: req.actor.fullName,
@@ -2541,21 +3403,40 @@ async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
     gasHmacSecret,
   };
 
+  // Bidirectional D1 sync with multi-Drive registry
+  if (driveScriptUrl) {
+    const curD1 = store.driveAccounts.get('D1');
+    store.driveAccounts.set('D1', {
+      driveId: 'D1',
+      label: curD1?.label || 'Drive #1',
+      scriptUrl: driveScriptUrl,
+      folderId: folderId || curD1?.folderId || '',
+      hmacSecret: curD1?.hmacSecret || '',
+      enabled: curD1?.enabled !== false,
+      updatedAt: now(),
+      updatedBy: req.actor.fullName,
+    });
+  } else if (store.driveAccounts.has('D1')) {
+    store.driveAccounts.delete('D1');
+  }
+
   let gasSynced = false;
   let gasError: string | null = null;
   const activeCfg = getTelegramConfig();
-  if (getValidatedDriveScriptUrl()) {
+  const activeDrives = resolveDriveConfigs();
+  for (const d of activeDrives) {
     try {
-      const gasRes = await callDriveAppsScriptAction('configureTelegram', {
+      const gasRes = await callDriveScriptForEntry(d, {
+        action: 'configureTelegram',
         botToken: activeCfg.botToken,
         chatId: activeCfg.chatId,
-        folderId,
-        autoSyncEnabled: autoRelayOnDriveUpload,
+        folderId: d.folderId || folderId,
+        autoSyncEnabled: telegramBackupEnabled,
       });
-      gasSynced = Boolean(gasRes?.ok);
-      if (!gasSynced) gasError = String(gasRes?.error || 'Google Apps Script configureTelegram failed.');
+      if (gasRes?.ok) gasSynced = true;
+      else if (!gasError) gasError = String(gasRes?.error || 'Google Apps Script configureTelegram failed.');
     } catch (err: any) {
-      gasError = String(err?.message || err);
+      if (!gasError) gasError = String(err?.message || err);
     }
   }
 
@@ -2564,7 +3445,7 @@ async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
     'TELEGRAM_CONFIG_UPDATE',
     'telegram_config',
     chatId || folderId || 'drive',
-    `Updated Drive/Telegram/OTP config (driveUrl=${Boolean(driveScriptUrl)}, folderId=${folderId || 'default'}, bot=@${botUsername || 'none'}, autoRelay=${autoRelayOnDriveUpload}, gasSynced=${gasSynced})`
+    `Updated Drive/Telegram/OTP config (bot=@${botUsername || 'none'}, gasSynced=${gasSynced})`
   );
 
   res.json({
@@ -2585,15 +3466,18 @@ app.delete('/api/admin/telegram-config', requireAuth, asyncHandler(async (req: A
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  if (getValidatedDriveScriptUrl()) {
-    await callDriveAppsScriptAction('configureTelegram', { clear: true }).catch(() => null);
+  const activeDrives = resolveDriveConfigs();
+  if (activeDrives.length > 0) {
+    await callDriveScriptForEntry(activeDrives[0], { action: 'configureTelegram', clear: true }).catch(() => null);
   }
+  store.driveAccounts.delete('D1');
   store.telegramConfig = {
     driveScriptUrl: '',
     botToken: '',
     chatId: '',
     folderId: '',
     autoRelayOnDriveUpload: true,
+    telegramBackupEnabled: true,
     botUsername: null,
     updatedAt: now(),
     updatedBy: req.actor.fullName,
@@ -2628,7 +3512,7 @@ app.post('/api/admin/drive-to-telegram/sync', requireAuth, asyncHandler(async (r
     return;
   }
 
-  const uploaded: Array<{ source: string; fileName: string; fileId?: string; telegramFileId: string }> = [];
+  const uploaded: Array<{ source: string; fileName: string; fileId?: string; telegramFileId: string; telegramMessageId?: number | null }> = [];
   const skipped: Array<{ source: string; fileName: string; reason: string }> = [];
   const failed: Array<{ source: string; fileName: string; error: string }> = [];
   let driveFolderSync: any = null;
@@ -2645,16 +3529,45 @@ app.post('/api/admin/drive-to-telegram/sync', requireAuth, asyncHandler(async (r
       });
       if (Array.isArray(driveFolderSync?.uploaded)) {
         for (const item of driveFolderSync.uploaded) {
+          const itemDriveId = item.fileId ? String(item.fileId) : '';
+          const itemTgId = String(item.telegramFileId || '');
+          const itemMsgId = item.telegramMessageId != null ? Number(item.telegramMessageId) : null;
+          const itemBackedAt = item.telegramBackedUpAt ? String(item.telegramBackedUpAt) : now();
+          if (itemDriveId && itemTgId) {
+            for (const collection of [store.resources, store.materials, store.reports]) {
+              for (const row of collection.values()) {
+                if (extractDriveFileIdFromRecord(row) === itemDriveId || (Array.isArray(row.googleDriveFileIds) && row.googleDriveFileIds.includes(itemDriveId))) {
+                  row.telegramFileIds = [itemTgId];
+                  row.telegramMessageId = itemMsgId;
+                  row.telegramBackedUpAt = row.telegramBackedUpAt || itemBackedAt;
+                  row.backupStatus = computeBackupStatus(row, tgCfg);
+                }
+              }
+            }
+          }
           uploaded.push({
             source: 'google_drive_folder',
             fileName: String(item.fileName || 'file'),
-            fileId: item.fileId ? String(item.fileId) : undefined,
-            telegramFileId: String(item.telegramFileId || ''),
+            fileId: itemDriveId || undefined,
+            telegramFileId: itemTgId,
+            telegramMessageId: itemMsgId,
           });
         }
       }
       if (Array.isArray(driveFolderSync?.skipped)) {
         for (const item of driveFolderSync.skipped) {
+          if (item.fileId && item.telegramFileId) {
+            for (const collection of [store.resources, store.materials, store.reports]) {
+              for (const row of collection.values()) {
+                if ((extractDriveFileIdFromRecord(row) === String(item.fileId) || (Array.isArray(row.googleDriveFileIds) && row.googleDriveFileIds.includes(String(item.fileId)))) && !rowTelegramFileId(row)) {
+                  row.telegramFileIds = [String(item.telegramFileId)];
+                  row.telegramMessageId = item.telegramMessageId != null ? Number(item.telegramMessageId) : null;
+                  row.telegramBackedUpAt = row.telegramBackedUpAt || now();
+                  row.backupStatus = computeBackupStatus(row, tgCfg);
+                }
+              }
+            }
+          }
           skipped.push({
             source: 'google_drive_folder',
             fileName: String(item.fileName || 'file'),
@@ -2706,27 +3619,38 @@ app.post('/api/admin/drive-to-telegram/sync', requireAuth, asyncHandler(async (r
 
         const { parts } = await buildChunkedTelegramParts(buf, fileName, mimeType);
         const partRecords: TelegramPartRecord[] = [];
+        let firstMessageId: number | null = null;
+        let firstBackedAt: string | null = null;
         for (const part of parts) {
-          const tgId = await uploadChunkToTelegram(part.buffer, part.partFilename, part.mimeType);
-          if (!tgId) throw new Error('Telegram did not return a file_id.');
+          const tgMeta = await uploadChunkToTelegramWithMeta(part.buffer, part.partFilename, part.mimeType);
+          if (!tgMeta?.fileId) throw new Error('Telegram did not return a file_id.');
+          if (firstMessageId === null) firstMessageId = tgMeta.messageId;
+          if (firstBackedAt === null) firstBackedAt = tgMeta.backedUpAt;
           partRecords.push({
             partIndex: part.partIndex,
             partLabel: part.partLabel,
             partFilename: part.partFilename,
-            telegramFileId: tgId,
+            telegramFileId: tgMeta.fileId,
           });
         }
         row.telegramParts = partRecords;
         row.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+        row.telegramMessageId = firstMessageId;
+        row.telegramBackedUpAt = firstBackedAt || now();
+        row.backupStatus = computeBackupStatus(row, tgCfg);
         if (storedFile) {
           storedFile.telegramParts = partRecords.slice();
           storedFile.telegramFileIds = partRecords.map((p) => p.telegramFileId);
+          storedFile.telegramMessageId = firstMessageId;
+          storedFile.telegramBackedUpAt = row.telegramBackedUpAt;
+          storedFile.backupStatus = row.backupStatus;
         }
         uploaded.push({
           source: `server_${kind}`,
           fileName,
           fileId: driveId || String(row.id),
           telegramFileId: partRecords[0]?.telegramFileId || '',
+          telegramMessageId: firstMessageId,
         });
       } catch (err: any) {
         failed.push({
@@ -2757,6 +3681,128 @@ app.post('/api/admin/drive-to-telegram/sync', requireAuth, asyncHandler(async (r
     skipped,
     failed,
   });
+}));
+
+app.get('/api/admin/backup-queue', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const tgCfg = getTelegramConfig();
+  const items: any[] = [];
+  let driveBackedUpCount = 0;
+  let telegramBackedUpCount = 0;
+  for (const [kind, collection] of [
+    ['resource', store.resources] as const,
+    ['material', store.materials] as const,
+    ['report', store.reports] as const,
+  ]) {
+    for (const r of collection.values()) {
+      const fileName = preserveFileName(r.partFilename || r.fileName || r.pdfName || r.title || `${kind}-${r.id}`);
+      if (kind === 'report' && !r.pdfName && !extractDriveFileIdFromRecord(r) && !rowTelegramFileId(r)) continue;
+      const pub = publicFileRecord(r, kind);
+      const backupStatus = computeBackupStatus(r, tgCfg);
+      if (pub.driveBackedUp) driveBackedUpCount++;
+      if (pub.telegramBackedUp) telegramBackedUpCount++;
+      items.push({
+        kind,
+        id: r.id,
+        title: r.title || fileName,
+        fileName,
+        createdAt: r.createdAt || '',
+        downloadUrl: `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(r.id)}`,
+        ...pub,
+        backupStatus,
+      });
+    }
+  }
+  items.sort(sortNewest);
+  res.json({
+    summary: {
+      totalFiles: items.length,
+      driveBackedUpCount,
+      telegramBackedUpCount,
+      telegramPendingCount: Math.max(0, items.length - telegramBackedUpCount),
+    },
+    items,
+  });
+});
+
+app.get('/api/files/telegram-restore', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const entityKind = String(req.query.kind || '').trim();
+  const id = Number(req.query.id);
+  const shouldRehydrate = req.query.rehydrate === '1';
+  const target =
+    entityKind === 'resource'
+      ? store.resources.get(id)
+      : entityKind === 'material'
+      ? store.materials.get(id)
+      : entityKind === 'report'
+      ? store.reports.get(id)
+      : null;
+  if (!entityKind || !Number.isFinite(id) || id <= 0) {
+    res.status(400).json({ error: 'የፋይል መለያ አልተሰጠም።' });
+    return;
+  }
+  if (!target) {
+    res.status(404).json({ error: 'ፋይሉ አልተገኘም።' });
+    return;
+  }
+  if (entityKind === 'resource' && req.actor.role === 'student' && req.actor.assignedGrade) {
+    const d = division(req.actor.assignedGrade);
+    if (!((target.targetGrade == null && ['all', d].includes(target.targetDivision)) || target.targetGrade === req.actor.assignedGrade)) {
+      res.status(403).json({ error: 'ይህን ፋይል ለማውረድ ፈቃድ የለዎትም።' });
+      return;
+    }
+  } else if ((entityKind === 'material' || entityKind === 'report') && !ADMIN_STAFF_ROLES.includes(req.actor.role) && target.department !== req.actor.department) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+
+  const fname = preserveFileName(target.partFilename || target.fileName || target.pdfName || 'restored-file');
+  const contentType = target.mimeType || mimeFor(fname);
+  const expectPdf = isPdfMimeOrName(fname, contentType);
+  const tgParts = Array.isArray(target.telegramParts) ? target.telegramParts : [];
+  let tgIds: string[] = tgParts.length > 0
+    ? tgParts.map((p: any) => p.telegramFileId).filter(Boolean)
+    : Array.isArray(target.telegramFileIds)
+    ? target.telegramFileIds.filter(Boolean)
+    : [];
+  if (!tgIds.length && target.telegramFileId) tgIds = [String(target.telegramFileId)];
+  if (!tgIds.length) {
+    res.status(404).json({ error: 'ለዚህ ፋይል የተቀመጠ የTelegram ቅጂ አልተገኘም።' });
+    return;
+  }
+
+  try {
+    const buffers: Buffer[] = [];
+    for (let i = 0; i < tgIds.length; i++) {
+      buffers.push(await fetchFromTelegram(tgIds[i], expectPdf && i === 0));
+    }
+    const combined = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
+    if (shouldRehydrate && (ADMIN_STAFF_ROLES.includes(req.actor.role) || target.uploadedBy === req.actor.id || target.submittedBy === req.actor.id)) {
+      try {
+        const reup = await uploadOriginalFileToGoogleDrive(combined, fname, contentType, {
+          deptId: target.department || '',
+          grade: target.targetGrade ? String(target.targetGrade) : '',
+          skipTelegram: true,
+        });
+        if (reup.fileId) {
+          target.googleDriveFileIds = [reup.fileId];
+          target.expiresAt = Date.now() + FILE_TTL_MS;
+          target.backupStatus = computeBackupStatus(target, getTelegramConfig());
+        }
+      } catch {}
+    }
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', disposition('attachment', fname));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Length', String(combined.length));
+    res.send(combined);
+  } catch (err: any) {
+    res.status(502).json({ error: `ከTelegram ፋይሉን መመለስ አልተቻለም: ${String(err?.message || err)}` });
+  }
 }));
 
 app.get('/api/audit-logs', requireAuth, (req: AuthedRequest, res) => {
@@ -2964,14 +4010,27 @@ async function serveStoredFile(req: Request, res: Response, mode: 'inline' | 'at
         buf = Buffer.concat(chunks);
       }
     } catch (err) {
-      if (err instanceof DriveFileDeletedError) {
+      if (err instanceof DriveFileDeletedError && tgIds.length === 0) {
         deleteRecordByKindAndId(kind, id);
         res.status(404).json({ error: 'ፋይሉ ከGoogle Drive ስለተሰረዘ ከስርዓቱም ተሰርዟል።' });
         return;
       }
-      console.error('Google Drive download failed:', err);
-      res.status(502).json({ error: 'ፋይሉን ከGoogle Drive ማውረድ አልተቻለም።' });
-      return;
+      if (tgIds.length > 0) {
+        try {
+          const tgChunks: Buffer[] = [];
+          for (let i = 0; i < tgIds.length; i++) {
+            tgChunks.push(await fetchFromTelegram(tgIds[i], expectPdf && i === 0));
+          }
+          buf = tgChunks.length === 1 ? tgChunks[0] : Buffer.concat(tgChunks);
+        } catch (tgErr) {
+          console.error('Telegram fallback download failed:', tgErr);
+        }
+      }
+      if (!buf) {
+        console.error('Google Drive download failed:', err);
+        res.status(502).json({ error: 'ፋይሉን ከGoogle Drive ማውረድ አልተቻለም።' });
+        return;
+      }
     }
   } else if (hasDrive && kind !== 'finance') {
     res.status(502).json({ error: 'ይህ ፋይል በGoogle Drive ላይ አልተገኘም።' });
@@ -3114,19 +4173,59 @@ async function handleCreateUploadSession(req: AuthedRequest, res: Response) {
       return;
     }
   }
-  const result = await createGoogleDriveUploadSession(fileName, mimeType, fileSize, { deptId: targetDeptId, grade: body.grade });
-  if (result.error || !result.uploadUrl) {
+  const excludedDrives = new Set<string>();
+  const allActiveDrives = resolveDriveConfigs();
+  if (!allActiveDrives.length) {
     logHealthEvent({
       traceId,
       stage: 'GAS_DRIVE_UPLOAD',
       targetNode: 'D1',
-      message: result.error || 'Google Drive upload session creation failed',
-      statusCode: result.status || 502,
+      message: 'የGoogle Drive ማገናኛ አልተዋቀረም።',
+      statusCode: 503,
     });
-    res.status(result.status || 502).json(buildFaultEnvelope(traceId, 'GAS_DRIVE_UPLOAD', 'D1', result.error || 'Google Drive የመጫኛ ክፍለ ጊዜ መፍጠር አልቻለም።'));
+    res.status(503).json(buildFaultEnvelope(traceId, 'GAS_DRIVE_UPLOAD', 'D1', 'የGoogle Drive ማገናኛ አልተዋቀረም።'));
     return;
   }
-  res.json({ uploadUrl: result.uploadUrl, driveId: 'D1' });
+
+  let lastResult: { uploadUrl?: string; error?: string; status?: number } | null = null;
+  let lastDriveId = allActiveDrives[0]?.driveId || 'D1';
+  for (let i = 0; i < allActiveDrives.length; i++) {
+    const selectedDrive = selectDriveForUploadServer(fileSize, body.preferredDriveId ? String(body.preferredDriveId).toUpperCase() : undefined, excludedDrives);
+    if (!selectedDrive) break;
+    lastDriveId = selectedDrive.driveId;
+    const result = await createGoogleDriveUploadSession(fileName, mimeType, fileSize, { deptId: targetDeptId, grade: body.grade, driveCfg: selectedDrive });
+    if (!result.error && result.uploadUrl) {
+      const prevQ = store.driveQuotas.get(selectedDrive.driveId) || {
+        driveId: selectedDrive.driveId,
+        limitBytes: 16106127360,
+        usageBytes: 0,
+        availableBytes: 15843983360,
+        mailRemainingQuota: 100,
+        status: 'ACTIVE',
+      };
+      const curReserved = prevQ.pendingReservedUntil > Date.now() ? Number(prevQ.pendingReservedBytes || 0) : 0;
+      store.driveQuotas.set(selectedDrive.driveId, {
+        ...prevQ,
+        pendingReservedBytes: curReserved + Number(fileSize || 0),
+        pendingReservedUntil: Date.now() + RESERVATION_LOCK_MS,
+      });
+      res.json({ uploadUrl: result.uploadUrl, driveId: selectedDrive.driveId });
+      return;
+    }
+    excludedDrives.add(selectedDrive.driveId);
+    lastResult = result;
+    const prevQ = store.driveQuotas.get(selectedDrive.driveId) || { driveId: selectedDrive.driveId };
+    store.driveQuotas.set(selectedDrive.driveId, { ...prevQ, status: 'ERROR', error: result.error || 'Upload session creation failed', updatedAt: Date.now() });
+  }
+
+  logHealthEvent({
+    traceId,
+    stage: 'GAS_DRIVE_UPLOAD',
+    targetNode: lastDriveId,
+    message: lastResult?.error || 'Google Drive upload session creation failed',
+    statusCode: lastResult?.status || 502,
+  });
+  res.status(lastResult?.status || 502).json(buildFaultEnvelope(traceId, 'GAS_DRIVE_UPLOAD', lastDriveId, lastResult?.error || 'Google Drive የመጫኛ ክፍለ ጊዜ መፍጠር አልቻለም።'));
 }
 
 app.post('/api/files/create-upload-session', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
@@ -3218,99 +4317,131 @@ app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest
     res.status(404).json({ error: 'የመጫኛ መለያ አልተገኘም።' });
     return;
   }
-  if (stage.telegramParts && stage.telegramParts.some((p) => Boolean(p?.telegramFileId))) {
-    res.json({ ok: true, telegramFileId: stage.telegramParts[0]?.telegramFileId || null, alreadySent: true });
-    return;
-  }
   const tgCfg = getTelegramConfig();
-  if (!tgCfg.autoRelayOnDriveUpload) {
-    res.json({ ok: true, skipped: true, reason: 'Auto-relay is disabled by administrator.' });
-    return;
-  }
-  if (!tgCfg.botToken || !tgCfg.chatId) {
-    res.json({ ok: true, skipped: true, reason: 'Telegram bot token and chat ID are not configured yet; Drive original is preserved.' });
-    return;
-  }
-  if (stage.fileSize > 20 * 1024 * 1024) {
-    res.json({ ok: true, skipped: true, reason: 'Telegram single-file relay is limited to 20 MiB; Drive original is preserved.' });
-    return;
-  }
-  if (body.skipTelegram || stage.cancelled) {
-    res.json({ ok: true, skipped: true });
-    return;
-  }
-
   const googleDriveFileId = stage.googleDriveFileIds.get(0) || null;
   const safeName = preserveFileName(stage.originalName);
-  try {
-    let telegramFileId: string | null = null;
-    if (googleDriveFileId && getValidatedDriveScriptUrl()) {
-      try {
-        const relay = await callDriveAppsScriptAction('relayToTelegram', {
-          fileId: googleDriveFileId,
-          botToken: tgCfg.botToken,
-          chatId: tgCfg.chatId,
-          fileName: safeName,
+
+  const ensureStageBytes = async (): Promise<Buffer | null> => {
+    const ordered: Buffer[] = [];
+    for (let i = 0; i < stage.totalChunks; i++) {
+      const c = stage.chunks.get(i);
+      if (c) ordered.push(c);
+    }
+    if (ordered.length === stage.totalChunks && ordered.length > 0) {
+      return Buffer.concat(ordered);
+    }
+    if (googleDriveFileId) {
+      return await fetchFromGoogleDrive(googleDriveFileId, isPdfMimeOrName(safeName, stage.mimeType));
+    }
+    return null;
+  };
+
+  let telegramFileId: string | null =
+    stage.telegramParts?.find((p) => Boolean(p?.telegramFileId))?.telegramFileId || null;
+  let telegramMessageId: number | null = stage.telegramMessageId ?? null;
+  let telegramBackedUpAt: string | null = stage.telegramBackedUpAt ?? null;
+  let telegramWarning: string | null = null;
+
+  if (
+    !telegramFileId &&
+    tgCfg.telegramBackupEnabled &&
+    tgCfg.botToken &&
+    tgCfg.chatId &&
+    stage.fileSize <= 20 * 1024 * 1024 &&
+    !body.skipTelegram &&
+    !stage.cancelled
+  ) {
+    try {
+      if (googleDriveFileId && getValidatedDriveScriptUrl()) {
+        try {
+          const relay = await callDriveAppsScriptAction('relayToTelegram', {
+            fileId: googleDriveFileId,
+            botToken: tgCfg.botToken,
+            chatId: tgCfg.chatId,
+            fileName: safeName,
+          });
+          if (relay?.ok && relay.telegramFileId) {
+            telegramFileId = String(relay.telegramFileId);
+            telegramMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null;
+            telegramBackedUpAt = relay.telegramBackedUpAt ? String(relay.telegramBackedUpAt) : now();
+          }
+        } catch (err) {
+          console.warn('Apps Script relayToTelegram failed, falling back to server relay:', err);
+        }
+      }
+
+      if (!telegramFileId) {
+        const buf = await ensureStageBytes();
+        if (buf && buf.length > 0) {
+          const tgMeta = await uploadChunkToTelegramWithMeta(buf, safeName, stage.mimeType);
+          if (tgMeta?.fileId) {
+            telegramFileId = tgMeta.fileId;
+            telegramMessageId = tgMeta.messageId;
+            telegramBackedUpAt = tgMeta.backedUpAt;
+          }
+        }
+      }
+
+      if (telegramFileId) {
+        const partRecords: TelegramPartRecord[] = [{
+          partIndex: 0,
+          partLabel: safeName,
+          partFilename: safeName,
+          telegramFileId,
+        }];
+        attachTelegramFileIdToRecords(uploadId, 0, telegramFileId, {
+          messageId: telegramMessageId,
+          backedUpAt: telegramBackedUpAt,
         });
-        if (relay?.ok && relay.telegramFileId) {
-          telegramFileId = String(relay.telegramFileId);
+        stage.telegramParts = partRecords;
+        if (stage.storageKey) {
+          const stored = store.storedFiles.get(stage.storageKey);
+          if (stored) stored.telegramParts = partRecords.slice();
         }
-      } catch (err) {
-        console.warn('Apps Script relayToTelegram failed, falling back to server relay:', err);
-      }
-    }
-
-    if (!telegramFileId) {
-      let buf: Buffer | null = null;
-      const ordered: Buffer[] = [];
-      for (let i = 0; i < stage.totalChunks; i++) {
-        const c = stage.chunks.get(i);
-        if (c) ordered.push(c);
-      }
-      if (ordered.length === stage.totalChunks && ordered.length > 0) {
-        buf = Buffer.concat(ordered);
-      } else if (googleDriveFileId) {
-        buf = await fetchFromGoogleDrive(googleDriveFileId, isPdfMimeOrName(safeName, stage.mimeType));
-      }
-      if (buf && buf.length > 0) {
-        telegramFileId = await uploadChunkToTelegram(buf, safeName, stage.mimeType);
-      }
-    }
-
-    if (!telegramFileId) {
-      res.status(502).json({ ok: false, drivePreserved: true, warning: 'Drive upload succeeded, but Telegram relay did not return a file ID.' });
-      return;
-    }
-
-    const partRecords: TelegramPartRecord[] = [{
-      partIndex: 0,
-      partLabel: safeName,
-      partFilename: safeName,
-      telegramFileId,
-    }];
-    attachTelegramFileIdToRecords(uploadId, 0, telegramFileId);
-    stage.telegramParts = partRecords;
-    if (stage.storageKey) {
-      const stored = store.storedFiles.get(stage.storageKey);
-      if (stored) stored.telegramParts = partRecords.slice();
-    }
-    for (const collection of [store.resources, store.materials, store.reports]) {
-      for (const row of collection.values()) {
-        if (row.uploadId === uploadId || (stage.storageKey && row.storageKey === stage.storageKey)) {
-          row.telegramParts = partRecords.slice();
-          row.telegramFileIds = [telegramFileId];
+        for (const collection of [store.resources, store.materials, store.reports]) {
+          for (const row of collection.values()) {
+            if (row.uploadId === uploadId || (stage.storageKey && row.storageKey === stage.storageKey)) {
+              row.telegramParts = partRecords.slice();
+              row.telegramFileIds = [telegramFileId];
+            }
+          }
         }
+      } else {
+        telegramWarning = 'Drive upload succeeded, but Telegram relay did not return a file ID.';
       }
+    } catch (err: any) {
+      telegramWarning = String(err?.message || err);
     }
-    res.json({ ok: true, telegramFileId });
-  } catch (err: any) {
-    res.status(502).json({
-      ok: false,
-      drivePreserved: true,
-      warning: 'Google Drive upload succeeded, but Telegram relay failed.',
-      error: String(err?.message || err),
-    });
   }
+
+  const backupStatus = computeBackupStatus({
+    googleDriveFileIds: Array.from(stage.googleDriveFileIds.values()).filter(Boolean),
+    telegramFileIds: telegramFileId ? [telegramFileId] : Array.from(stage.telegramFileIds.values()).filter(Boolean),
+  }, tgCfg);
+  stage.backupStatus = backupStatus;
+
+  if (stage.storageKey) {
+    const stored = store.storedFiles.get(stage.storageKey);
+    if (stored) {
+      stored.backupStatus = backupStatus;
+    }
+  }
+  for (const collection of [store.resources, store.materials, store.reports]) {
+    for (const row of collection.values()) {
+      if (row.uploadId === uploadId || (stage.storageKey && row.storageKey === stage.storageKey)) {
+        row.backupStatus = backupStatus;
+      }
+    }
+  }
+
+  res.json({
+    ok: true,
+    telegramFileId,
+    telegramMessageId,
+    telegramBackedUpAt,
+    backupStatus,
+    warning: telegramWarning || undefined,
+  });
 }));
 
 app.post('/api/files/upload-telegram-part', requireAuth, uploadMiddleware.single('file'), asyncHandler(async (req: AuthedRequest, res) => {
@@ -3819,17 +4950,26 @@ app.post('/api/files/finalize', requireAuth, asyncHandler(async (req: AuthedRequ
     setExpectedDriveChunksOnRecords(stage.uploadId, 1);
     if (driveUpload.telegramFileId) {
       immediateTelegramFileId = driveUpload.telegramFileId;
+      stage.telegramMessageId = driveUpload.telegramMessageId ?? null;
+      stage.telegramBackedUpAt = driveUpload.telegramBackedUpAt ?? now();
       stage.telegramParts = [{
         partIndex: 0,
         partLabel: stage.originalName,
         partFilename: stage.originalName,
         telegramFileId: driveUpload.telegramFileId,
       }];
-      attachTelegramFileIdToRecords(stage.uploadId, 0, driveUpload.telegramFileId);
+      attachTelegramFileIdToRecords(stage.uploadId, 0, driveUpload.telegramFileId, {
+        messageId: driveUpload.telegramMessageId,
+        backedUpAt: driveUpload.telegramBackedUpAt,
+      });
     }
   }
 
   stage.finalized = true;
+  stage.backupStatus = stage.backupStatus || computeBackupStatus({
+    googleDriveFileIds: googleDriveFileId ? [googleDriveFileId] : [],
+    telegramFileIds: immediateTelegramFileId ? [immediateTelegramFileId] : [],
+  }, getTelegramConfig());
 
   if (googleDriveFileId && !immediateTelegramFileId && req.body?.storageMode !== 'gdrive_temp' && !req.body?.skipTelegram) {
     void mirrorDriveFileToTelegramBackground({
@@ -3849,6 +4989,8 @@ app.post('/api/files/finalize', requireAuth, asyncHandler(async (req: AuthedRequ
     driveId: 'D1',
     googleDriveFileId,
     telegramFileId: immediateTelegramFileId,
+    telegramMessageId: stage.telegramMessageId ?? null,
+    backupStatus: stage.backupStatus,
   });
 }));
 
@@ -3888,6 +5030,8 @@ app.post('/api/files/upload', requireAuth, uploadMiddleware.single('file'), asyn
   const hasDrive = Boolean(getValidatedDriveScriptUrl());
   let driveFileId: string | null = null;
   let immediateTelegramFileId: string | null = null;
+  let immediateTelegramMessageId: number | null = null;
+  let immediateTelegramBackedAt: string | null = null;
   if (hasDrive) {
     const driveUpload = await uploadOriginalFileToGoogleDrive(buffer, originalName, mimeType, {
       deptId: body.deptId ? String(body.deptId) : undefined,
@@ -3900,7 +5044,15 @@ app.post('/api/files/upload', requireAuth, uploadMiddleware.single('file'), asyn
     }
     driveFileId = driveUpload.fileId;
     immediateTelegramFileId = driveUpload.telegramFileId || null;
+    immediateTelegramMessageId = driveUpload.telegramMessageId ?? null;
+    immediateTelegramBackedAt = driveUpload.telegramBackedUpAt ?? (immediateTelegramFileId ? now() : null);
   }
+
+  const tgCfg = getTelegramConfig();
+  const backupStatus = computeBackupStatus({
+    googleDriveFileIds: driveFileId ? [driveFileId] : [],
+    telegramFileIds: immediateTelegramFileId ? [immediateTelegramFileId] : [],
+  }, tgCfg);
 
   const stage: UploadStage = {
     uploadId,
@@ -3913,6 +5065,9 @@ app.post('/api/files/upload', requireAuth, uploadMiddleware.single('file'), asyn
     googleDriveFileIds: new Map([[0, driveFileId]]),
     expectedDriveChunks: driveFileId ? 1 : undefined,
     telegramFileIds: new Map([[0, immediateTelegramFileId]]),
+    telegramMessageId: immediateTelegramMessageId,
+    telegramBackedUpAt: immediateTelegramBackedAt,
+    backupStatus,
     telegramParts: immediateTelegramFileId
       ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: immediateTelegramFileId }]
       : undefined,
@@ -3941,6 +5096,8 @@ app.post('/api/files/upload', requireAuth, uploadMiddleware.single('file'), asyn
     driveId: 'D1',
     googleDriveFileId: driveFileId,
     telegramFileId: immediateTelegramFileId,
+    telegramMessageId: immediateTelegramMessageId,
+    backupStatus,
   });
 }));
 
@@ -4603,6 +5760,9 @@ app.post('/api/resources', requireAuth, (req: AuthedRequest, res) => {
     googleDriveFileIds: stored.googleDriveFileIds,
     expectedDriveChunks: stored.expectedDriveChunks,
     telegramFileIds: stored.telegramFileIds,
+    telegramMessageId: stored.telegramMessageId ?? null,
+    telegramBackedUpAt: stored.telegramBackedUpAt ?? null,
+    backupStatus: stored.backupStatus || computeBackupStatus(stored, getTelegramConfig()),
     telegramParts: stored.telegramParts,
     targetGrade: grade,
     targetDivision: div,
@@ -4913,6 +6073,9 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
   let googleDriveFileIds: Array<string | null> = [];
   let expectedDriveChunks: number | undefined;
   let telegramFileIds: Array<string | null> = [];
+  let telegramMessageId: number | null = null;
+  let telegramBackedUpAt: string | null = null;
+  let backupStatus: string = 'pending';
   if (body.uploadId) {
     const stored = finalizeToStoredFile(String(body.uploadId).trim(), actor.id);
     if (!stored || resourceType(stored.fileName, stored.mimeType, 'pdf') !== 'pdf') {
@@ -4925,6 +6088,9 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     googleDriveFileIds = stored.googleDriveFileIds;
     expectedDriveChunks = stored.expectedDriveChunks;
     telegramFileIds = stored.telegramFileIds;
+    telegramMessageId = stored.telegramMessageId ?? null;
+    telegramBackedUpAt = stored.telegramBackedUpAt ?? null;
+    backupStatus = stored.backupStatus || computeBackupStatus(stored, getTelegramConfig());
   }
 
   const id = nextId('reports');
@@ -4941,6 +6107,9 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     googleDriveFileIds,
     expectedDriveChunks,
     telegramFileIds,
+    telegramMessageId,
+    telegramBackedUpAt,
+    backupStatus,
     expiresAt: storageKey ? Date.now() + FILE_TTL_MS : null,
     status: 'pending',
     createdAt: now(),
@@ -5137,6 +6306,9 @@ app.post('/api/dept-materials', requireAuth, (req: AuthedRequest, res) => {
     googleDriveFileIds: stored.googleDriveFileIds,
     expectedDriveChunks: stored.expectedDriveChunks,
     telegramFileIds: stored.telegramFileIds,
+    telegramMessageId: stored.telegramMessageId ?? null,
+    telegramBackedUpAt: stored.telegramBackedUpAt ?? null,
+    backupStatus: stored.backupStatus || computeBackupStatus(stored, getTelegramConfig()),
     telegramParts: stored.telegramParts,
     uploadedBy: actor.id,
     groupId,

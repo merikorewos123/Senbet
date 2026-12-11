@@ -62,7 +62,7 @@ function enhanceHtml(response) {
     .on('link[rel="canonical"]', { element(e) { e.setAttribute("href", "https://senbet.1surapro25.workers.dev/"); } })
     .on("head", {
       element(e) {
-        e.append('<meta property="og:image" content="https://senbet.1surapro25.workers.dev/og-image.png"><meta property="og:image:secure_url" content="https://senbet.1surapro25.workers.dev/og-image.png"><meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1403"><meta property="og:image:height" content="736"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://senbet.1surapro25.workers.dev/og-image.png">', { html: true });
+        e.append('<meta property="og:image" content="https://senbet.1surapro25.workers.dev/og-image.png"><meta property="og:image:secure_url" content="https://senbet.1surapro25.workers.dev/og-image.png"><meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1401"><meta property="og:image:height" content="736"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://senbet.1surapro25.workers.dev/og-image.png">', { html: true });
         e.append('<script type="application/ld+json">' + JSON.stringify(SEO_SCHEMA) + '</script>', { html: true });
       }
     })
@@ -73,35 +73,114 @@ function enhanceHtml(response) {
 const schemaReady = new WeakMap();
 const migrationComplete = new WeakSet();
 const bootstrappedEnvs = new WeakSet();
+const resolvedTiDbShardsCache = new WeakMap();
+const resolvedDriveAccountsCache = new WeakMap();
 const MEMORY_KV = new Map();
 
-function parseTiDbShardsOptional(env) {
+function sanitizeTiDbHost(rawHost) {
+  return String(rawHost || "").trim().toLowerCase().replace(/^https?:\/\//i, "").split("/")[0].split("?")[0].replace(/:\d+$/, "");
+}
+
+function isValidTiDbHost(rawHost) {
+  const host = sanitizeTiDbHost(rawHost);
+  if (!host || host.length > 253 || !host.includes(".")) return false;
+  if (!/^[a-z0-9.-]+$/.test(host)) return false;
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".localhost")) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return false;
+  if (host.includes(":")) return false;
+  return true;
+}
+
+function normalizeShardSlot(item, fallbackIdx = 0) {
+  let orgIndex = Number(item?.orgIndex);
+  let starterIndex = Number(item?.starterIndex);
+  const rawId = String(item?.shardId || "").trim();
+  const idMatch = rawId.match(/^org(\d{2})_s([1-5])$/i);
+  if (idMatch) {
+    if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Number(idMatch[1]);
+    if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = Number(idMatch[2]);
+  }
+  if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Math.min(10, Math.floor(fallbackIdx / 5) + 1);
+  if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = (fallbackIdx % 5) + 1;
+  const shardId = `org${String(orgIndex).padStart(2, "0")}_s${starterIndex}`;
+  const maxBytes = Number(item?.maxBytes) > 0 ? Number(item.maxBytes) : SHARD_SOFT_CAP_BYTES;
+  return {
+    shardId,
+    orgIndex,
+    starterIndex,
+    host: sanitizeTiDbHost(item?.host),
+    username: String(item?.username || item?.user || "").trim(),
+    password: String(item?.password || ""),
+    database: String(item?.database || "").trim(),
+    maxBytes,
+    enabled: item?.enabled !== false,
+    updatedAt: item?.updatedAt || null,
+    updatedBy: item?.updatedBy || null
+  };
+}
+
+function sortShards(list) {
+  return list.slice().sort((a, b) => (a.orgIndex - b.orgIndex) || (a.starterIndex - b.starterIndex));
+}
+
+function parseEnvTiDbShardsOptional(env) {
   const rawJson = String(env?.TIDB_SHARDS_JSON || "").trim();
   if (rawJson) {
     try {
       const list = JSON.parse(rawJson);
       if (Array.isArray(list) && list.length > 0) {
         const valid = list
-          .map((item, idx) => ({
-            shardId: String(item.shardId || `org${String(item.orgIndex || Math.floor(idx / 5) + 1).padStart(2, "0")}_s${item.starterIndex || (idx % 5) + 1}`),
-            orgIndex: Number(item.orgIndex || Math.floor(idx / 5) + 1),
-            starterIndex: Number(item.starterIndex || (idx % 5) + 1),
-            host: String(item.host || "").trim().replace(/^https?:\/\//i, "").split("/")[0].replace(/:\d+$/, ""),
-            username: String(item.username || item.user || "").trim(),
-            password: String(item.password || ""),
-            database: String(item.database || "").trim(),
-          }))
+          .map((item, idx) => ({ ...normalizeShardSlot(item, idx), source: "env" }))
           .filter((s) => s.host && s.username && s.password && s.database);
-        if (valid.length > 0) return valid;
+        if (valid.length > 0) return sortShards(valid);
       }
     } catch {}
   }
-  const host = String(env?.TIDB_HOST || "").trim().replace(/^https?:\/\//i, "").split("/")[0].replace(/:\d+$/, "");
+  const host = sanitizeTiDbHost(env?.TIDB_HOST);
   const username = String(env?.TIDB_USER || "").trim();
   const password = String(env?.TIDB_PASSWORD || "");
   const database = String(env?.TIDB_DATABASE || "").trim();
   if (!host || !username || !password || !database) return [];
-  return [{ shardId: "org01_s1", orgIndex: 1, starterIndex: 1, host, username, password, database }];
+  return [{ shardId: "org01_s1", orgIndex: 1, starterIndex: 1, host, username, password, database, maxBytes: SHARD_SOFT_CAP_BYTES, enabled: true, source: "env" }];
+}
+
+function getAllConfiguredTiDbShards(env) {
+  const adminList = resolvedTiDbShardsCache.get(env) || [];
+  const envList = parseEnvTiDbShardsOptional(env);
+  const byId = new Map();
+  for (const s of envList) byId.set(s.shardId, s);
+  for (const s of adminList) byId.set(s.shardId, { ...s, source: "admin" });
+  return sortShards([...byId.values()]);
+}
+
+function parseTiDbShardsOptional(env) {
+  return getAllConfiguredTiDbShards(env).filter((s) => s.enabled !== false && s.host && s.username && s.password && s.database);
+}
+
+async function hydrateDynamicInfraCache(env, forceRefresh = false) {
+  if (!env) return;
+  if (forceRefresh || !resolvedTiDbShardsCache.has(env)) {
+    const rawShards = parsePayload(await rawKvGet(env, "meta:tidb_shards"));
+    const adminShards = Array.isArray(rawShards)
+      ? sortShards(rawShards.map((item, idx) => ({ ...normalizeShardSlot(item, idx), source: "admin" })).filter((s) => s.host && s.username && s.password && s.database))
+      : [];
+    resolvedTiDbShardsCache.set(env, adminShards);
+  }
+  if (forceRefresh || !resolvedDriveAccountsCache.has(env)) {
+    const rawDrives = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+    const adminDrives = Array.isArray(rawDrives)
+      ? rawDrives.filter((d) => d && String(d.driveId || "").trim() && String(d.scriptUrl || "").trim())
+      : [];
+    resolvedDriveAccountsCache.set(env, adminDrives);
+  }
+}
+
+function invalidateInfraCache(env) {
+  if (!env) return;
+  resolvedTiDbShardsCache.delete(env);
+  resolvedDriveAccountsCache.delete(env);
+  schemaReady.delete(env);
+  bootstrappedEnvs.delete(env);
 }
 
 function hasTiDbConfig(env) {
@@ -117,12 +196,13 @@ function parseTiDbShards(env) {
 }
 
 function getCatalogShardConfig(env) {
-  return parseTiDbShards(env)[0];
+  const shards = parseTiDbShards(env);
+  return shards.find((s) => s.shardId === "org01_s1") || shards[0];
 }
 
 function getShardConfigById(env, shardId) {
   const shards = parseTiDbShards(env);
-  return shards.find((s) => s.shardId === shardId) || shards[0];
+  return shards.find((s) => s.shardId === shardId) || getCatalogShardConfig(env);
 }
 
 async function execShardSql(shardCfg, statement, params = null) {
@@ -149,16 +229,16 @@ function parsePayload(value) {
 
 const CORE_TABLES = {
   users: { table: "senbet_users", columns: ["id","username","role","department","assigned_grade","full_name","created_at","payload"], values: row => [String(row.id), row.username ?? null, row.role ?? null, row.department ?? null, row.assignedGrade ?? null, row.fullName ?? null, sqlDateTime(row.createdAt), JSON.stringify(row)] },
-  resources: { table: "senbet_resources", columns: ["id","title","resource_type","target_grade","target_division","uploaded_by","group_id","part_index","part_label","part_filename","created_at","expires_at","payload"], values: row => [String(row.id), row.title ?? null, row.resourceType ?? null, row.targetGrade ?? null, row.targetDivision ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
-  materials: { table: "senbet_materials", columns: ["id","department","title","file_type","uploaded_by","group_id","part_index","part_label","part_filename","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.title ?? null, row.fileType ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
-  reports: { table: "senbet_reports", columns: ["id","department","submitted_by","status","title","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.submittedBy == null ? null : String(row.submittedBy), row.status ?? null, row.title ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] }
+  resources: { table: "senbet_resources", columns: ["id","title","resource_type","target_grade","target_division","uploaded_by","group_id","part_index","part_label","part_filename","telegram_file_id","telegram_message_id","telegram_backed_up_at","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.title ?? null, row.resourceType ?? null, row.targetGrade ?? null, row.targetDivision ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
+  materials: { table: "senbet_materials", columns: ["id","department","title","file_type","uploaded_by","group_id","part_index","part_label","part_filename","telegram_file_id","telegram_message_id","telegram_backed_up_at","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.title ?? null, row.fileType ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
+  reports: { table: "senbet_reports", columns: ["id","department","submitted_by","status","title","telegram_file_id","telegram_message_id","telegram_backed_up_at","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.submittedBy == null ? null : String(row.submittedBy), row.status ?? null, row.title ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] }
 };
 
 const DDL = [
   "CREATE TABLE IF NOT EXISTS senbet_users (id VARCHAR(191) NOT NULL PRIMARY KEY, username VARCHAR(191) NULL, role VARCHAR(32) NULL, department VARCHAR(191) NULL, assigned_grade INT NULL, full_name VARCHAR(255) NULL, created_at DATETIME NULL, payload LONGTEXT NOT NULL, KEY idx_su_username (username), KEY idx_su_role_grade (role, assigned_grade), KEY idx_su_department (department)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_resources (id VARCHAR(191) NOT NULL PRIMARY KEY, title VARCHAR(255) NULL, resource_type VARCHAR(32) NULL, target_grade INT NULL, target_division VARCHAR(32) NULL, uploaded_by VARCHAR(191) NULL, group_id VARCHAR(80) NULL, part_index INT NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sr_grade_division (target_grade, target_division), KEY idx_sr_uploaded_by (uploaded_by), KEY idx_sr_group_id (group_id, part_index), KEY idx_sr_created_at (created_at), KEY idx_sr_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_materials (id VARCHAR(191) NOT NULL PRIMARY KEY, department VARCHAR(191) NULL, title VARCHAR(255) NULL, file_type VARCHAR(32) NULL, uploaded_by VARCHAR(191) NULL, group_id VARCHAR(80) NULL, part_index INT NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sm_department (department), KEY idx_sm_uploaded_by (uploaded_by), KEY idx_sm_group_id (group_id, part_index), KEY idx_sm_created_at (created_at), KEY idx_sm_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_reports (id VARCHAR(191) NOT NULL PRIMARY KEY, department VARCHAR(191) NULL, submitted_by VARCHAR(191) NULL, status VARCHAR(32) NULL, title VARCHAR(255) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sp_department_status (department, status), KEY idx_sp_submitted_by (submitted_by), KEY idx_sp_created_at (created_at), KEY idx_sp_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_resources (id VARCHAR(191) NOT NULL PRIMARY KEY, title VARCHAR(255) NULL, resource_type VARCHAR(32) NULL, target_grade INT NULL, target_division VARCHAR(32) NULL, uploaded_by VARCHAR(191) NULL, group_id VARCHAR(80) NULL, part_index INT NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, telegram_file_id VARCHAR(191) NULL, telegram_message_id BIGINT NULL, telegram_backed_up_at DATETIME NULL, backup_status VARCHAR(32) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sr_grade_division (target_grade, target_division), KEY idx_sr_uploaded_by (uploaded_by), KEY idx_sr_group_id (group_id, part_index), KEY idx_sr_created_at (created_at), KEY idx_sr_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_materials (id VARCHAR(191) NOT NULL PRIMARY KEY, department VARCHAR(191) NULL, title VARCHAR(255) NULL, file_type VARCHAR(32) NULL, uploaded_by VARCHAR(191) NULL, group_id VARCHAR(80) NULL, part_index INT NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, telegram_file_id VARCHAR(191) NULL, telegram_message_id BIGINT NULL, telegram_backed_up_at DATETIME NULL, backup_status VARCHAR(32) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sm_department (department), KEY idx_sm_uploaded_by (uploaded_by), KEY idx_sm_group_id (group_id, part_index), KEY idx_sm_created_at (created_at), KEY idx_sm_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_reports (id VARCHAR(191) NOT NULL PRIMARY KEY, department VARCHAR(191) NULL, submitted_by VARCHAR(191) NULL, status VARCHAR(32) NULL, title VARCHAR(255) NULL, telegram_file_id VARCHAR(191) NULL, telegram_message_id BIGINT NULL, telegram_backed_up_at DATETIME NULL, backup_status VARCHAR(32) NULL, created_at DATETIME NULL, expires_at BIGINT NULL, payload LONGTEXT NOT NULL, KEY idx_sp_department_status (department, status), KEY idx_sp_submitted_by (submitted_by), KEY idx_sp_created_at (created_at), KEY idx_sp_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_records (table_name VARCHAR(64) NOT NULL, record_id VARCHAR(191) NOT NULL, created_at DATETIME NULL, payload LONGTEXT NOT NULL, PRIMARY KEY (table_name, record_id), KEY idx_srec_record_id (record_id), KEY idx_srec_created_at (created_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_kv (key_name VARCHAR(512) NOT NULL PRIMARY KEY, value LONGTEXT NULL, expires_at BIGINT NULL, KEY idx_skv_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_settings (setting_key VARCHAR(128) NOT NULL PRIMARY KEY, setting_value LONGTEXT NOT NULL, updated_by VARCHAR(255) NULL, updated_at DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
@@ -177,16 +257,48 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS senbet_system_health_logs (id VARCHAR(64) NOT NULL PRIMARY KEY, trace_id VARCHAR(64) NOT NULL, stage VARCHAR(48) NOT NULL, target_node VARCHAR(64) NOT NULL, message TEXT NOT NULL, details TEXT NULL, status_code INT NOT NULL DEFAULT 500, created_at BIGINT NOT NULL, KEY idx_sshl_created (created_at), KEY idx_sshl_stage (stage)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
 ];
 
+const SHARD_DDL = [DDL[0], DDL[1], DDL[2], DDL[3], DDL[4]];
+
+const BACKUP_COLUMN_MIGRATIONS = [
+  "telegram_file_id VARCHAR(191) NULL",
+  "telegram_message_id BIGINT NULL",
+  "telegram_backed_up_at DATETIME NULL",
+  "backup_status VARCHAR(32) NULL"
+];
+
+async function initDataShardSchema(shardCfg) {
+  for (const stmt of SHARD_DDL) {
+    await execShardSql(shardCfg, stmt);
+  }
+  for (const tbl of ["senbet_resources", "senbet_materials", "senbet_reports"]) {
+    for (const colDef of BACKUP_COLUMN_MIGRATIONS) {
+      await execShardSql(shardCfg, `ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
+    }
+  }
+}
+
 async function ensureSchema(env) {
   if (!hasTiDbConfig(env)) return;
   let ready = schemaReady.get(env);
   if (!ready) {
     ready = (async () => {
       for (const statement of DDL) await sql(env, statement);
-      await sql(env, "INSERT IGNORE INTO senbet_migrations (migration_key, cursor_value, completed, processed_count) VALUES (?, NULL, 0, 0)", ["kv_to_tidb_v1"]);
       const shards = parseTiDbShards(env);
+      const catalog = getCatalogShardConfig(env);
       for (const s of shards) {
-        await sql(env, "INSERT IGNORE INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status) VALUES (?, ?, ?, 0, ?, 'ACTIVE')", [s.shardId, s.orgIndex, s.starterIndex, SHARD_SOFT_CAP_BYTES]);
+        if (s.shardId !== catalog.shardId) {
+          await initDataShardSchema(s).catch(() => {});
+        } else {
+          for (const tbl of ["senbet_resources", "senbet_materials", "senbet_reports"]) {
+            for (const colDef of BACKUP_COLUMN_MIGRATIONS) {
+              await execShardSql(s, `ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
+            }
+          }
+        }
+      }
+      await sql(env, "INSERT IGNORE INTO senbet_migrations (migration_key, cursor_value, completed, processed_count) VALUES (?, NULL, 0, 0)", ["kv_to_tidb_v1"]);
+      for (const s of shards) {
+        await sql(env, "INSERT IGNORE INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status) VALUES (?, ?, ?, 0, ?, 'ACTIVE')", [s.shardId, s.orgIndex, s.starterIndex, s.maxBytes || SHARD_SOFT_CAP_BYTES]);
       }
     })();
     schemaReady.set(env, ready);
@@ -349,22 +461,29 @@ async function selectActiveShardForInsert(env) {
     const byId = new Map(regRows.map((r) => [String(r.shard_id), r]));
     for (const s of shards) {
       const r = byId.get(s.shardId);
-      if (!r || (r.status === "ACTIVE" && Number(r.used_bytes || 0) < Number(r.max_bytes || SHARD_SOFT_CAP_BYTES))) {
+      const maxCap = Number(r?.max_bytes || s.maxBytes || SHARD_SOFT_CAP_BYTES);
+      if (!r || (r.status === "ACTIVE" && Number(r.used_bytes || 0) < maxCap)) {
         return s;
       }
     }
   } catch {}
-  return shards[0];
+  return getCatalogShardConfig(env);
+}
+
+async function locateEntityShardRecord(env, entityType, entityId) {
+  const shards = parseTiDbShards(env);
+  if (shards.length === 1) return { shard: shards[0], indexed: true };
+  try {
+    const rows = await sql(env, "SELECT shard_id FROM senbet_entity_locator WHERE entity_type = ? AND entity_id = ? LIMIT 1", [entityType, String(entityId)]);
+    if (rows[0]?.shard_id) {
+      return { shard: getShardConfigById(env, String(rows[0].shard_id)), indexed: true };
+    }
+  } catch {}
+  return { shard: getCatalogShardConfig(env), indexed: false };
 }
 
 async function locateEntityShard(env, entityType, entityId) {
-  const shards = parseTiDbShards(env);
-  if (shards.length === 1) return shards[0];
-  try {
-    const rows = await sql(env, "SELECT shard_id FROM senbet_entity_locator WHERE entity_type = ? AND entity_id = ? LIMIT 1", [entityType, String(entityId)]);
-    if (rows[0]?.shard_id) return getShardConfigById(env, String(rows[0].shard_id));
-  } catch {}
-  return shards[0];
+  return (await locateEntityShardRecord(env, entityType, entityId)).shard;
 }
 
 async function listKvTable(env, table) {
@@ -419,14 +538,37 @@ async function all(env, table) {
     return listKvTable(env, table);
   }
   const config = CORE_TABLES[table];
-  const result = config
-    ? await sql(env, "SELECT payload FROM " + config.table)
-    : await sql(env, "SELECT payload FROM senbet_records WHERE table_name = ?", [table]);
-  const rows = result.map((r) => parsePayload(r.payload)).filter(Boolean);
-  if (await migrationDone(env) || !env?.SENBET_DB) return rows;
-  const merged = new Map(rows.map((r) => [String(r.id), r]));
-  for (const r of await listKvTable(env, table)) if (!merged.has(String(r.id))) merged.set(String(r.id), r);
-  return [...merged.values()];
+  const shards = parseTiDbShards(env);
+  const catalog = getCatalogShardConfig(env);
+  const targetShards = [catalog];
+  if (shards.length > 1) {
+    try {
+      const locRows = await sql(env, "SELECT DISTINCT shard_id FROM senbet_entity_locator WHERE entity_type = ?", [table]);
+      for (const loc of locRows) {
+        const sid = String(loc?.shard_id || "");
+        if (sid && !targetShards.some((s) => s.shardId === sid)) {
+          const found = shards.find((s) => s.shardId === sid);
+          if (found) targetShards.push(found);
+        }
+      }
+    } catch {}
+  }
+
+  const mergedById = new Map();
+  for (const shard of targetShards) {
+    try {
+      const result = config
+        ? await execShardSql(shard, "SELECT payload FROM " + config.table)
+        : await execShardSql(shard, "SELECT payload FROM senbet_records WHERE table_name = ?", [table]);
+      for (const r of result) {
+        const parsed = parsePayload(r.payload);
+        if (parsed && parsed.id != null) mergedById.set(String(parsed.id), parsed);
+      }
+    } catch {}
+  }
+  if (await migrationDone(env) || !env?.SENBET_DB) return [...mergedById.values()];
+  for (const r of await listKvTable(env, table)) if (!mergedById.has(String(r.id))) mergedById.set(String(r.id), r);
+  return [...mergedById.values()];
 }
 
 async function get(env, table, id) {
@@ -434,10 +576,23 @@ async function get(env, table, id) {
     return parsePayload(await rawKvGet(env, idKey(table, id)));
   }
   const config = CORE_TABLES[table];
-  const result = config
-    ? await sql(env, "SELECT payload FROM " + config.table + " WHERE id = ? LIMIT 1", [String(id)])
-    : await sql(env, "SELECT payload FROM senbet_records WHERE table_name = ? AND record_id = ? LIMIT 1", [table, String(id)]);
-  const row = result[0] ? parsePayload(result[0].payload) : null;
+  const { shard, indexed } = await locateEntityShardRecord(env, table, id);
+  const catalog = getCatalogShardConfig(env);
+  let row = null;
+  try {
+    const result = config
+      ? await execShardSql(shard, "SELECT payload FROM " + config.table + " WHERE id = ? LIMIT 1", [String(id)])
+      : await execShardSql(shard, "SELECT payload FROM senbet_records WHERE table_name = ? AND record_id = ? LIMIT 1", [table, String(id)]);
+    row = result[0] ? parsePayload(result[0].payload) : null;
+  } catch {}
+  if (!row && indexed && shard.shardId !== catalog.shardId) {
+    try {
+      const fallbackRes = config
+        ? await execShardSql(catalog, "SELECT payload FROM " + config.table + " WHERE id = ? LIMIT 1", [String(id)])
+        : await execShardSql(catalog, "SELECT payload FROM senbet_records WHERE table_name = ? AND record_id = ? LIMIT 1", [table, String(id)]);
+      row = fallbackRes[0] ? parsePayload(fallbackRes[0].payload) : null;
+    } catch {}
+  }
   if (row || await migrationDone(env) || !env?.SENBET_DB) return row;
   return parsePayload(await env.SENBET_DB.get(idKey(table, id)));
 }
@@ -448,28 +603,49 @@ async function put(env, table, row) {
     return row;
   }
   const config = CORE_TABLES[table];
-  if (config) {
-    const values = config.values(row);
-    const placeholders = "(" + config.columns.map(() => "?").join(",") + ")";
-    const updates = config.columns.slice(1).map((c) => c + "=VALUES(" + c + ")").join(",");
-    await sql(env, "INSERT INTO " + config.table + " (" + config.columns.join(",") + ") VALUES " + placeholders + " ON DUPLICATE KEY UPDATE " + updates, values);
-  } else {
-    await sql(env, "INSERT INTO senbet_records (table_name,record_id,created_at,payload) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE created_at=VALUES(created_at), payload=VALUES(payload)", [table, String(row.id), sqlDateTime(row.createdAt), JSON.stringify(row)]);
-  }
-  const shard = await selectActiveShardForInsert(env);
-  if (shard && shard.shardId !== "org01_s1" && config) {
+  const catalog = getCatalogShardConfig(env);
+  let targetShard = catalog;
+  let existingShardId = null;
+  if (parseTiDbShards(env).length > 1) {
     try {
+      const locRows = await sql(env, "SELECT shard_id FROM senbet_entity_locator WHERE entity_type = ? AND entity_id = ? LIMIT 1", [table, String(row.id)]);
+      if (locRows[0]?.shard_id) existingShardId = String(locRows[0].shard_id);
+    } catch {}
+    if (existingShardId) {
+      targetShard = getShardConfigById(env, existingShardId);
+    } else if (table === "sessions") {
+      targetShard = catalog;
+    } else {
+      targetShard = await selectActiveShardForInsert(env);
+    }
+  }
+
+  const writeToShard = async (shardCfg) => {
+    if (config) {
       const values = config.values(row);
       const placeholders = "(" + config.columns.map(() => "?").join(",") + ")";
       const updates = config.columns.slice(1).map((c) => c + "=VALUES(" + c + ")").join(",");
-      await execShardSql(shard, "INSERT INTO " + config.table + " (" + config.columns.join(",") + ") VALUES " + placeholders + " ON DUPLICATE KEY UPDATE " + updates, values);
-      await sql(env, "INSERT INTO senbet_entity_locator (entity_type,entity_id,shard_id) VALUES (?,?,?) ON DUPLICATE KEY UPDATE shard_id=VALUES(shard_id)", [table, String(row.id), shard.shardId]);
-    } catch {}
-  } else {
-    try {
-      await sql(env, "INSERT INTO senbet_entity_locator (entity_type,entity_id,shard_id) VALUES (?,?,?) ON DUPLICATE KEY UPDATE shard_id=VALUES(shard_id)", [table, String(row.id), "org01_s1"]);
-    } catch {}
+      await execShardSql(shardCfg, "INSERT INTO " + config.table + " (" + config.columns.join(",") + ") VALUES " + placeholders + " ON DUPLICATE KEY UPDATE " + updates, values);
+    } else {
+      await execShardSql(shardCfg, "INSERT INTO senbet_records (table_name,record_id,created_at,payload) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE created_at=VALUES(created_at), payload=VALUES(payload)", [table, String(row.id), sqlDateTime(row.createdAt), JSON.stringify(row)]);
+    }
+  };
+
+  try {
+    await writeToShard(targetShard);
+  } catch (writeErr) {
+    if (targetShard.shardId !== catalog.shardId) {
+      targetShard = catalog;
+      await writeToShard(catalog);
+    } else {
+      throw writeErr;
+    }
   }
+
+  try {
+    await sql(env, "INSERT INTO senbet_entity_locator (entity_type,entity_id,shard_id) VALUES (?,?,?) ON DUPLICATE KEY UPDATE shard_id=VALUES(shard_id)", [table, String(row.id), targetShard.shardId]);
+  } catch {}
+
   if (!(await migrationDone(env)) && env?.SENBET_DB) await env.SENBET_DB.put(idKey(table, row.id), JSON.stringify(row));
   return row;
 }
@@ -481,13 +657,16 @@ async function remove(env, table, id) {
   }
   const config = CORE_TABLES[table];
   const shard = await locateEntityShard(env, table, id);
-  if (config) {
-    await sql(env, "DELETE FROM " + config.table + " WHERE id = ?", [String(id)]);
-    if (shard && shard.shardId !== "org01_s1") {
-      try { await execShardSql(shard, "DELETE FROM " + config.table + " WHERE id = ?", [String(id)]); } catch {}
-    }
-  } else {
-    await sql(env, "DELETE FROM senbet_records WHERE table_name = ? AND record_id = ?", [table, String(id)]);
+  const catalog = getCatalogShardConfig(env);
+  const targets = shard.shardId === catalog.shardId ? [catalog] : [shard, catalog];
+  for (const target of targets) {
+    try {
+      if (config) {
+        await execShardSql(target, "DELETE FROM " + config.table + " WHERE id = ?", [String(id)]);
+      } else {
+        await execShardSql(target, "DELETE FROM senbet_records WHERE table_name = ? AND record_id = ?", [table, String(id)]);
+      }
+    } catch {}
   }
   try { await sql(env, "DELETE FROM senbet_entity_locator WHERE entity_type = ? AND entity_id = ?", [table, String(id)]); } catch {}
   if (!(await migrationDone(env)) && env?.SENBET_DB) await env.SENBET_DB.delete(idKey(table, id));
@@ -591,6 +770,14 @@ async function getOtpEmailConfig(env) {
   };
 }
 
+function sortDriveConfigs(list) {
+  return list.slice().sort((a, b) => {
+    const na = Number(String(a.driveId || "").replace(/^D/i, "")) || 999;
+    const nb = Number(String(b.driveId || "").replace(/^D/i, "")) || 999;
+    return na - nb;
+  });
+}
+
 function parseDriveConfigs(env, defaultHmacSecret = "") {
   const raw = String(env?.GAS_DRIVES_JSON || "").trim();
   const defaultSecret = String(defaultHmacSecret || env?.GAS_HMAC_SECRET || "").trim();
@@ -600,19 +787,22 @@ function parseDriveConfigs(env, defaultHmacSecret = "") {
       if (Array.isArray(list) && list.length > 0) {
         const parsed = list
           .map((d, i) => ({
-            driveId: String(d.driveId || `D${i + 1}`),
+            driveId: String(d.driveId || `D${i + 1}`).toUpperCase(),
             label: String(d.label || `Drive #${i + 1} (${d.driveId || "D" + (i + 1)})`),
             scriptUrl: String(d.scriptUrl || d.url || "").trim(),
-            hmacSecret: String(d.hmacSecret || defaultSecret || "").trim()
+            folderId: String(d.folderId || "").trim(),
+            hmacSecret: String(d.hmacSecret || defaultSecret || "").trim(),
+            enabled: d.enabled !== false,
+            source: "env"
           }))
           .filter((d) => d.scriptUrl);
-        if (parsed.length > 0) return parsed;
+        if (parsed.length > 0) return sortDriveConfigs(parsed);
       }
     } catch {}
   }
   const single = String(env?.GOOGLE_DRIVE_SCRIPT_URL || "").trim();
   if (!single) return [];
-  return [{ driveId: "D1", label: "Drive #1 (Primary)", scriptUrl: single, hmacSecret: defaultSecret }];
+  return [{ driveId: "D1", label: "Drive #1 (Primary)", scriptUrl: single, folderId: "", hmacSecret: defaultSecret, enabled: true, source: "env" }];
 }
 
 function isValidDriveScriptUrl(rawUrl) {
@@ -626,26 +816,149 @@ function isValidDriveScriptUrl(rawUrl) {
   }
 }
 
-async function resolveDriveConfigs(env) {
+async function getAllDriveAccountEntries(env) {
   const [tgCfg, otpCfg] = await Promise.all([
     getTelegramConfig(env).catch(() => null),
     getOtpEmailConfig(env).catch(() => null)
   ]);
   const defaultHmac = String(otpCfg?.gasHmacSecret || env?.GAS_HMAC_SECRET || "").trim();
   const envConfigs = parseDriveConfigs(env, defaultHmac);
-  const out = [];
-  if (tgCfg && tgCfg.driveScriptUrl && isValidDriveScriptUrl(tgCfg.driveScriptUrl)) {
-    out.push({
-      driveId: "D1",
-      label: "Drive #1 (Admin Config)",
-      scriptUrl: tgCfg.driveScriptUrl,
-      hmacSecret: defaultHmac
+  let adminDrives = resolvedDriveAccountsCache.get(env);
+  if (!Array.isArray(adminDrives)) {
+    const fromKv = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+    adminDrives = Array.isArray(fromKv) ? fromKv : [];
+    resolvedDriveAccountsCache.set(env, adminDrives);
+  }
+  const byId = new Map();
+  for (const c of envConfigs) {
+    byId.set(c.driveId, c);
+  }
+  for (const d of adminDrives) {
+    const driveId = String(d.driveId || "").trim().toUpperCase();
+    const scriptUrl = String(d.scriptUrl || "").trim();
+    if (!driveId || !isValidDriveScriptUrl(scriptUrl)) continue;
+    byId.set(driveId, {
+      driveId,
+      label: String(d.label || `Drive #${driveId.replace(/^D/, "")}`).trim(),
+      scriptUrl,
+      folderId: String(d.folderId || "").trim(),
+      hmacSecret: String(d.hmacSecret || defaultHmac || "").trim(),
+      hasOwnHmacSecret: Boolean(d.hmacSecret),
+      enabled: d.enabled !== false,
+      source: "admin",
+      updatedAt: d.updatedAt || null,
+      updatedBy: d.updatedBy || null
     });
   }
-  for (const c of envConfigs) {
-    if (!out.some((x) => x.scriptUrl === c.scriptUrl)) out.push(c);
+  if (tgCfg && tgCfg.driveScriptUrl && isValidDriveScriptUrl(tgCfg.driveScriptUrl)) {
+    const existingD1 = byId.get("D1");
+    if (!existingD1 || existingD1.source !== "admin" || tgCfg.driveScriptSource === "admin") {
+      byId.set("D1", {
+        driveId: "D1",
+        label: existingD1?.label || "Drive #1 (Primary)",
+        scriptUrl: tgCfg.driveScriptUrl,
+        folderId: existingD1?.folderId || tgCfg.folderId || "",
+        hmacSecret: existingD1?.hmacSecret || defaultHmac,
+        hasOwnHmacSecret: Boolean(existingD1?.hasOwnHmacSecret),
+        enabled: existingD1 ? existingD1.enabled !== false : true,
+        source: tgCfg.driveScriptSource === "admin" ? "admin" : "env",
+        updatedAt: existingD1?.updatedAt || tgCfg.updatedAt || null,
+        updatedBy: existingD1?.updatedBy || tgCfg.updatedBy || null
+      });
+    }
   }
-  return out;
+  return sortDriveConfigs([...byId.values()]);
+}
+
+async function resolveDriveConfigs(env) {
+  const allEntries = await getAllDriveAccountEntries(env);
+  return allEntries.filter((d) => d.enabled !== false && isValidDriveScriptUrl(d.scriptUrl));
+}
+
+async function getDriveQuotaMap(env) {
+  const fromKv = parsePayload(await rawKvGet(env, "meta:drive_quotas")) || {};
+  const map = { ...fromKv };
+  if (hasTiDbConfig(env)) {
+    try {
+      const rows = await sql(env, "SELECT * FROM senbet_drive_accounts");
+      for (const r of rows) {
+        const id = String(r.drive_id || "");
+        if (!id) continue;
+        map[id] = {
+          driveId: id,
+          limitBytes: Number(r.limit_bytes || 16106127360),
+          usageBytes: Number(r.usage_bytes || 0),
+          availableBytes: Number(r.available_bytes ?? 15843983360),
+          pendingReservedBytes: Number(r.pending_reserved_bytes || 0),
+          pendingReservedUntil: Number(r.pending_reserved_until || 0),
+          mailRemainingQuota: Number(r.mail_remaining_quota ?? 100),
+          status: String(r.status || "ACTIVE"),
+          updatedAt: Number(r.updated_at || 0),
+          error: map[id]?.error || null
+        };
+      }
+    } catch {}
+  }
+  return map;
+}
+
+async function saveDriveQuotaRecord(env, driveId, quotaPatch) {
+  const existingMap = parsePayload(await rawKvGet(env, "meta:drive_quotas")) || {};
+  const current = existingMap[driveId] || {
+    driveId,
+    limitBytes: 16106127360,
+    usageBytes: 0,
+    availableBytes: 15843983360,
+    pendingReservedBytes: 0,
+    pendingReservedUntil: 0,
+    mailRemainingQuota: 100,
+    status: "ACTIVE",
+    updatedAt: 0,
+    error: null
+  };
+  const next = { ...current, ...quotaPatch, driveId, updatedAt: Date.now() };
+  existingMap[driveId] = next;
+  await rawKvPut(env, "meta:drive_quotas", JSON.stringify(existingMap));
+  if (hasTiDbConfig(env)) {
+    await sql(
+      env,
+      "UPDATE senbet_drive_accounts SET limit_bytes=?, usage_bytes=?, available_bytes=?, pending_reserved_bytes=?, pending_reserved_until=?, mail_remaining_quota=?, status=?, updated_at=? WHERE drive_id=?",
+      [
+        Number(next.limitBytes),
+        Number(next.usageBytes),
+        Number(next.availableBytes),
+        Number(next.pendingReservedBytes || 0),
+        Number(next.pendingReservedUntil || 0),
+        Number(next.mailRemainingQuota ?? 100),
+        String(next.status || "ACTIVE"),
+        Number(next.updatedAt || Date.now()),
+        driveId
+      ]
+    ).catch(() => {});
+  }
+  return next;
+}
+
+async function reserveDriveBytes(env, driveId, bytes) {
+  const addBytes = Math.max(0, Number(bytes || 0));
+  if (!addBytes) return;
+  const map = await getDriveQuotaMap(env);
+  const cur = map[driveId] || {
+    limitBytes: 16106127360,
+    usageBytes: 0,
+    availableBytes: 15843983360,
+    pendingReservedBytes: 0,
+    pendingReservedUntil: 0,
+    mailRemainingQuota: 100,
+    status: "ACTIVE"
+  };
+  const nowMs = Date.now();
+  const activeReserved = cur.pendingReservedUntil > nowMs ? Number(cur.pendingReservedBytes || 0) : 0;
+  await saveDriveQuotaRecord(env, driveId, {
+    ...cur,
+    pendingReservedBytes: activeReserved + addBytes,
+    pendingReservedUntil: nowMs + RESERVATION_LOCK_MS
+  });
 }
 
 async function syncDriveAccountsRegistry(env) {
@@ -700,30 +1013,70 @@ async function refreshDriveQuota(env, driveCfg) {
   const usageBytes = Number(data.usageBytes || 0);
   const availableBytes = Number(data.availableBytes ?? Math.max(0, limitBytes - usageBytes - 262144000));
   const mailRemaining = Number(data.mailRemainingQuota ?? 100);
-  await sql(env, "UPDATE senbet_drive_accounts SET limit_bytes=?, usage_bytes=?, available_bytes=?, mail_remaining_quota=?, status='ACTIVE', updated_at=? WHERE drive_id=?", [
-    limitBytes, usageBytes, availableBytes, mailRemaining, Date.now(), driveCfg.driveId
-  ]);
-  return { driveId: driveCfg.driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota: mailRemaining };
+  const status = availableBytes < 100 * 1024 * 1024 ? "LOW_SPACE" : "ACTIVE";
+  if (hasTiDbConfig(env)) {
+    await sql(env, "INSERT INTO senbet_drive_accounts (drive_id, label, script_url, status) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE label=VALUES(label), script_url=VALUES(script_url)", [driveCfg.driveId, driveCfg.label, driveCfg.scriptUrl, status]).catch(() => {});
+  }
+  await saveDriveQuotaRecord(env, driveCfg.driveId, {
+    limitBytes,
+    usageBytes,
+    availableBytes,
+    pendingReservedBytes: 0,
+    pendingReservedUntil: 0,
+    mailRemainingQuota: mailRemaining,
+    status,
+    error: null
+  });
+  return { driveId: driveCfg.driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota: mailRemaining, status };
 }
 
-// Upload routing is intentionally configuration-only. Do not scan every Drive,
-// refresh quotas, or reserve capacity inside an upload request: each TiDB query and
-// Apps Script call consumes the Workers Free subrequest budget. The scheduled
-// maintenance task refreshes quota telemetry separately. Prefer an existing group
-// affinity, otherwise use the first configured Drive.
-async function selectDriveForUpload(env, fileSize, preferredDriveId = null) {
+// Smart First-Fit + Gap Backfill + Group Affinity using cached quota telemetry (zero extra HTTP probes inside uploads).
+async function selectDriveForUpload(env, fileSize, preferredDriveId = null, excludeDriveIds = []) {
   const configs = await resolveDriveConfigs(env);
   if (!configs.length) return { error: "የGoogle Drive ማገናኛ አልተዋቀረም።", status: 503 };
-  const selected = preferredDriveId
-    ? configs.find((cfg) => cfg.driveId === preferredDriveId)
-    : null;
-  return { drive: selected || configs[0] };
+  const excluded = new Set(Array.isArray(excludeDriveIds) ? excludeDriveIds : []);
+  const eligible = configs.filter((c) => !excluded.has(c.driveId));
+  if (!eligible.length) return { error: "ሁሉም የGoogle Drive አካውንቶች ቦታ የላቸውም ወይም አልተሳኩም።", status: 503 };
+
+  const quotaMap = await getDriveQuotaMap(env);
+  const nowMs = Date.now();
+  const effectiveFree = (cfg) => {
+    const q = quotaMap[cfg.driveId];
+    if (!q) return 15843983360;
+    const reserved = q.pendingReservedUntil > nowMs ? Number(q.pendingReservedBytes || 0) : 0;
+    return Math.max(0, Number(q.availableBytes || 0) - reserved);
+  };
+
+  if (preferredDriveId) {
+    const pref = eligible.find((c) => c.driveId === String(preferredDriveId).toUpperCase());
+    if (pref) {
+      const q = quotaMap[pref.driveId];
+      if (q?.status !== "ERROR" && effectiveFree(pref) >= Number(fileSize || 0)) {
+        await reserveDriveBytes(env, pref.driveId, fileSize);
+        return { drive: pref };
+      }
+    }
+  }
+
+  for (const cfg of eligible) {
+    const q = quotaMap[cfg.driveId];
+    if (q?.status === "ERROR") continue;
+    if (effectiveFree(cfg) >= Number(fileSize || 0)) {
+      await reserveDriveBytes(env, cfg.driveId, fileSize);
+      return { drive: cfg };
+    }
+  }
+
+  const fallback = eligible[0];
+  await reserveDriveBytes(env, fallback.driveId, fileSize);
+  return { drive: fallback };
 }
 
 async function getDriveConfigForId(env, driveId) {
-  const configs = await resolveDriveConfigs(env);
+  const configs = await getAllDriveAccountEntries(env);
   if (!configs.length) return null;
-  return configs.find((c) => c.driveId === driveId) || configs[0];
+  const normalized = driveId ? String(driveId).toUpperCase() : "";
+  return configs.find((c) => c.driveId === normalized) || configs[0];
 }
 
 // ---------------- Auth, Security, Hashing & Permissions ----------------
@@ -1198,15 +1551,21 @@ async function getTelegramConfig(env) {
   const envScriptUrl = String(env?.GOOGLE_DRIVE_SCRIPT_URL || "").trim();
   const driveScriptUrl = adminScriptUrl || envScriptUrl;
   const driveScriptSource = adminScriptUrl ? "admin" : envScriptUrl ? "env" : "none";
-  const adminToken = String(saved?.botToken || "").trim();
-  const adminChatId = String(saved?.chatId || "").trim();
+  const adminToken = String(saved?.botToken || saved?.telegram_bot_token || "").trim();
+  const adminChatId = String(saved?.chatId || saved?.telegram_chat_id || "").trim();
   const envToken = String(env?.TELEGRAM_BOT_TOKEN || "").trim();
   const envChatId = String(env?.TELEGRAM_STORAGE_CHAT_ID || "").trim();
   const botToken = adminToken || envToken;
   const chatId = adminChatId || envChatId;
   const folderId = String(saved?.folderId || env?.GOOGLE_DRIVE_FOLDER_ID || "").trim();
-  const autoRelayOnDriveUpload = saved?.autoRelayOnDriveUpload !== false;
+  const telegramBackupEnabled = saved?.telegramBackupEnabled !== undefined
+    ? Boolean(saved.telegramBackupEnabled)
+    : saved?.telegram_backup_enabled !== undefined
+    ? Boolean(saved.telegram_backup_enabled)
+    : saved?.autoRelayOnDriveUpload !== false;
+  const autoRelayOnDriveUpload = telegramBackupEnabled;
   const source = adminToken && adminChatId ? "admin" : envToken && envChatId ? "env" : "none";
+
   return {
     driveScriptUrl,
     driveScriptSource,
@@ -1214,6 +1573,7 @@ async function getTelegramConfig(env) {
     chatId,
     folderId,
     autoRelayOnDriveUpload,
+    telegramBackupEnabled,
     botUsername: saved?.botUsername || null,
     updatedAt: saved?.updatedAt || null,
     updatedBy: saved?.updatedBy || null,
@@ -1228,28 +1588,93 @@ function maskSecret(token) {
   return `${t.slice(0, 5)}...${t.slice(-4)}`;
 }
 
-async function telegramStoreChunk(env, { blob, fileName, mimeType }) {
+function detectTelegramUploadMethod(fileName, mimeType, sizeBytes) {
+  const lowerName = String(fileName || "").toLowerCase();
+  const lowerMime = String(mimeType || "").toLowerCase();
+  if ((/^image\/(jpeg|jpg|png|webp)$/.test(lowerMime) || /\.(jpe?g|png|webp)$/.test(lowerName)) && Number(sizeBytes || 0) <= 10 * 1024 * 1024) {
+    return { endpoint: "sendPhoto", field: "photo" };
+  }
+  if (/^audio\//.test(lowerMime) || /\.(mp3|m4a|ogg|wav|aac|flac)$/.test(lowerName)) {
+    return { endpoint: "sendAudio", field: "audio" };
+  }
+  if (/^video\//.test(lowerMime) || /\.(mp4|mov|webm|mkv)$/.test(lowerName)) {
+    return { endpoint: "sendVideo", field: "video" };
+  }
+  return { endpoint: "sendDocument", field: "document" };
+}
+
+function extractTelegramFileId(result) {
+  if (!result) return null;
+  if (result.document?.file_id) return result.document.file_id;
+  if (result.video?.file_id) return result.video.file_id;
+  if (result.audio?.file_id) return result.audio.file_id;
+  if (result.voice?.file_id) return result.voice.file_id;
+  if (result.animation?.file_id) return result.animation.file_id;
+  if (Array.isArray(result.photo) && result.photo.length > 0) {
+    return result.photo[result.photo.length - 1]?.file_id || null;
+  }
+  return null;
+}
+
+async function telegramStoreChunkWithMeta(env, { blob, fileName, mimeType }) {
   const { botToken: token, chatId } = await getTelegramConfig(env);
   if (!token || !chatId) throw new Error("Telegram storage is not configured.");
+  const docBlob = blob instanceof Blob ? blob : new Blob([blob], { type: mimeType || "application/octet-stream" });
+  const primaryMethod = detectTelegramUploadMethod(fileName, mimeType || docBlob.type, docBlob.size);
+  const methods = primaryMethod.endpoint === "sendDocument" ? [primaryMethod] : [primaryMethod, { endpoint: "sendDocument", field: "document" }];
   let lastError;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const form = new FormData();
-      form.append("chat_id", chatId);
-      const docBlob = blob instanceof Blob ? blob : new Blob([blob], { type: mimeType || "application/octet-stream" });
-      form.append("document", docBlob, fileName);
-      const response = await fetch("https://api.telegram.org/bot" + encodeURIComponent(token) + "/sendDocument", { method: "POST", body: form });
-      const raw = await response.text();
-      let data = null; try { data = raw ? JSON.parse(raw) : null; } catch {}
-      const fileId = data?.result?.document?.file_id || data?.result?.video?.file_id || data?.result?.audio?.file_id || data?.result?.voice?.file_id || data?.result?.animation?.file_id;
-      if (response.ok && data?.ok && typeof fileId === "string" && fileId) return fileId;
-      const message = data?.description || "Telegram sendDocument failed (HTTP " + response.status + ").";
-      if (response.status < 500 && response.status !== 429) throw new Error(message);
-      lastError = new Error(message);
-    } catch (error) { lastError = error; if (attempt === 2) break; }
-    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+  for (const methodCfg of methods) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const form = new FormData();
+        form.append("chat_id", chatId);
+        form.append("caption", String(fileName || "").slice(0, 1000));
+        form.append(methodCfg.field, docBlob, fileName);
+        const response = await fetch("https://api.telegram.org/bot" + encodeURIComponent(token) + "/" + methodCfg.endpoint, { method: "POST", body: form });
+        const raw = await response.text();
+        let data = null; try { data = raw ? JSON.parse(raw) : null; } catch {}
+        const fileId = extractTelegramFileId(data?.result);
+        const messageId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
+        if (response.ok && data?.ok && typeof fileId === "string" && fileId) {
+          return { fileId, messageId, backedUpAt: now() };
+        }
+        const message = data?.description || `Telegram ${methodCfg.endpoint} failed (HTTP ${response.status}).`;
+        lastError = new Error(message);
+        if (response.status < 500 && response.status !== 429) break;
+      } catch (error) { lastError = error; if (attempt === 2) break; }
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
   }
   throw lastError || new Error("Telegram upload failed.");
+}
+
+async function telegramStoreChunk(env, { blob, fileName, mimeType }) {
+  const res = await telegramStoreChunkWithMeta(env, { blob, fileName, mimeType });
+  return res.fileId;
+}
+
+function rowTelegramFileId(row) {
+  if (typeof row?.telegramFileId === "string" && row.telegramFileId.trim()) return row.telegramFileId.trim();
+  if (Array.isArray(row?.telegramFileIds)) {
+    const first = row.telegramFileIds.find((x) => typeof x === "string" && x.trim());
+    if (first) return String(first).trim();
+  }
+  if (Array.isArray(row?.telegramParts)) {
+    const firstPart = row.telegramParts.find((p) => typeof p?.telegramFileId === "string" && p.telegramFileId.trim());
+    if (firstPart) return String(firstPart.telegramFileId).trim();
+  }
+  return null;
+}
+
+function computeBackupStatus(row) {
+  const hasDrive = Boolean(
+    extractGoogleDriveFileId(row) ||
+    (Array.isArray(row?.storageChunks) && row.storageChunks.some((c) => Boolean(c?.googleDriveFileId)))
+  );
+  const hasTg = Boolean(rowTelegramFileId(row));
+  if (hasTg) return "telegram_backed_up";
+  if (hasDrive) return "drive_only";
+  return "pending";
 }
 
 async function telegramChunkBytes(env, fileId, expectPdf = false) {
@@ -1320,74 +1745,101 @@ async function driveChunkBytes(env, fileId, expectPdf = false, driveId = null) {
   throw lastErr || new Error("Google Drive download failed.");
 }
 
-async function uploadBufferToDrive(env, { bytes, fileName, mimeType, deptId = "", grade = "", skipTelegram = false }) {
-  const sel = await selectDriveForUpload(env, bytes.byteLength);
-  if (sel.error || !sel.drive) throw new Error(sel.error || "Drive unavailable");
-  const driveCfg = sel.drive;
+async function uploadBufferToDrive(env, { bytes, fileName, mimeType, deptId = "", grade = "", skipTelegram = false, preferredDriveId = null }) {
+  const configs = await resolveDriveConfigs(env);
+  if (!configs.length) throw new Error("የGoogle Drive ማገናኛ አልተዋቀረም።");
   const tgCfg = await getTelegramConfig(env);
-  const shouldRelayTg = Boolean(!skipTelegram && tgCfg.autoRelayOnDriveUpload && tgCfg.botToken && tgCfg.chatId && bytes.byteLength <= TELEGRAM_MAX_FILE_BYTES);
-  // For files > 5 MiB, try binary resumable PUT first to stay well within Cloudflare Workers CPU/RAM budgets.
-  if (bytes.byteLength > 5 * 1024 * 1024) {
-    const sess = await callDriveScript(env, driveCfg, { action: "createUploadSession", fileName, mimeType, fileSize: bytes.byteLength, folderId: tgCfg.folderId || undefined, deptId, grade }).catch(() => null);
-    if (sess?.uploadUrl) {
-      const putRes = await fetch(sess.uploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength) }, body: bytes });
-      const data = await putRes.json().catch(() => null);
-      if (putRes.ok && (data?.id || data?.fileId)) {
-        const driveFileId = String(data.id || data.fileId);
-        let telegramFileId = null;
-        if (shouldRelayTg) {
-          const relay = await callDriveScript(env, driveCfg, { action: "relayToTelegram", fileId: driveFileId, botToken: tgCfg.botToken, chatId: tgCfg.chatId, fileName }).catch(() => null);
-          if (relay?.ok && relay.telegramFileId) telegramFileId = String(relay.telegramFileId);
+  const shouldRelayTg = Boolean(!skipTelegram && tgCfg.telegramBackupEnabled && tgCfg.botToken && tgCfg.chatId && bytes.byteLength <= TELEGRAM_MAX_FILE_BYTES);
+  const triedDriveIds = [];
+  let lastError = null;
+
+  for (let attempt = 0; attempt < configs.length; attempt++) {
+    const sel = await selectDriveForUpload(env, bytes.byteLength, attempt === 0 ? preferredDriveId : null, triedDriveIds);
+    if (sel.error || !sel.drive) break;
+    const driveCfg = sel.drive;
+    triedDriveIds.push(driveCfg.driveId);
+    const targetFolderId = driveCfg.folderId || tgCfg.folderId || undefined;
+
+    try {
+      if (bytes.byteLength > 5 * 1024 * 1024) {
+        const sess = await callDriveScript(env, driveCfg, { action: "createUploadSession", fileName, mimeType, fileSize: bytes.byteLength, folderId: targetFolderId, deptId, grade }).catch(() => null);
+        if (sess?.uploadUrl) {
+          const putRes = await fetch(sess.uploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength) }, body: bytes });
+          const data = await putRes.json().catch(() => null);
+          if (putRes.ok && (data?.id || data?.fileId)) {
+            const driveFileId = String(data.id || data.fileId);
+            let telegramFileId = null, telegramMessageId = null, telegramBackedUpAt = null;
+            if (shouldRelayTg) {
+              const relay = await callDriveScript(env, driveCfg, { action: "relayToTelegram", fileId: driveFileId, botToken: tgCfg.botToken, chatId: tgCfg.chatId, fileName, mimeType }).catch(() => null);
+              if (relay?.ok && relay.telegramFileId) {
+                telegramFileId = String(relay.telegramFileId);
+                telegramMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null;
+                telegramBackedUpAt = relay.telegramBackedUpAt ? sqlDateTime(relay.telegramBackedUpAt) || now() : now();
+              }
+            }
+            return { driveId: driveCfg.driveId, driveFileId, telegramFileId, telegramMessageId, telegramBackedUpAt };
+          }
         }
-        return { driveId: driveCfg.driveId, driveFileId, telegramFileId };
       }
-    }
-  }
-  if (bytes.byteLength <= TELEGRAM_MAX_FILE_BYTES) {
-    const uploadedDirect = await callDriveScript(env, driveCfg, {
-      action: "uploadBase64",
-      fileName,
-      mimeType,
-      folderId: tgCfg.folderId || undefined,
-      deptId,
-      grade,
-      botToken: shouldRelayTg ? tgCfg.botToken : undefined,
-      chatId: shouldRelayTg ? tgCfg.chatId : undefined,
-      autoRelayToTelegram: shouldRelayTg,
-      base64: base64FromBytes(bytes)
-    }).catch(() => null);
-    const fidDirect = uploadedDirect?.fileId || uploadedDirect?.id;
-    if (fidDirect) {
+      if (bytes.byteLength <= TELEGRAM_MAX_FILE_BYTES) {
+        const uploadedDirect = await callDriveScript(env, driveCfg, {
+          action: "uploadBase64",
+          fileName,
+          mimeType,
+          folderId: targetFolderId,
+          deptId,
+          grade,
+          botToken: shouldRelayTg ? tgCfg.botToken : undefined,
+          chatId: shouldRelayTg ? tgCfg.chatId : undefined,
+          autoRelayToTelegram: shouldRelayTg,
+          base64: base64FromBytes(bytes)
+        }).catch(() => null);
+        const fidDirect = uploadedDirect?.fileId || uploadedDirect?.id;
+        if (fidDirect) {
+          return {
+            driveId: driveCfg.driveId,
+            driveFileId: String(fidDirect),
+            telegramFileId: uploadedDirect?.telegramFileId ? String(uploadedDirect.telegramFileId) : null,
+            telegramMessageId: uploadedDirect?.telegramMessageId != null ? Number(uploadedDirect.telegramMessageId) : null,
+            telegramBackedUpAt: uploadedDirect?.telegramFileId ? (uploadedDirect.telegramBackedUpAt ? sqlDateTime(uploadedDirect.telegramBackedUpAt) || now() : now()) : null
+          };
+        }
+      }
+      const sess = await callDriveScript(env, driveCfg, { action: "createUploadSession", fileName, mimeType, fileSize: bytes.byteLength, folderId: targetFolderId, deptId, grade }).catch(() => null);
+      if (sess?.uploadUrl) {
+        const putRes = await fetch(sess.uploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength) }, body: bytes });
+        const data = await putRes.json().catch(() => null);
+        if (putRes.ok && (data?.id || data?.fileId)) {
+          return { driveId: driveCfg.driveId, driveFileId: String(data.id || data.fileId), telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null };
+        }
+      }
+      const uploaded = await callDriveScript(env, driveCfg, {
+        action: "uploadBase64",
+        fileName,
+        mimeType,
+        folderId: targetFolderId,
+        deptId,
+        grade,
+        botToken: shouldRelayTg ? tgCfg.botToken : undefined,
+        chatId: shouldRelayTg ? tgCfg.chatId : undefined,
+        autoRelayToTelegram: shouldRelayTg,
+        base64: base64FromBytes(bytes)
+      });
+      const fid = uploaded?.fileId || uploaded?.id;
+      if (!fid) throw new Error(uploaded?.error || "Drive upload failed");
       return {
         driveId: driveCfg.driveId,
-        driveFileId: String(fidDirect),
-        telegramFileId: uploadedDirect?.telegramFileId ? String(uploadedDirect.telegramFileId) : null
+        driveFileId: String(fid),
+        telegramFileId: uploaded?.telegramFileId ? String(uploaded.telegramFileId) : null,
+        telegramMessageId: uploaded?.telegramMessageId != null ? Number(uploaded.telegramMessageId) : null,
+        telegramBackedUpAt: uploaded?.telegramFileId ? (uploaded.telegramBackedUpAt ? sqlDateTime(uploaded.telegramBackedUpAt) || now() : now()) : null
       };
+    } catch (e) {
+      lastError = e;
+      await logHealthEvent(env, { stage: "GAS_DRIVE_UPLOAD", targetNode: driveCfg.driveId, message: `ችግሩ በ${driveCfg.label} (${driveCfg.driveId}) Upload ላይ ነው`, details: String(e?.message || e), statusCode: 502 });
     }
   }
-  const sess = await callDriveScript(env, driveCfg, { action: "createUploadSession", fileName, mimeType, fileSize: bytes.byteLength, folderId: tgCfg.folderId || undefined, deptId, grade }).catch(() => null);
-  if (sess?.uploadUrl) {
-    const putRes = await fetch(sess.uploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength) }, body: bytes });
-    const data = await putRes.json().catch(() => null);
-    if (putRes.ok && (data?.id || data?.fileId)) {
-      return { driveId: driveCfg.driveId, driveFileId: String(data.id || data.fileId), telegramFileId: null };
-    }
-  }
-  const uploaded = await callDriveScript(env, driveCfg, {
-    action: "uploadBase64",
-    fileName,
-    mimeType,
-    folderId: tgCfg.folderId || undefined,
-    deptId,
-    grade,
-    botToken: shouldRelayTg ? tgCfg.botToken : undefined,
-    chatId: shouldRelayTg ? tgCfg.chatId : undefined,
-    autoRelayToTelegram: shouldRelayTg,
-    base64: base64FromBytes(bytes)
-  });
-  const fid = uploaded?.fileId || uploaded?.id;
-  if (!fid) throw new Error(uploaded?.error || "Drive upload failed");
-  return { driveId: driveCfg.driveId, driveFileId: String(fid), telegramFileId: uploaded?.telegramFileId ? String(uploaded.telegramFileId) : null };
+  throw lastError || new Error("Drive upload failed across all configured Drive accounts.");
 }
 
 async function trashGoogleDriveFile(env, row) {
@@ -1400,101 +1852,22 @@ async function trashGoogleDriveFile(env, row) {
   }
 }
 
-async function mirrorDriveToTelegramChunked(env, uploadId, googleDriveFileId, driveId, fileName, mimeType) {
-  const tgCfg = await getTelegramConfig(env);
-  const token = tgCfg.botToken, chatId = tgCfg.chatId;
-  if (!token || !chatId || !tgCfg.autoRelayOnDriveUpload || !googleDriveFileId) return;
-  try {
-    await ensureSchema(env);
-    // Always inspect the already-Drive-stored original before attempting Telegram.
-    // Workers Free does not run FFmpeg/LibreOffice; never create misleading byte-split
-    // "parts" for documents or media because those fragments are not independently usable.
-    const stageRaw = await kvGet(env, "upload:" + uploadId);
-    const uploadStage = parsePayload(stageRaw);
-    const knownSize = Number(uploadStage?.fileSize || 0);
-    // The upload pipeline records the original byte length before Drive mirroring.
-    // Use it to avoid downloading oversized files into Workers Free memory.
-    const bytes = knownSize > TELEGRAM_MAX_FILE_BYTES
-      ? null
-      : await driveChunkBytes(env, googleDriveFileId, isPdfMimeOrName(fileName, mimeType), driveId);
-    const safe = preserveFileName(fileName);
-    if (knownSize > TELEGRAM_MAX_FILE_BYTES || (bytes && bytes.byteLength > TELEGRAM_MAX_FILE_BYTES)) {
-      const extension = String(fileName || "").split(".").pop().toLowerCase();
-      const image = /^(png|jpe?g|gif|webp|svg|bmp|tiff?)$/.test(extension) || String(mimeType || "").startsWith("image/");
-      const reason = image
-        ? "Image exceeds the 20 MiB Telegram policy limit; original retained in Google Drive only."
-        : "File exceeds the 20 MiB Telegram policy limit. Page/time-based splitting is unavailable on Workers Free; original retained in Google Drive only.";
-      const key = "upload:" + uploadId, raw = await kvGet(env, key);
-      const stage = parsePayload(raw);
-      if (stage) {
-        stage.storageMode = "gdrive_perm";
-        stage.telegramStatus = "skipped_size_limit";
-        stage.telegramStatusMessage = reason;
-        stage.telegramPartCount = 0;
-        stage.telegramParts = [];
-        stage.telegramFileIds = [];
-        await kvPut(env, key, JSON.stringify(stage), { expirationTtl: 86400 });
-      }
-      for (const table of ["resources", "materials", "reports"]) {
-        const rows = await all(env, table), row = rows.find((item) => item.uploadId === uploadId);
-        if (row) {
-          row.storageMode = "gdrive_perm";
-          row.telegramParts = [];
-          row.telegramFileIds = [];
-          row.telegramPermanent = false;
-          row.telegramStatus = "skipped_size_limit";
-          row.telegramStatusMessage = reason;
-          await put(env, table, row);
-        }
-      }
-      await logHealthEvent(env, { traceId: makeTraceId(), stage: "TELEGRAM_POLICY", targetNode: driveId || "Telegram", message: reason, details: "Original Google Drive upload is preserved; Telegram mirroring was intentionally skipped.", statusCode: 200 });
-      return;
-    }
-
-    // Use Apps Script relay only after confirming the original is within our 20 MiB policy.
-    const driveCfg = await getDriveConfigForId(env, driveId);
-    if (driveCfg) {
-      try {
-        const relay = await callDriveScript(env, driveCfg, { action: "relayToTelegram", fileId: googleDriveFileId, botToken: token, chatId, fileName });
-        if (relay?.ok && relay.telegramFileId) {
-          const partsList = [{ partIndex: 0, partLabel: safe, partFilename: safe, telegramFileId: relay.telegramFileId }];
-          await persistTelegramPartsOnStageAndRecords(env, uploadId, partsList);
-          return;
-        }
-      } catch {}
-    }
-
-    const tgId = await telegramStoreChunk(env, { blob: new Blob([bytes], { type: mimeType || "application/octet-stream" }), fileName: safe, mimeType });
-    await persistTelegramPartsOnStageAndRecords(env, uploadId, [{ partIndex: 0, partLabel: safe, partFilename: safe, telegramFileId: tgId }]);
-  } catch (error) {
-    // Telegram is secondary storage: retain the Drive original permanently if mirroring fails.
-    const key = "upload:" + uploadId, stage = parsePayload(await kvGet(env, key));
-    if (stage) {
-      stage.storageMode = "gdrive_perm";
-      stage.telegramStatus = "failed_drive_preserved";
-      await kvPut(env, key, JSON.stringify(stage), { expirationTtl: 86400 });
-    }
-    for (const table of ["resources", "materials", "reports"]) {
-      const rows = await all(env, table), row = rows.find((item) => item.uploadId === uploadId);
-      if (row) {
-        row.storageMode = "gdrive_perm";
-        row.telegramStatus = "failed_drive_preserved";
-        await put(env, table, row);
-      }
-    }
-    await logHealthEvent(env, { traceId: makeTraceId(), stage: "TELEGRAM_API", targetNode: driveId || "Telegram", message: "Drive -> Telegram relay failed; original remains permanently in Google Drive", details: String(error?.message || error), statusCode: 502 });
-  }
-}
-
-async function persistTelegramPartsOnStageAndRecords(env, uploadId, partsList) {
+async function persistTelegramPartsOnStageAndRecords(env, uploadId, partsList, meta = {}) {
   const tgIds = partsList.map((p) => p.telegramFileId || null);
+  const primaryTgId = tgIds.find(Boolean) || meta.telegramFileId || null;
   const tgPermanent = partsList.length > 0 && partsList.every((p) => Boolean(p?.telegramFileId));
+  const msgId = meta.telegramMessageId != null ? Number(meta.telegramMessageId) : null;
+  const backedAt = meta.telegramBackedUpAt || (primaryTgId ? now() : null);
   const key = "upload:" + uploadId, raw = await kvGet(env, key);
   let stage = parsePayload(raw);
   if (stage) {
     stage.telegramParts = partsList;
     stage.telegramPartCount = partsList.length;
     stage.telegramFileIds = tgIds;
+    if (primaryTgId) stage.telegramFileId = primaryTgId;
+    if (msgId != null) stage.telegramMessageId = msgId;
+    if (backedAt) stage.telegramBackedUpAt = backedAt;
+    stage.backupStatus = meta.backupStatus || computeBackupStatus(stage);
     await kvPut(env, key, JSON.stringify(stage), { expirationTtl: 86400 });
   }
   for (const table of ["resources", "materials", "reports"]) {
@@ -1503,15 +1876,19 @@ async function persistTelegramPartsOnStageAndRecords(env, uploadId, partsList) {
       row.telegramParts = partsList;
       row.telegramFileIds = tgIds;
       row.telegramPermanent = tgPermanent;
+      if (primaryTgId) row.telegramFileId = primaryTgId;
+      if (msgId != null) row.telegramMessageId = msgId;
+      if (backedAt) row.telegramBackedUpAt = backedAt;
+      row.backupStatus = meta.backupStatus || computeBackupStatus(row);
       await put(env, table, row);
     }
   }
 }
 
-// Re-hydrate from Telegram back to Drive when 3-week temp file expires on Drive
 async function rehydrateTelegramToDrive(env, target, entityTable, filename, contentType) {
   const tgParts = Array.isArray(target.telegramParts) ? target.telegramParts : [];
-  const tgIds = tgParts.length > 0 ? tgParts.map((p) => p.telegramFileId).filter(Boolean) : (Array.isArray(target.telegramFileIds) ? target.telegramFileIds.filter(Boolean) : []);
+  let tgIds = tgParts.length > 0 ? tgParts.map((p) => p.telegramFileId).filter(Boolean) : (Array.isArray(target.telegramFileIds) ? target.telegramFileIds.filter(Boolean) : []);
+  if (!tgIds.length && target.telegramFileId) tgIds = [String(target.telegramFileId)];
   if (!tgIds.length) return null;
   const buffers = [];
   for (const fid of tgIds) {
@@ -1522,20 +1899,23 @@ async function rehydrateTelegramToDrive(env, target, entityTable, filename, cont
   let offset = 0;
   for (const b of buffers) { combined.set(b, offset); offset += b.byteLength; }
 
-  const reuploaded = await uploadBufferToDrive(env, {
-    bytes: combined,
-    fileName: filename,
-    mimeType: contentType,
-    deptId: target.department || "",
-    grade: target.targetGrade ? String(target.targetGrade) : ""
-  });
-  if (entityTable && target.id != null) {
-    target.driveId = reuploaded.driveId;
-    target.googleDriveFileIds = [reuploaded.driveFileId];
-    target.storageChunks = [{ chunkIndex: 0, byteLength: totalLen, driveId: reuploaded.driveId, googleDriveFileId: reuploaded.driveFileId, telegramFileId: tgIds[0] || null }];
-    target.expiresAt = Date.now() + FILE_TTL_MS;
-    await put(env, entityTable, target);
-  }
+  try {
+    const reuploaded = await uploadBufferToDrive(env, {
+      bytes: combined,
+      fileName: filename,
+      mimeType: contentType,
+      deptId: target.department || "",
+      grade: target.targetGrade ? String(target.targetGrade) : "",
+      skipTelegram: true
+    });
+    if (entityTable && target.id != null) {
+      target.driveId = reuploaded.driveId;
+      target.googleDriveFileIds = [reuploaded.driveFileId];
+      target.storageChunks = [{ chunkIndex: 0, byteLength: totalLen, driveId: reuploaded.driveId, googleDriveFileId: reuploaded.driveFileId, telegramFileId: tgIds[0] || null }];
+      target.expiresAt = Date.now() + FILE_TTL_MS;
+      await put(env, entityTable, target);
+    }
+  } catch {}
   return combined;
 }
 
@@ -1681,12 +2061,12 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
     let off = 0; for (const p of parts) { combined.set(p, off); off += p.byteLength; }
     return bytesRangeResponse(request, combined, contentType, disposition(type, filename));
   } catch (error) {
+    // Auto Re-hydrate / serve from permanent Telegram Vault whenever Drive fails or expires!
+    try {
+      const rehydrated = await rehydrateTelegramToDrive(env, target, entityTable, filename, contentType);
+      if (rehydrated) return bytesRangeResponse(request, rehydrated, contentType, disposition(type, filename));
+    } catch {}
     if (error instanceof DriveFileDeletedError) {
-      // Auto Re-hydrate from permanent Telegram storage if available!
-      try {
-        const rehydrated = await rehydrateTelegramToDrive(env, target, entityTable, filename, contentType);
-        if (rehydrated) return bytesRangeResponse(request, rehydrated, contentType, disposition(type, filename));
-      } catch {}
       if (entityTable && target?.id != null) await remove(env, entityTable, target.id);
       return err("ፋይሉ ከGoogle Drive ስለተሰረዘ ከስርዓቱም ተሰርዟል።", 404);
     }
@@ -1695,9 +2075,23 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
 }
 
 function publicFileRecord(row, kind) {
-  const { storageChunks, telegramFileIds, googleDriveFileIds, googleDriveFileId, telegramParts, ...safe } = row;
+  const { storageChunks, telegramFileIds, telegramFileId, googleDriveFileIds, googleDriveFileId, telegramParts, ...safe } = row;
   const download = `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}`;
-  if (kind === "report") return { ...safe, pdfUrl: row.pdfName ? download : null };
+  const hasDrive = Boolean(
+    extractGoogleDriveFileId(row) ||
+    (Array.isArray(storageChunks) && storageChunks.some((c) => Boolean(c?.googleDriveFileId)))
+  );
+  const resolvedTgId = rowTelegramFileId(row);
+  const hasTelegram = Boolean(resolvedTgId);
+  const backupMeta = {
+    driveBackedUp: hasDrive,
+    telegramBackedUp: hasTelegram,
+    telegramMessageId: row.telegramMessageId != null ? Number(row.telegramMessageId) : null,
+    telegramBackedUpAt: row.telegramBackedUpAt || null,
+    backupStatus: computeBackupStatus(row),
+    restoreUrl: hasTelegram ? `/api/files/telegram-restore?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}` : null
+  };
+  if (kind === "report") return { ...safe, ...backupMeta, pdfUrl: row.pdfName ? download : null };
   const safeTelegramParts = Array.isArray(telegramParts) && telegramParts.length > 0
     ? telegramParts.slice().sort((a, b) => Number(a.partIndex) - Number(b.partIndex)).map((p) => ({
         partIndex: Number(p.partIndex),
@@ -1707,7 +2101,7 @@ function publicFileRecord(row, kind) {
         downloadUrl: `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}&tgPart=${encodeURIComponent(p.partIndex)}`
       }))
     : undefined;
-  return { ...safe, fileUrl: download, ...(safeTelegramParts ? { telegramParts: safeTelegramParts } : {}) };
+  return { ...safe, ...backupMeta, fileUrl: download, ...(safeTelegramParts ? { telegramParts: safeTelegramParts } : {}) };
 }
 
 async function createStoredFile(env, body, actor) {
@@ -1717,7 +2111,7 @@ async function createStoredFile(env, body, actor) {
     const name = safeName(body.originalFileName || "");
     if (!name || !drive) return null;
     const mime = body.mimeType || mimeFor(name);
-    return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: [{ chunkIndex: 0, byteLength: 0, telegramFileId: null, googleDriveFileId: drive }], telegramParts: [], uploadId: null, driveId: body.driveId || "D1", storageMode: body.storageMode || "dual" };
+    return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: [{ chunkIndex: 0, byteLength: 0, telegramFileId: null, googleDriveFileId: drive }], telegramParts: [], telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null, backupStatus: "drive_only", uploadId: null, driveId: body.driveId || "D1", storageMode: body.storageMode || "dual" };
   }
   const raw = await kvGet(env, "upload:" + uploadId);
   const stage = parsePayload(raw);
@@ -1733,7 +2127,21 @@ async function createStoredFile(env, body, actor) {
     if (loaded.length >= telegramParts.length) telegramParts = loaded.sort((a, b) => a.partIndex - b.partIndex);
   }
   const name = preserveFileName(stage.originalName), mime = stage.mimeType || mimeFor(name);
-  return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: stage.chunks, telegramParts, uploadId, driveId: stage.driveId || "D1", storageMode: stage.storageMode || body.storageMode || "dual" };
+  const primaryTgId = stage.telegramFileId || telegramParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
+  return {
+    fileUrl: "",
+    fileName: name,
+    resourceType: resourceType(name, mime, body.resourceType || body.fileType),
+    storageChunks: stage.chunks,
+    telegramParts,
+    telegramFileId: primaryTgId,
+    telegramMessageId: stage.telegramMessageId ?? null,
+    telegramBackedUpAt: stage.telegramBackedUpAt ?? (primaryTgId ? now() : null),
+    backupStatus: computeBackupStatus({ ...stage, telegramFileId: primaryTgId }),
+    uploadId,
+    driveId: stage.driveId || "D1",
+    storageMode: stage.storageMode || body.storageMode || "dual"
+  };
 }
 
 // ---------------- Upload Core Endpoints ----------------
@@ -1868,10 +2276,14 @@ async function uploadChunkCore(env, actor, body) {
       mimeType,
       deptId: body.deptId || actor.department || "",
       grade: body.grade || "",
-      skipTelegram: body.storageMode === "gdrive_temp" || Boolean(body.skipTelegram)
+      skipTelegram: body.storageMode === "gdrive_temp" || Boolean(body.skipTelegram),
+      preferredDriveId: driveId
     });
     googleDriveFileId = uploaded.driveFileId; driveId = uploaded.driveId;
     const tgId = uploaded.telegramFileId || null;
+    const tgMsgId = uploaded.telegramMessageId ?? null;
+    const tgBackedAt = uploaded.telegramBackedUpAt ?? (tgId ? now() : null);
+    const backupStatus = computeBackupStatus({ googleDriveFileIds: [googleDriveFileId], telegramFileId: tgId });
     const chunkRecord = { chunkIndex: 0, byteLength: fileSize, uploadedToDrive: true, driveId, telegramFileId: tgId, googleDriveFileId };
     await kvPut(env, `${stageKey}:chunk:0`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
     await kvPut(env, stageKey, JSON.stringify({
@@ -1883,14 +2295,18 @@ async function uploadChunkCore(env, actor, body) {
       totalChunks: 1,
       driveId,
       googleDriveFileId,
+      telegramFileId: tgId,
+      telegramMessageId: tgMsgId,
+      telegramBackedUpAt: tgBackedAt,
       telegramFileIds: tgId ? [tgId] : [],
       telegramParts: tgId ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: tgId }] : [],
       telegramPartCount: tgId ? 1 : 0,
       telegramStatus: tgId ? "sent" : undefined,
+      backupStatus,
       chunks: [chunkRecord],
       createdAt: Date.now()
     }), { expirationTtl: 86400 });
-    return json({ ok: true, chunkIndex: 0, fileId: googleDriveFileId, googleDriveFileId, driveId, telegramFileId: tgId });
+    return json({ ok: true, chunkIndex: 0, fileId: googleDriveFileId, googleDriveFileId, driveId, telegramFileId: tgId, telegramMessageId: tgMsgId, backupStatus });
   }
 
   let driveUploadUrl = stage?.driveUploadUrl || null;
@@ -1928,17 +2344,29 @@ async function finalizeUpload(env, actor, uploadId, body, ctx) {
   const driveFileId = stage.googleDriveFileId || null;
   if (!driveFileId) return err("ሁሉም የፋይል ክፍሎች ወደ Google Drive ገና አልተጫኑም።", 409);
 
-  const existingTgId = Array.isArray(stage.telegramFileIds) && stage.telegramFileIds[0] ? stage.telegramFileIds[0] : null;
+  const existingTgId = stage.telegramFileId || (Array.isArray(stage.telegramFileIds) && stage.telegramFileIds[0] ? stage.telegramFileIds[0] : null);
   stage.chunks = [{ chunkIndex: 0, byteLength: stage.fileSize, driveId, googleDriveFileId: driveFileId, telegramFileId: existingTgId }];
   stage.storageMode = String(body?.storageMode || stage.storageMode || "dual");
   stage.telegramSegmented = Boolean(body?.skipTelegram) || Boolean(stage.telegramSegmented);
   stage.finalized = true;
   stage.finalizedAt = Date.now();
+  stage.backupStatus = computeBackupStatus(stage);
   await kvPut(env, key, JSON.stringify(stage), { expirationTtl: 86400 });
 
   // Do not relay from this invocation. The browser calls /api/files/relay
   // after Drive upload/finalization, isolating Telegram from Drive subrequests.
-  return json({ uploadId: stage.uploadId, originalFileName: stage.originalName, mimeType: stage.mimeType, fileSize: stage.fileSize, totalChunks: stage.totalChunks, driveId, googleDriveFileId: driveFileId, telegramFileId: existingTgId });
+  return json({
+    uploadId: stage.uploadId,
+    originalFileName: stage.originalName,
+    mimeType: stage.mimeType,
+    fileSize: stage.fileSize,
+    totalChunks: stage.totalChunks,
+    driveId,
+    googleDriveFileId: driveFileId,
+    telegramFileId: existingTgId,
+    telegramMessageId: stage.telegramMessageId ?? null,
+    backupStatus: stage.backupStatus
+  });
 }
 
 // ---------------- Finance Double-Entry Handlers ----------------
@@ -2281,6 +2709,10 @@ async function handler(request, env, ctx) {
   }
   if (method === "GET" && path === "/sitemap.xml") {
     return new Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://senbet.1surapro25.workers.dev/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>', { headers: { "content-type": "application/xml; charset=utf-8" } });
+  }
+
+  if (path.startsWith("/api/")) {
+    await hydrateDynamicInfraCache(env);
   }
 
   // Lightweight read-only migration status: do not run schema setup or KV migration here.
@@ -2627,63 +3059,490 @@ async function handler(request, env, ctx) {
     return json({ settings: next });
   }
 
-  // Supreme Head Diagnostics & Fault Localization
-  if (path === "/api/admin/diagnostics" && (method === "GET" || method === "POST")) {
-    if (actor.role !== "head") return err("የስርዓት ጤና መመርመሪያን ለማየት የዋና ሀላፊ ፈቃድ ያስፈልጋል።", 403);
-    const runProbe = method === "POST" || url.searchParams.get("probe") === "1";
-    const shardList = parseTiDbShardsOptional(env);
+  // ---------------- Multi-TiDB (up to 50 Shards / 250 GiB) & Multi-Drive (D1..Dn) Infrastructure Pool ----------------
+  const collectInfrastructureSnapshot = async (runProbe = false) => {
+    const allShards = getAllConfiguredTiDbShards(env);
+    const kvShardMeta = parsePayload(await rawKvGet(env, "meta:tidb_shard_status")) || {};
+    let regRowsMap = new Map();
+    if (hasTiDbConfig(env) && !runProbe) {
+      try {
+        const regRows = await sql(env, "SELECT * FROM senbet_shard_registry");
+        regRowsMap = new Map(regRows.map((r) => [String(r.shard_id), r]));
+      } catch {}
+    }
+
     const shardResults = [];
-    for (const s of shardList) {
-      let status = "ACTIVE", usedBytes = 0, errorMsg = null, latencyMs = 0;
-      if (runProbe) {
+    for (const s of allShards) {
+      const reg = regRowsMap.get(s.shardId);
+      const cached = kvShardMeta[s.shardId] || {};
+      let status = s.enabled === false ? "DISABLED" : (reg?.status || cached.status || "ACTIVE");
+      let usedBytes = Number(reg?.used_bytes ?? cached.usedBytes ?? 0);
+      let errorMsg = reg?.last_error ?? cached.lastError ?? null;
+      let latencyMs = Number(cached.latencyMs || 0);
+      let lastCheckedAt = reg?.last_checked_at ?? cached.lastCheckedAt ?? null;
+      const maxBytes = Number(reg?.max_bytes || s.maxBytes || SHARD_SOFT_CAP_BYTES);
+
+      if (runProbe && s.enabled !== false) {
         const t0 = Date.now();
         try {
           const rows = await execShardSql(s, "SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?", [s.database]);
           latencyMs = Date.now() - t0;
           usedBytes = Number(rows[0]?.used_bytes || 0);
-          status = usedBytes >= SHARD_SOFT_CAP_BYTES ? "FULL" : "ACTIVE";
-          await sql(env, "UPDATE senbet_shard_registry SET used_bytes=?, status=?, last_checked_at=?, last_error=NULL WHERE shard_id=?", [usedBytes, status, now(), s.shardId]).catch(() => {});
+          status = usedBytes >= maxBytes ? "FULL" : "ACTIVE";
+          errorMsg = null;
+          lastCheckedAt = now();
+          if (hasTiDbConfig(env)) {
+            await sql(env, "INSERT INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status, last_checked_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE used_bytes=VALUES(used_bytes), max_bytes=VALUES(max_bytes), status=VALUES(status), last_checked_at=VALUES(last_checked_at), last_error=NULL", [
+              s.shardId, s.orgIndex, s.starterIndex, usedBytes, maxBytes, status, lastCheckedAt
+            ]).catch(() => {});
+          }
         } catch (e) {
           latencyMs = Date.now() - t0;
           status = "ERROR";
           errorMsg = String(e?.message || e);
-          await sql(env, "UPDATE senbet_shard_registry SET status='ERROR', last_checked_at=?, last_error=? WHERE shard_id=?", [now(), errorMsg, s.shardId]).catch(() => {});
+          lastCheckedAt = now();
+          if (hasTiDbConfig(env)) {
+            await sql(env, "UPDATE senbet_shard_registry SET status='ERROR', last_checked_at=?, last_error=? WHERE shard_id=?", [lastCheckedAt, errorMsg, s.shardId]).catch(() => {});
+          }
           await logHealthEvent(env, { traceId, stage: "TIDB_SHARD_EXEC", targetNode: s.shardId, message: `ችግሩ በ${s.shardId} TiDB instance ላይ ነው`, details: errorMsg, statusCode: 502 });
         }
-      } else {
-        const reg = await sql(env, "SELECT * FROM senbet_shard_registry WHERE shard_id = ? LIMIT 1", [s.shardId]);
-        usedBytes = Number(reg[0]?.used_bytes || 0);
-        status = reg[0]?.status || "ACTIVE";
-        errorMsg = reg[0]?.last_error || null;
+        kvShardMeta[s.shardId] = { usedBytes, status, latencyMs, lastCheckedAt, lastError: errorMsg };
       }
-      shardResults.push({ shardId: s.shardId, orgIndex: s.orgIndex, starterIndex: s.starterIndex, database: s.database, usedBytes, maxBytes: SHARD_SOFT_CAP_BYTES, status, latencyMs, error: errorMsg });
+
+      shardResults.push({
+        shardId: s.shardId,
+        orgIndex: s.orgIndex,
+        starterIndex: s.starterIndex,
+        host: s.host,
+        username: s.username,
+        database: s.database,
+        usedBytes,
+        maxBytes,
+        physicalCapacityBytes: 5 * 1024 * 1024 * 1024,
+        enabled: s.enabled !== false,
+        source: s.source || "admin",
+        passwordConfigured: Boolean(s.password),
+        passwordMask: maskSecret(s.password),
+        status,
+        latencyMs,
+        lastCheckedAt,
+        error: errorMsg
+      });
+    }
+    if (runProbe) {
+      await rawKvPut(env, "meta:tidb_shard_status", JSON.stringify(kvShardMeta)).catch(() => {});
     }
 
-    const driveConfigs = await resolveDriveConfigs(env);
+    const driveEntries = await getAllDriveAccountEntries(env);
+    const quotaMap = await getDriveQuotaMap(env);
+    const nowMs = Date.now();
     const driveResults = [];
-    for (const d of driveConfigs) {
-      let status = "ACTIVE", limitBytes = 16106127360, usageBytes = 0, availableBytes = 15843983360, mailRemainingQuota = 100, errorMsg = null;
-      if (runProbe) {
+    for (const d of driveEntries) {
+      const q = quotaMap[d.driveId];
+      let status = d.enabled === false ? "DISABLED" : (q?.status || "ACTIVE");
+      let limitBytes = Number(q?.limitBytes || 16106127360);
+      let usageBytes = Number(q?.usageBytes || 0);
+      let availableBytes = Number(q?.availableBytes ?? 15843983360);
+      let pendingReservedBytes = q && q.pendingReservedUntil > nowMs ? Number(q.pendingReservedBytes || 0) : 0;
+      let pendingReservedUntil = Number(q?.pendingReservedUntil || 0);
+      let mailRemainingQuota = Number(q?.mailRemainingQuota ?? 100);
+      let errorMsg = q?.error || null;
+
+      if (runProbe && d.enabled !== false) {
         try {
-          const q = await refreshDriveQuota(env, d);
-          limitBytes = q.limitBytes; usageBytes = q.usageBytes; availableBytes = q.availableBytes; mailRemainingQuota = q.mailRemainingQuota;
-          if (availableBytes < 100 * 1024 * 1024) status = "LOW_SPACE";
+          const fresh = await refreshDriveQuota(env, d);
+          limitBytes = fresh.limitBytes;
+          usageBytes = fresh.usageBytes;
+          availableBytes = fresh.availableBytes;
+          mailRemainingQuota = fresh.mailRemainingQuota;
+          status = fresh.status;
+          pendingReservedBytes = 0;
+          pendingReservedUntil = 0;
+          errorMsg = null;
         } catch (e) {
           status = "ERROR";
           errorMsg = String(e?.message || e);
+          await saveDriveQuotaRecord(env, d.driveId, { status: "ERROR", error: errorMsg }).catch(() => {});
           await logHealthEvent(env, { traceId, stage: "GAS_DRIVE_QUOTA", targetNode: d.driveId, message: `ችግሩ በ${d.label} (${d.driveId}) ላይ ነው`, details: errorMsg, statusCode: 502 });
         }
-      } else if (hasTiDbConfig(env)) {
-        const reg = await sql(env, "SELECT * FROM senbet_drive_accounts WHERE drive_id = ? LIMIT 1", [d.driveId]);
-        if (reg[0]) {
-          limitBytes = Number(reg[0].limit_bytes); usageBytes = Number(reg[0].usage_bytes); availableBytes = Number(reg[0].available_bytes);
-          mailRemainingQuota = Number(reg[0].mail_remaining_quota); status = reg[0].status;
-        }
       }
-      driveResults.push({ driveId: d.driveId, label: d.label, limitBytes, usageBytes, availableBytes, mailRemainingQuota, status, error: errorMsg });
+
+      driveResults.push({
+        driveId: d.driveId,
+        label: d.label,
+        scriptUrl: d.scriptUrl,
+        folderId: d.folderId || "",
+        enabled: d.enabled !== false,
+        source: d.source || "admin",
+        hmacSecretConfigured: Boolean(d.hasOwnHmacSecret || d.hmacSecret),
+        hmacSecretMask: d.hasOwnHmacSecret ? maskSecret(d.hmacSecret) : "",
+        limitBytes,
+        usageBytes,
+        availableBytes,
+        pendingReservedBytes,
+        pendingReservedUntil,
+        mailRemainingQuota,
+        status,
+        updatedAt: d.updatedAt || null,
+        error: errorMsg
+      });
     }
 
-    const [tgCfg, otpCfg] = await Promise.all([getTelegramConfig(env), getOtpEmailConfig(env)]);
+    const enabledShards = shardResults.filter((s) => s.enabled);
+    const activeWriteShard = enabledShards.find((s) => s.status === "ACTIVE" && s.usedBytes < s.maxBytes) || enabledShards[0] || null;
+    const enabledDrives = driveResults.filter((d) => d.enabled);
+    const activeWriteDrive = enabledDrives.find((d) => d.status !== "ERROR" && Math.max(0, d.availableBytes - d.pendingReservedBytes) > 50 * 1024 * 1024) || enabledDrives[0] || null;
+
+    const pool = {
+      tidb: {
+        configuredCount: shardResults.length,
+        activeCount: enabledShards.length,
+        maxShards: 50,
+        physicalCapacityBytes: enabledShards.length * 5 * 1024 * 1024 * 1024,
+        maxPossibleBytes: 50 * 5 * 1024 * 1024 * 1024,
+        softCapTotalBytes: enabledShards.reduce((sum, s) => sum + s.maxBytes, 0),
+        totalUsedBytes: enabledShards.reduce((sum, s) => sum + s.usedBytes, 0),
+        activeWriteShardId: activeWriteShard?.shardId || null
+      },
+      drive: {
+        configuredCount: driveResults.length,
+        activeCount: enabledDrives.length,
+        totalLimitBytes: enabledDrives.reduce((sum, d) => sum + d.limitBytes, 0),
+        totalUsageBytes: enabledDrives.reduce((sum, d) => sum + d.usageBytes, 0),
+        totalAvailableBytes: enabledDrives.reduce((sum, d) => sum + Math.max(0, d.availableBytes - d.pendingReservedBytes), 0),
+        totalMailRemainingQuota: enabledDrives.reduce((sum, d) => sum + d.mailRemainingQuota, 0),
+        activeWriteDriveId: activeWriteDrive?.driveId || null
+      }
+    };
+    return { shards: shardResults, drives: driveResults, pool };
+  };
+
+  if (path === "/api/admin/infrastructure" && method === "GET") {
+    if (actor.role !== "head") return err("የመሠረተ ልማት አስተዳደር ለዋና ሀላፊ ብቻ ነው።", 403);
+    const runProbe = url.searchParams.get("probe") === "1";
+    const snap = await collectInfrastructureSnapshot(runProbe);
+    return json({ ...snap, checkedAt: now() });
+  }
+
+  if (path === "/api/admin/tidb-shards/test" && method === "POST") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const slot = normalizeShardSlot(body);
+    let password = typeof body.password === "string" ? body.password : "";
+    if (!password) {
+      const existing = getAllConfiguredTiDbShards(env).find((s) => s.shardId === slot.shardId);
+      password = existing?.password || "";
+    }
+    if (!isValidTiDbHost(slot.host)) {
+      return err("ትክክለኛ የTiDB Cloud Hostname ያስገቡ (ለምሳሌ gateway01.us-west-2.prod.aws.tidbcloud.com)።", 400);
+    }
+    if (!slot.username || !password || !slot.database) {
+      return err("Username፣ Password እና Database Name መሙላት አለባቸው።", 400);
+    }
+    const t0 = Date.now();
+    try {
+      const testCfg = { ...slot, password };
+      const rows = await execShardSql(testCfg, "SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?", [slot.database]);
+      const latencyMs = Date.now() - t0;
+      const usedBytes = Number(rows[0]?.used_bytes || 0);
+      return json({ ok: true, shardId: slot.shardId, usedBytes, maxBytes: slot.maxBytes, status: usedBytes >= slot.maxBytes ? "FULL" : "ACTIVE", latencyMs });
+    } catch (e) {
+      return err(`የTiDB ግንኙነት (${slot.shardId}) አልተሳካም: ${String(e?.message || e)}`, 502);
+    }
+  }
+
+  if (path === "/api/admin/tidb-shards/rebalance" && method === "POST") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    let reclaimedRecords = 0;
+    if (body.reclaim !== false) {
+      try { reclaimedRecords = await cleanupExpiredFiles(env); } catch {}
+    }
+    const snap = await collectInfrastructureSnapshot(true);
+    await recordAuditLog(env, actor, "TIDB_SHARDS_REBALANCE", "tidb_pool", `${snap.shards.length}_shards`, `Refreshed ${snap.shards.length} shards; reclaimed ${reclaimedRecords} expired items; write target=${snap.pool.tidb.activeWriteShardId || "none"}`, traceId);
+    return json({ ok: true, reclaimedRecords, ...snap, checkedAt: now() });
+  }
+
+  if (path === "/api/admin/tidb-shards" && method === "POST") {
+    if (actor.role !== "head") return err("የTiDB Shard ማከል ወይም መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const existingAll = getAllConfiguredTiDbShards(env);
+    const slot = normalizeShardSlot(body);
+    const existingShard = existingAll.find((s) => s.shardId === slot.shardId);
+    const password = (typeof body.password === "string" && body.password.trim()) ? body.password.trim() : (existingShard?.password || "");
+
+    if (!Number.isInteger(slot.orgIndex) || slot.orgIndex < 1 || slot.orgIndex > 10 || !Number.isInteger(slot.starterIndex) || slot.starterIndex < 1 || slot.starterIndex > 5) {
+      return err("Org ቁጥር (1-10) እና Starter ቁጥር (1-5) ትክክል አይደሉም።", 400);
+    }
+    if (!isValidTiDbHost(slot.host)) {
+      return err("ትክክለኛ የTiDB Cloud Hostname ያስገቡ (ለምሳሌ gateway01.us-west-2.prod.aws.tidbcloud.com)።", 400);
+    }
+    if (!slot.username || !password || !slot.database) {
+      return err("Username፣ Password እና Database Name መሙላት አለባቸው።", 400);
+    }
+    if (!existingShard && existingAll.length >= 50) {
+      return err("ከፍተኛው ገደብ 50 TiDB Shards (250 GiB) ደርሷል።", 400);
+    }
+
+    const newShard = {
+      ...slot,
+      password,
+      source: "admin",
+      updatedAt: now(),
+      updatedBy: actor.fullName
+    };
+
+    // Test connectivity first before persisting
+    const t0 = Date.now();
+    let usedBytes = 0;
+    let latencyMs = 0;
+    try {
+      const rows = await execShardSql(newShard, "SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?", [newShard.database]);
+      latencyMs = Date.now() - t0;
+      usedBytes = Number(rows[0]?.used_bytes || 0);
+    } catch (e) {
+      return err(`ከ${newShard.shardId} ጋር መገናኘት አልተቻለም: ${String(e?.message || e)}`, 502);
+    }
+
+    // Initialize required tables on the newly saved shard
+    try {
+      if (newShard.shardId === "org01_s1" || existingAll.length === 0) {
+        for (const stmt of DDL) await execShardSql(newShard, stmt);
+        for (const tbl of ["senbet_resources", "senbet_materials", "senbet_reports"]) {
+          for (const colDef of BACKUP_COLUMN_MIGRATIONS) {
+            await execShardSql(newShard, `ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
+          }
+        }
+      } else {
+        await initDataShardSchema(newShard);
+      }
+    } catch (e) {
+      return err(`የ${newShard.shardId} ሰንጠረዦችን ማዘጋጀት አልተቻለም: ${String(e?.message || e)}`, 502);
+    }
+
+    const rawSaved = parsePayload(await rawKvGet(env, "meta:tidb_shards"));
+    const nextAdminList = Array.isArray(rawSaved) ? rawSaved.filter((s) => normalizeShardSlot(s).shardId !== newShard.shardId) : [];
+    nextAdminList.push(newShard);
+    await rawKvPut(env, "meta:tidb_shards", JSON.stringify(sortShards(nextAdminList)));
+
+    const kvShardMeta = parsePayload(await rawKvGet(env, "meta:tidb_shard_status")) || {};
+    const status = newShard.enabled === false ? "DISABLED" : (usedBytes >= newShard.maxBytes ? "FULL" : "ACTIVE");
+    kvShardMeta[newShard.shardId] = { usedBytes, status, latencyMs, lastCheckedAt: now(), lastError: null };
+    await rawKvPut(env, "meta:tidb_shard_status", JSON.stringify(kvShardMeta));
+
+    invalidateInfraCache(env);
+    await hydrateDynamicInfraCache(env, true);
+    if (hasTiDbConfig(env)) {
+      await ensureBootstrapped(env).catch(() => {});
+      await ensureFinanceSeed(env).catch(() => {});
+      await sql(env, "INSERT INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status, last_checked_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE used_bytes=VALUES(used_bytes), max_bytes=VALUES(max_bytes), status=VALUES(status), last_checked_at=VALUES(last_checked_at), last_error=NULL", [
+        newShard.shardId, newShard.orgIndex, newShard.starterIndex, usedBytes, newShard.maxBytes, status, now()
+      ]).catch(() => {});
+    }
+
+    await recordAuditLog(env, actor, "TIDB_SHARD_SAVE", "tidb_shard", newShard.shardId, `Saved ${newShard.shardId} (${newShard.database})`, traceId);
+    const snap = await collectInfrastructureSnapshot(false);
+    return json({ ok: true, shardId: newShard.shardId, latencyMs, ...snap }, 201);
+  }
+
+  const shardDelMatch = path.match(/^\/api\/admin\/tidb-shards\/(org\d{2}_s[1-5])$/i);
+  if (shardDelMatch && method === "DELETE") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const shardId = shardDelMatch[1].toLowerCase();
+    const rawSaved = parsePayload(await rawKvGet(env, "meta:tidb_shards"));
+    const nextAdminList = Array.isArray(rawSaved) ? rawSaved.filter((s) => normalizeShardSlot(s).shardId.toLowerCase() !== shardId) : [];
+    await rawKvPut(env, "meta:tidb_shards", JSON.stringify(nextAdminList));
+    const kvShardMeta = parsePayload(await rawKvGet(env, "meta:tidb_shard_status")) || {};
+    delete kvShardMeta[shardId];
+    await rawKvPut(env, "meta:tidb_shard_status", JSON.stringify(kvShardMeta));
+
+    invalidateInfraCache(env);
+    await hydrateDynamicInfraCache(env, true);
+    if (hasTiDbConfig(env)) {
+      await sql(env, "DELETE FROM senbet_shard_registry WHERE shard_id = ?", [shardId]).catch(() => {});
+    }
+    await recordAuditLog(env, actor, "TIDB_SHARD_DELETE", "tidb_shard", shardId, `Removed TiDB shard ${shardId}`, traceId);
+    const snap = await collectInfrastructureSnapshot(false);
+    return json({ ok: true, ...snap });
+  }
+
+  if (path === "/api/admin/drive-accounts/test" && method === "POST") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const scriptUrl = String(body.scriptUrl || "").trim();
+    const driveId = String(body.driveId || "D_TEST").trim().toUpperCase();
+    if (!isValidDriveScriptUrl(scriptUrl)) {
+      return err("ትክክለኛ Google Apps Script Web App URL ያስገቡ (https://script.google.com/macros/s/.../exec)።", 400);
+    }
+    let hmacSecret = typeof body.hmacSecret === "string" ? body.hmacSecret.trim() : "";
+    if (!hmacSecret && body.driveId) {
+      const existingDrive = (await getAllDriveAccountEntries(env)).find((d) => d.driveId === driveId);
+      hmacSecret = existingDrive?.hmacSecret || "";
+    }
+    try {
+      const quota = await callDriveScript(env, { driveId, label: driveId, scriptUrl, hmacSecret }, { action: "quota" });
+      if (!quota?.ok && quota?.error) throw new Error(quota.error);
+      const limitBytes = Number(quota.limitBytes || 16106127360);
+      const usageBytes = Number(quota.usageBytes || 0);
+      const availableBytes = Number(quota.availableBytes ?? Math.max(0, limitBytes - usageBytes - 262144000));
+      const mailRemainingQuota = Number(quota.mailRemainingQuota ?? 100);
+      return json({ ok: true, driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota });
+    } catch (e) {
+      return err(`የGoogle Drive (${driveId}) ሙከራ አልተሳካም: ${String(e?.message || e)}`, 502);
+    }
+  }
+
+  if (path === "/api/admin/drive-accounts" && method === "POST") {
+    if (actor.role !== "head") return err("የGoogle Drive አካውንት ማከል የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const currentEntries = await getAllDriveAccountEntries(env);
+    let driveId = String(body.driveId || "").trim().toUpperCase();
+    if (!driveId) {
+      let idx = 1;
+      while (currentEntries.some((d) => d.driveId === `D${idx}`)) idx++;
+      driveId = `D${idx}`;
+    }
+    if (!/^D([1-9]\d{0,1})$/.test(driveId)) {
+      return err("የDrive መለያ ቅርጸት ትክክል አይደለም (D1, D2, D3, ...)።", 400);
+    }
+    const scriptUrl = String(body.scriptUrl || "").trim();
+    if (!isValidDriveScriptUrl(scriptUrl)) {
+      return err("ትክክለኛ Google Apps Script Web App URL ያስገቡ (https://script.google.com/macros/s/.../exec)።", 400);
+    }
+    const folderId = typeof body.folderId === "string" ? body.folderId.trim() : "";
+    if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
+      return err("የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።", 400);
+    }
+    const existingEntry = currentEntries.find((d) => d.driveId === driveId);
+    const hmacSecret = (typeof body.hmacSecret === "string" && body.hmacSecret.trim())
+      ? body.hmacSecret.trim()
+      : (existingEntry?.hasOwnHmacSecret ? existingEntry.hmacSecret : "");
+    const label = String(body.label || existingEntry?.label || `Drive #${driveId.slice(1)}`).trim().slice(0, 64);
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
+
+    // Test quota on save
+    let quotaRes = null;
+    try {
+      quotaRes = await refreshDriveQuota(env, { driveId, label, scriptUrl, hmacSecret });
+    } catch (e) {
+      return err(`የGoogle Drive (${driveId}) ኮታ ማረጋገጫ አልተሳካም: ${String(e?.message || e)}`, 502);
+    }
+
+    const rawSaved = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+    const nextAdminDrives = Array.isArray(rawSaved) ? rawSaved.filter((d) => String(d.driveId || "").toUpperCase() !== driveId) : [];
+    // Ensure D1 from existing telegramConfig stays represented if editing D2+ for the first time
+    if (driveId !== "D1" && !nextAdminDrives.some((d) => String(d.driveId || "").toUpperCase() === "D1")) {
+      const curD1 = currentEntries.find((d) => d.driveId === "D1");
+      if (curD1 && curD1.source === "admin") {
+        nextAdminDrives.push({
+          driveId: "D1",
+          label: curD1.label,
+          scriptUrl: curD1.scriptUrl,
+          folderId: curD1.folderId || "",
+          hmacSecret: curD1.hasOwnHmacSecret ? curD1.hmacSecret : "",
+          enabled: curD1.enabled !== false,
+          updatedAt: curD1.updatedAt || now(),
+          updatedBy: curD1.updatedBy || actor.fullName
+        });
+      }
+    }
+    nextAdminDrives.push({
+      driveId,
+      label,
+      scriptUrl,
+      folderId,
+      hmacSecret,
+      enabled,
+      updatedAt: now(),
+      updatedBy: actor.fullName
+    });
+    const sortedAdminDrives = sortDriveConfigs(nextAdminDrives);
+    await rawKvPut(env, "meta:drive_accounts", JSON.stringify(sortedAdminDrives));
+
+    // Sync D1 with existing drive_telegram setting seamlessly
+    if (driveId === "D1") {
+      const curTg = (await getDbSetting(env, "drive_telegram")) || parsePayload(await rawKvGet(env, "meta:telegram_config")) || {};
+      const nextTg = {
+        ...curTg,
+        driveScriptUrl: scriptUrl,
+        ...(folderId ? { folderId } : {}),
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await Promise.all([
+        setDbSetting(env, "drive_telegram", nextTg, actor.fullName),
+        kvPut(env, "meta:telegram_config", JSON.stringify(nextTg))
+      ]).catch(() => {});
+    }
+
+    // Push Telegram settings onto newly added Drive Code.gs if configured
+    const tgCfg = await getTelegramConfig(env).catch(() => null);
+    let gasSynced = false;
+    if (tgCfg?.botToken && tgCfg?.chatId && enabled) {
+      const syncRes = await callDriveScript(env, { driveId, label, scriptUrl, hmacSecret }, {
+        action: "configureTelegram",
+        botToken: tgCfg.botToken,
+        chatId: tgCfg.chatId,
+        folderId: folderId || tgCfg.folderId || undefined,
+        autoSyncEnabled: tgCfg.autoRelayOnDriveUpload
+      }).catch(() => null);
+      gasSynced = Boolean(syncRes?.ok);
+    }
+
+    invalidateInfraCache(env);
+    await hydrateDynamicInfraCache(env, true);
+    await syncDriveAccountsRegistry(env).catch(() => {});
+    await recordAuditLog(env, actor, "DRIVE_ACCOUNT_SAVE", "drive_account", driveId, `Saved ${driveId} (${label})`, traceId);
+    const snap = await collectInfrastructureSnapshot(false);
+    return json({ ok: true, driveId, quota: quotaRes, gasSynced, ...snap }, 201);
+  }
+
+  const driveDelMatch = path.match(/^\/api\/admin\/drive-accounts\/(D[1-9]\d{0,1})$/i);
+  if (driveDelMatch && method === "DELETE") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const driveId = driveDelMatch[1].toUpperCase();
+    const rawSaved = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+    const nextAdminDrives = Array.isArray(rawSaved) ? rawSaved.filter((d) => String(d.driveId || "").toUpperCase() !== driveId) : [];
+    await rawKvPut(env, "meta:drive_accounts", JSON.stringify(nextAdminDrives));
+
+    const quotaMap = parsePayload(await rawKvGet(env, "meta:drive_quotas")) || {};
+    delete quotaMap[driveId];
+    await rawKvPut(env, "meta:drive_quotas", JSON.stringify(quotaMap));
+
+    if (driveId === "D1") {
+      const curTg = (await getDbSetting(env, "drive_telegram")) || parsePayload(await rawKvGet(env, "meta:telegram_config")) || null;
+      if (curTg && curTg.driveScriptUrl) {
+        const nextTg = { ...curTg, driveScriptUrl: "", updatedAt: now(), updatedBy: actor.fullName };
+        await Promise.all([
+          setDbSetting(env, "drive_telegram", nextTg, actor.fullName),
+          kvPut(env, "meta:telegram_config", JSON.stringify(nextTg))
+        ]).catch(() => {});
+      }
+    }
+
+    if (hasTiDbConfig(env)) {
+      await sql(env, "DELETE FROM senbet_drive_accounts WHERE drive_id = ?", [driveId]).catch(() => {});
+    }
+    invalidateInfraCache(env);
+    await hydrateDynamicInfraCache(env, true);
+    await recordAuditLog(env, actor, "DRIVE_ACCOUNT_DELETE", "drive_account", driveId, `Removed Drive account ${driveId}`, traceId);
+    const snap = await collectInfrastructureSnapshot(false);
+    return json({ ok: true, ...snap });
+  }
+
+  // Supreme Head Diagnostics & Fault Localization
+  if (path === "/api/admin/diagnostics" && (method === "GET" || method === "POST")) {
+    if (actor.role !== "head") return err("የስርዓት ጤና መመርመሪያን ለማየት የዋና ሀላፊ ፈቃድ ያስፈልጋል።", 403);
+    const runProbe = method === "POST" || url.searchParams.get("probe") === "1";
+    const infraSnap = await collectInfrastructureSnapshot(runProbe);
+    const shardResults = infraSnap.shards;
+    const driveResults = infraSnap.drives;
+    const driveConfigs = await resolveDriveConfigs(env);
+
+    const [tgCfg, otpCfg, allResources, allMaterials, allReports] = await Promise.all([
+      getTelegramConfig(env),
+      getOtpEmailConfig(env),
+      all(env, "resources").catch(() => []),
+      all(env, "materials").catch(() => []),
+      all(env, "reports").catch(() => [])
+    ]);
+    const trackedRows = [...allResources, ...allMaterials, ...allReports];
+    const telegramBackedUpCount = trackedRows.filter((r) => Boolean(rowTelegramFileId(r))).length;
     const tgToken = tgCfg.botToken;
     const tgChatId = tgCfg.chatId;
     let telegram = {
@@ -2693,7 +3552,10 @@ async function handler(request, env, ctx) {
       error: null,
       source: tgCfg.source,
       chatId: tgChatId || null,
-      autoRelayOnDriveUpload: tgCfg.autoRelayOnDriveUpload
+      autoRelayOnDriveUpload: tgCfg.autoRelayOnDriveUpload,
+      backupEnabled: tgCfg.telegramBackupEnabled,
+      backedUpCount: telegramBackedUpCount,
+      pendingCount: Math.max(0, trackedRows.length - telegramBackedUpCount)
     };
     if (tgToken && runProbe) {
       try {
@@ -2716,6 +3578,7 @@ async function handler(request, env, ctx) {
     return json({
       shards: shardResults,
       drives: driveResults,
+      pool: infraSnap.pool,
       telegram,
       resendConfigured: Boolean(otpCfg.resendApiKey),
       gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || driveConfigs.length > 0),
@@ -2741,6 +3604,7 @@ async function handler(request, env, ctx) {
         chatId: cfg.chatId,
         folderId: cfg.folderId,
         autoRelayOnDriveUpload: cfg.autoRelayOnDriveUpload,
+        telegramBackupEnabled: cfg.telegramBackupEnabled,
         botUsername: cfg.botUsername,
         source: cfg.source,
         resendConfigured: Boolean(resolvedOtp.resendApiKey),
@@ -2766,6 +3630,12 @@ async function handler(request, env, ctx) {
       await deleteDbSetting(env, "otp_email");
       await kvDelete(env, "meta:telegram_config");
       await kvDelete(env, "meta:otp_email");
+      const rawDrives = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+      if (Array.isArray(rawDrives)) {
+        await rawKvPut(env, "meta:drive_accounts", JSON.stringify(rawDrives.filter((d) => String(d.driveId || "").toUpperCase() !== "D1")));
+        invalidateInfraCache(env);
+        await hydrateDynamicInfraCache(env, true);
+      }
       await recordAuditLog(env, actor, "TELEGRAM_CONFIG_CLEAR", "telegram_config", "global", "Cleared admin Drive/Telegram/OTP config", traceId);
       return json({ ok: true, config: await serializeCfg(await getTelegramConfig(env)) });
     }
@@ -2776,15 +3646,19 @@ async function handler(request, env, ctx) {
         : existing.driveScriptSource === "admin"
         ? existing.driveScriptUrl
         : "";
-      const rawToken = typeof body.botToken === "string" ? body.botToken.trim() : "";
+      const rawToken = typeof (body.botToken ?? body.telegram_bot_token) === "string" ? String(body.botToken ?? body.telegram_bot_token).trim() : "";
       const botToken = rawToken || (existing.source === "admin" ? existing.botToken : "");
-      const chatId = typeof body.chatId === "string"
-        ? body.chatId.trim()
+      const rawChat = body.chatId ?? body.telegram_chat_id;
+      const chatId = typeof rawChat === "string"
+        ? rawChat.trim()
         : existing.source === "admin"
         ? existing.chatId
         : "";
       const folderId = typeof body.folderId === "string" ? body.folderId.trim() : existing.folderId;
-      const autoRelayOnDriveUpload = body.autoRelayOnDriveUpload !== undefined ? Boolean(body.autoRelayOnDriveUpload) : existing.autoRelayOnDriveUpload;
+      const rawTgEnabled = body.telegramBackupEnabled ?? body.telegram_backup_enabled ?? body.autoRelayOnDriveUpload;
+      const telegramBackupEnabled = rawTgEnabled !== undefined ? Boolean(rawTgEnabled) : existing.telegramBackupEnabled;
+      const autoRelayOnDriveUpload = telegramBackupEnabled;
+
       const rawResendKey = typeof body.resendApiKey === "string" ? body.resendApiKey.trim() : "";
       const resendApiKey = rawResendKey || existingOtp.resendApiKey;
       const resendFromEmail = typeof body.resendFromEmail === "string" ? body.resendFromEmail.trim() : existingOtp.resendFromEmail;
@@ -2824,7 +3698,8 @@ async function handler(request, env, ctx) {
       }
 
       const nextDriveTg = {
-        driveScriptUrl, botToken, chatId, folderId, autoRelayOnDriveUpload, botUsername, updatedAt: now(), updatedBy: actor.fullName
+        driveScriptUrl, botToken, chatId, folderId, autoRelayOnDriveUpload, telegramBackupEnabled, botUsername,
+        updatedAt: now(), updatedBy: actor.fullName
       };
       const nextOtp = {
         resendApiKey, resendFromEmail, gasOtpUrl, gasHmacSecret, updatedAt: now(), updatedBy: actor.fullName
@@ -2836,18 +3711,37 @@ async function handler(request, env, ctx) {
         kvPut(env, "meta:otp_email", JSON.stringify(nextOtp))
       ]);
 
+      // Sync D1 inside meta:drive_accounts as well
+      const rawDrives = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+      const nextDrives = Array.isArray(rawDrives) ? rawDrives.filter((d) => String(d.driveId || "").toUpperCase() !== "D1") : [];
+      if (driveScriptUrl) {
+        nextDrives.unshift({
+          driveId: "D1",
+          label: "Drive #1 (Primary)",
+          scriptUrl: driveScriptUrl,
+          folderId: folderId || "",
+          hmacSecret: "",
+          enabled: true,
+          updatedAt: now(),
+          updatedBy: actor.fullName
+        });
+      }
+      await rawKvPut(env, "meta:drive_accounts", JSON.stringify(sortDriveConfigs(nextDrives)));
+      invalidateInfraCache(env);
+      await hydrateDynamicInfraCache(env, true);
+
       let gasSynced = false, gasError = null;
       const driveConfigs = await resolveDriveConfigs(env);
       const [activeCfg, activeOtp] = await Promise.all([getTelegramConfig(env), getOtpEmailConfig(env)]);
-      if (driveConfigs.length > 0) {
+      for (const drv of driveConfigs) {
         try {
-          const gasRes = await callDriveScript(env, driveConfigs[0], {
-            action: "configureTelegram", botToken: activeCfg.botToken, chatId: activeCfg.chatId, folderId, autoSyncEnabled: autoRelayOnDriveUpload
+          const gasRes = await callDriveScript(env, drv, {
+            action: "configureTelegram", botToken: activeCfg.botToken, chatId: activeCfg.chatId, folderId: drv.folderId || folderId, autoSyncEnabled: autoRelayOnDriveUpload
           });
-          gasSynced = Boolean(gasRes?.ok);
-          if (!gasSynced) gasError = String(gasRes?.error || "Drive Apps Script configureTelegram failed.");
+          if (gasRes?.ok) gasSynced = true;
+          else if (!gasError) gasError = String(gasRes?.error || "Drive Apps Script configureTelegram failed.");
         } catch (e) {
-          gasError = String(e?.message || e);
+          if (!gasError) gasError = String(e?.message || e);
         }
       }
       await recordAuditLog(env, actor, "TELEGRAM_CONFIG_UPDATE", "telegram_config", chatId || folderId || "drive", `Updated Drive/Telegram/OTP config (bot=@${botUsername || "none"})`, traceId);
@@ -2860,31 +3754,226 @@ async function handler(request, env, ctx) {
     const tgCfg = await getTelegramConfig(env);
     if (!tgCfg.botToken || !tgCfg.chatId) return err("መጀመሪያ Telegram Bot Token እና Telegram Chat ID ያስገቡ።", 400);
     const driveConfigs = await resolveDriveConfigs(env);
-    if (!driveConfigs.length) return err("የGoogle Apps Script Web App URL ገና አልተዋቀረም።", 503);
+    const force = Boolean(body.force);
     const folderId = typeof body.folderId === "string" && body.folderId.trim() ? body.folderId.trim() : tgCfg.folderId;
     if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
       return err("የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።", 400);
     }
-    const driveFolderSync = await callDriveScript(env, driveConfigs[0], {
-      action: "syncDriveFolderToTelegram",
-      botToken: tgCfg.botToken,
-      chatId: tgCfg.chatId,
-      folderId,
-      force: Boolean(body.force),
-      limit: 25
-    });
-    await recordAuditLog(env, actor, "DRIVE_FOLDER_TELEGRAM_SYNC", "telegram_sync", folderId || "default", `Uploaded ${driveFolderSync?.uploadedCount || 0}`, traceId);
+
+    const uploaded = [];
+    const skipped = [];
+    const failed = [];
+    let driveFolderSync = null;
+
+    if (driveConfigs.length > 0) {
+      try {
+        driveFolderSync = await callDriveScript(env, driveConfigs[0], {
+          action: "syncDriveFolderToTelegram",
+          botToken: tgCfg.botToken,
+          chatId: tgCfg.chatId,
+          folderId,
+          force,
+          limit: 25
+        });
+        for (const item of (Array.isArray(driveFolderSync?.uploaded) ? driveFolderSync.uploaded : [])) {
+          uploaded.push({
+            source: "google_drive_folder",
+            fileName: String(item.fileName || "file"),
+            fileId: item.fileId ? String(item.fileId) : undefined,
+            telegramFileId: String(item.telegramFileId || ""),
+            telegramMessageId: item.telegramMessageId != null ? Number(item.telegramMessageId) : null
+          });
+        }
+        for (const item of (Array.isArray(driveFolderSync?.skipped) ? driveFolderSync.skipped : [])) {
+          skipped.push({ source: "google_drive_folder", fileName: String(item.fileName || "file"), reason: String(item.reason || "skipped") });
+        }
+        for (const item of (Array.isArray(driveFolderSync?.failed) ? driveFolderSync.failed : [])) {
+          failed.push({ source: "google_drive_folder", fileName: String(item.fileName || "file"), error: String(item.error || "Sync failed") });
+        }
+      } catch (e) {
+        failed.push({ source: "google_drive_folder", fileName: folderId || "Drive Folder", error: String(e?.message || e) });
+      }
+    }
+
+    const driveSyncByFileId = new Map();
+    for (const item of uploaded) {
+      if (item.fileId && item.telegramFileId) driveSyncByFileId.set(item.fileId, item);
+    }
+
+    // Reconcile DB rows & upload any pending DB files missing a telegramFileId
+    let dbSyncedCount = 0;
+    for (const [kind, table] of [["resource", "resources"], ["material", "materials"], ["report", "reports"]]) {
+      const rows = await all(env, table);
+      for (const row of rows) {
+        const fid = extractGoogleDriveFileId(row);
+        const existingTg = rowTelegramFileId(row);
+        if (fid && driveSyncByFileId.has(fid)) {
+          const synced = driveSyncByFileId.get(fid);
+          const safeName = preserveFileName(row.fileName || row.pdfName || synced.fileName || `${kind}-${row.id}`);
+          row.telegramFileId = synced.telegramFileId;
+          row.telegramFileIds = [synced.telegramFileId];
+          row.telegramParts = [{ partIndex: 0, partLabel: safeName, partFilename: safeName, telegramFileId: synced.telegramFileId }];
+          row.telegramPermanent = true;
+          row.telegramMessageId = synced.telegramMessageId ?? row.telegramMessageId ?? null;
+          row.telegramBackedUpAt = now();
+          row.backupStatus = computeBackupStatus(row, tgCfg);
+          await put(env, table, row);
+          continue;
+        }
+        if ((!force && existingTg) || !fid || dbSyncedCount >= 10) continue;
+        const fileName = preserveFileName(row.fileName || row.pdfName || row.title || `${kind}-${row.id}`);
+        const mimeType = row.mimeType || mimeFor(fileName);
+        try {
+          if (driveConfigs.length > 0) {
+            const driveCfg = await getDriveConfigForId(env, row.driveId || null);
+            if (driveCfg) {
+              const relay = await callDriveScript(env, driveCfg, { action: "relayToTelegram", fileId: fid, botToken: tgCfg.botToken, chatId: tgCfg.chatId, fileName, mimeType });
+              if (relay?.ok && relay.telegramFileId) {
+                row.telegramFileId = String(relay.telegramFileId);
+                row.telegramFileIds = [row.telegramFileId];
+                row.telegramParts = [{ partIndex: 0, partLabel: fileName, partFilename: fileName, telegramFileId: row.telegramFileId }];
+                row.telegramPermanent = true;
+                row.telegramMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null;
+                row.telegramBackedUpAt = relay.telegramBackedUpAt ? sqlDateTime(relay.telegramBackedUpAt) || now() : now();
+                row.backupStatus = computeBackupStatus(row, tgCfg);
+                await put(env, table, row);
+                uploaded.push({ source: `db_${kind}`, fileName, fileId: fid, telegramFileId: row.telegramFileId, telegramMessageId: row.telegramMessageId });
+                dbSyncedCount++;
+                continue;
+              }
+            }
+          }
+          const bytes = await driveChunkBytes(env, fid, isPdfMimeOrName(fileName, mimeType), row.driveId || null);
+          if (bytes.byteLength > TELEGRAM_MAX_FILE_BYTES) {
+            skipped.push({ source: `db_${kind}`, fileName, reason: "exceeds_20mb_limit" });
+            continue;
+          }
+          const stored = await telegramStoreChunkWithMeta(env, { blob: new Blob([bytes], { type: mimeType }), fileName, mimeType });
+          row.telegramFileId = stored.fileId;
+          row.telegramFileIds = [stored.fileId];
+          row.telegramParts = [{ partIndex: 0, partLabel: fileName, partFilename: fileName, telegramFileId: stored.fileId }];
+          row.telegramPermanent = true;
+          row.telegramMessageId = stored.messageId;
+          row.telegramBackedUpAt = stored.backedUpAt;
+          row.backupStatus = computeBackupStatus(row, tgCfg);
+          await put(env, table, row);
+          uploaded.push({ source: `db_${kind}`, fileName, fileId: fid, telegramFileId: stored.fileId, telegramMessageId: stored.messageId });
+          dbSyncedCount++;
+        } catch (e) {
+          failed.push({ source: `db_${kind}`, fileName, error: String(e?.message || e) });
+        }
+      }
+    }
+
+    await recordAuditLog(env, actor, "DRIVE_FOLDER_TELEGRAM_SYNC", "telegram_sync", folderId || "default", `Uploaded ${uploaded.length}, skipped ${skipped.length}, failed ${failed.length}`, traceId);
     return json({
       ok: true,
-      driveScriptConfigured: true,
+      driveScriptConfigured: driveConfigs.length > 0,
       driveFolderSync,
-      uploadedCount: Number(driveFolderSync?.uploadedCount || 0),
-      skippedCount: Number(driveFolderSync?.skippedCount || 0),
-      failedCount: Number(driveFolderSync?.failedCount || 0),
-      uploaded: Array.isArray(driveFolderSync?.uploaded) ? driveFolderSync.uploaded : [],
-      skipped: Array.isArray(driveFolderSync?.skipped) ? driveFolderSync.skipped : [],
-      failed: Array.isArray(driveFolderSync?.failed) ? driveFolderSync.failed : []
+      uploadedCount: uploaded.length,
+      skippedCount: skipped.length,
+      failedCount: failed.length,
+      uploaded,
+      skipped,
+      failed
     });
+  }
+
+  if (path === "/api/admin/backup-queue" && method === "GET") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const items = [];
+    let driveBackedUpCount = 0, telegramBackedUpCount = 0;
+    for (const [kind, table] of [["resource", "resources"], ["material", "materials"], ["report", "reports"]]) {
+      const rows = await all(env, table);
+      for (const r of rows) {
+        const fileName = preserveFileName(r.partFilename || r.fileName || r.pdfName || r.title || `${kind}-${r.id}`);
+        if (kind === "report" && !r.pdfName && !extractGoogleDriveFileId(r) && !rowTelegramFileId(r)) continue;
+        const pub = publicFileRecord(r, kind);
+        const backupStatus = computeBackupStatus(r);
+        if (pub.driveBackedUp) driveBackedUpCount++;
+        if (pub.telegramBackedUp) telegramBackedUpCount++;
+        items.push({
+          kind,
+          id: r.id,
+          title: r.title || fileName,
+          fileName,
+          createdAt: r.createdAt || "",
+          downloadUrl: `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(r.id)}`,
+          ...pub,
+          backupStatus
+        });
+      }
+    }
+    items.sort(sortNewest);
+    return json({
+      summary: {
+        totalFiles: items.length,
+        driveBackedUpCount,
+        telegramBackedUpCount,
+        telegramPendingCount: Math.max(0, items.length - telegramBackedUpCount)
+      },
+      items
+    });
+  }
+
+  if (path === "/api/files/telegram-restore" && method === "GET") {
+    const entityKind = url.searchParams.get("kind"), id = url.searchParams.get("id");
+    const shouldRehydrate = url.searchParams.get("rehydrate") === "1";
+    const table = entityKind === "resource" ? "resources" : entityKind === "material" ? "materials" : entityKind === "report" ? "reports" : null;
+    if (!table || !id) return err("የፋይል መለያ አልተሰጠም።", 400);
+    const target = await get(env, table, Number(id));
+    if (!target) return err("ፋይሉ አልተገኘም።", 404);
+    if (entityKind === "resource" && actor.role === "student" && actor.assignedGrade) {
+      const d = division(actor.assignedGrade);
+      if (!((target.targetGrade == null && ["all", d].includes(target.targetDivision)) || target.targetGrade === actor.assignedGrade)) {
+        return err("ይህን ፋይል ለማውረድ ፈቃድ የለዎትም።", 403);
+      }
+    } else if (entityKind === "material" && !ADMIN_STAFF_ROLES.includes(actor.role) && target.department !== actor.department) {
+      return err("ፈቃድ የለዎትም።", 403);
+    } else if (entityKind === "report" && !ADMIN_STAFF_ROLES.includes(actor.role) && target.department !== actor.department) {
+      return err("ፈቃድ የለዎትም።", 403);
+    }
+
+    const fname = preserveFileName(target.partFilename || target.fileName || target.pdfName || "restored-file");
+    const contentType = target.mimeType || mimeFor(fname);
+    const expectPdf = isPdfMimeOrName(fname, contentType);
+    const tgParts = Array.isArray(target.telegramParts) ? target.telegramParts : [];
+    let tgIds = tgParts.length > 0 ? tgParts.map((p) => p.telegramFileId).filter(Boolean) : (Array.isArray(target.telegramFileIds) ? target.telegramFileIds.filter(Boolean) : []);
+    if (!tgIds.length && target.telegramFileId) tgIds = [String(target.telegramFileId)];
+    if (!tgIds.length) return err("ለዚህ ፋይል የተቀመጠ የTelegram ቅጂ አልተገኘም።", 404);
+
+    try {
+      const buffers = [];
+      for (let i = 0; i < tgIds.length; i++) {
+        buffers.push(await telegramChunkBytes(env, tgIds[i], expectPdf && i === 0));
+      }
+      const totalLen = buffers.reduce((s, b) => s + b.byteLength, 0);
+      const combined = new Uint8Array(totalLen);
+      let off = 0;
+      for (const b of buffers) { combined.set(b, off); off += b.byteLength; }
+
+      if (shouldRehydrate && (ADMIN_STAFF_ROLES.includes(actor.role) || target.uploadedBy === actor.id || target.submittedBy === actor.id)) {
+        try {
+          const reup = await uploadBufferToDrive(env, {
+            bytes: combined,
+            fileName: fname,
+            mimeType: contentType,
+            deptId: target.department || "",
+            grade: target.targetGrade ? String(target.targetGrade) : "",
+            skipTelegram: true
+          });
+          target.driveId = reup.driveId;
+          target.googleDriveFileIds = [reup.driveFileId];
+          target.storageChunks = [{ chunkIndex: 0, byteLength: totalLen, driveId: reup.driveId, googleDriveFileId: reup.driveFileId, telegramFileId: tgIds[0] }];
+          target.expiresAt = Date.now() + FILE_TTL_MS;
+          target.backupStatus = computeBackupStatus(target, await getTelegramConfig(env).catch(() => null));
+          await put(env, table, target);
+        } catch {}
+      }
+      return bytesRangeResponse(request, combined, contentType, disposition("attachment", fname));
+    } catch (e) {
+      return err(`ከTelegram ፋይሉን መመለስ አልተቻለም: ${String(e?.message || e)}`, 502);
+    }
   }
 
   if (path === "/api/audit-logs" && method === "GET") {
@@ -2919,28 +4008,41 @@ async function handler(request, env, ctx) {
       if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
     }
 
-    const sel = await selectDriveForUpload(env, fileSize, body.preferredDriveId || null);
-    if (sel.error || !sel.drive) return err(sel.error || "የGoogle Drive ማገናኛ አልተዋቀረም።", sel.status || 503);
+    const configs = await resolveDriveConfigs(env);
+    if (!configs.length) return err("የGoogle Drive ማገናኛ አልተዋቀረም።", 503);
     const tgCfgSess = await getTelegramConfig(env);
-    try {
-      const originHeader = String(request.headers.get("origin") || url.origin || "").trim();
-      const res = await callDriveScript(env, sel.drive, {
-        action: "createUploadSession",
-        fileName,
-        mimeType,
-        fileSize,
-        folderId: tgCfgSess.folderId || undefined,
-        deptId: targetDeptId,
-        grade: body.grade || "",
-        origin: originHeader || undefined
-      });
-      const uploadUrl = String(res.uploadUrl || "").trim();
-      if (!uploadUrl) return err("Google Drive የመጫኛ URL አልመለሰም።", 502, buildFaultEnvelope(traceId, "GAS_DRIVE_UPLOAD", sel.drive.driveId, "Missing uploadUrl"));
-      return json({ uploadUrl, driveId: sel.drive.driveId });
-    } catch (e) {
-      await logHealthEvent(env, { traceId, stage: "GAS_DRIVE_UPLOAD", targetNode: sel.drive.driveId, message: `ችግሩ በ${sel.drive.driveId} Upload Session ላይ ነው`, details: String(e?.message || e), statusCode: 502 });
-      return err(`ችግሩ በ${sel.drive.label} ላይ ነው፤ እንደገና ይሞክሩ።`, 502, buildFaultEnvelope(traceId, "GAS_DRIVE_UPLOAD", sel.drive.driveId, String(e?.message || e)));
+    const originHeader = String(request.headers.get("origin") || url.origin || "").trim();
+    const triedDriveIds = [];
+    let lastDriveErr = null;
+
+    for (let attempt = 0; attempt < configs.length; attempt++) {
+      const sel = await selectDriveForUpload(env, fileSize, attempt === 0 ? (body.preferredDriveId || null) : null, triedDriveIds);
+      if (sel.error || !sel.drive) break;
+      triedDriveIds.push(sel.drive.driveId);
+      try {
+        const res = await callDriveScript(env, sel.drive, {
+          action: "createUploadSession",
+          fileName,
+          mimeType,
+          fileSize,
+          folderId: sel.drive.folderId || tgCfgSess.folderId || undefined,
+          deptId: targetDeptId,
+          grade: body.grade || "",
+          origin: originHeader || undefined
+        });
+        const uploadUrl = String(res.uploadUrl || "").trim();
+        if (!uploadUrl) throw new Error(String(res?.error || "Missing uploadUrl"));
+        return json({ uploadUrl, driveId: sel.drive.driveId });
+      } catch (e) {
+        lastDriveErr = { drive: sel.drive, message: String(e?.message || e) };
+        await saveDriveQuotaRecord(env, sel.drive.driveId, { status: "ERROR", error: lastDriveErr.message }).catch(() => {});
+        await logHealthEvent(env, { traceId, stage: "GAS_DRIVE_UPLOAD", targetNode: sel.drive.driveId, message: `ችግሩ በ${sel.drive.driveId} Upload Session ላይ ነው`, details: lastDriveErr.message, statusCode: 502 });
+      }
     }
+    const failNode = lastDriveErr?.drive?.driveId || "D1";
+    const failLabel = lastDriveErr?.drive?.label || "Google Drive";
+    const failMsg = lastDriveErr?.message || "Google Drive የመጫኛ URL አልመለሰም።";
+    return err(`ችግሩ በ${failLabel} ላይ ነው፤ እንደገና ይሞክሩ።`, 502, buildFaultEnvelope(traceId, "GAS_DRIVE_UPLOAD", failNode, failMsg));
   }
 
   if (path === "/api/files/register-drive-upload" && method === "POST") {
@@ -2955,50 +4057,78 @@ async function handler(request, env, ctx) {
     const stage = parsePayload(await kvGet(env, stageKey));
     if (!stage || stage.userId !== actor.id) return err("የመጫኛ መለያ አልተገኘም።", 404);
     if (!stage.googleDriveFileId || !stage.driveId) return err("Google Drive ፋይሉ ገና አልተመዘገበም።", 409);
-    if (Array.isArray(stage.telegramParts) && stage.telegramParts.some((p) => Boolean(p?.telegramFileId))) {
-      return json({ ok: true, telegramFileId: stage.telegramParts[0]?.telegramFileId || null, alreadySent: true });
-    }
-    if (Number(stage.fileSize || 0) > TELEGRAM_MAX_FILE_BYTES) {
-      stage.storageMode = "gdrive_perm";
-      stage.telegramStatus = "skipped_size_limit";
-      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
-      return json({ ok: true, skipped: true, reason: "Telegram relay is limited to files no larger than 20 MiB; the Google Drive original is preserved." });
-    }
-    if (stage.telegramSegmented || stage.storageMode === "gdrive_temp" || body.skipTelegram) {
-      return json({ ok: true, skipped: true });
-    }
+
     const tgCfg = await getTelegramConfig(env);
-    if (!tgCfg.autoRelayOnDriveUpload) {
-      return json({ ok: true, skipped: true, reason: "Auto-relay is disabled by administrator." });
-    }
-    const token = tgCfg.botToken;
-    const chatId = tgCfg.chatId;
-    if (!token || !chatId) return err("Telegram storage is not configured; Google Drive original is preserved.", 503);
     const driveCfg = await getDriveConfigForId(env, stage.driveId);
-    if (!driveCfg) return err("Google Drive configuration is missing; original remains in Drive.", 503);
-    try {
-      // Exactly one Worker-to-GAS fetch performs the Drive download + Telegram send.
-      const relay = await callDriveScript(env, driveCfg, {
-        action: "relayToTelegram",
-        fileId: stage.googleDriveFileId,
-        botToken: token,
-        chatId,
-        fileName: stage.originalName
-      });
-      if (!relay?.ok || !relay.telegramFileId) throw new Error(relay?.error || "Telegram did not return a file ID.");
-      stage.telegramParts = [{ partIndex: 0, partLabel: stage.originalName, partFilename: stage.originalName, telegramFileId: relay.telegramFileId }];
-      stage.telegramPartCount = 1;
-      stage.telegramFileIds = [relay.telegramFileId];
-      stage.telegramStatus = "sent";
-      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
-      return json({ ok: true, telegramFileId: relay.telegramFileId });
-    } catch (error) {
-      stage.storageMode = "gdrive_perm";
-      stage.telegramStatus = "failed_drive_preserved";
-      stage.telegramStatusMessage = String(error?.message || error).slice(0, 500);
-      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
-      return json({ ok: false, drivePreserved: true, warning: "Google Drive upload succeeded, but Telegram relay failed.", error: stage.telegramStatusMessage }, 502);
+    let tgFileId = stage.telegramFileId || (Array.isArray(stage.telegramParts) && stage.telegramParts[0]?.telegramFileId) || null;
+    let tgMessageId = stage.telegramMessageId ?? null;
+    let tgBackedUpAt = stage.telegramBackedUpAt ?? null;
+    let telegramWarning = null;
+
+    if (!tgFileId && !(stage.telegramSegmented || stage.storageMode === "gdrive_temp" || body.skipTelegram) && tgCfg.telegramBackupEnabled && tgCfg.botToken && tgCfg.chatId) {
+      if (Number(stage.fileSize || 0) <= TELEGRAM_MAX_FILE_BYTES) {
+        try {
+          if (!driveCfg) throw new Error("Google Drive configuration is missing.");
+          const relay = await callDriveScript(env, driveCfg, {
+            action: "relayToTelegram",
+            fileId: stage.googleDriveFileId,
+            botToken: tgCfg.botToken,
+            chatId: tgCfg.chatId,
+            fileName: stage.originalName,
+            mimeType: stage.mimeType
+          });
+          if (!relay?.ok || !relay.telegramFileId) throw new Error(relay?.error || "Telegram did not return a file ID.");
+          tgFileId = String(relay.telegramFileId);
+          tgMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null;
+          tgBackedUpAt = relay.telegramBackedUpAt ? (sqlDateTime(relay.telegramBackedUpAt) || now()) : now();
+          stage.telegramParts = [{ partIndex: 0, partLabel: stage.originalName, partFilename: stage.originalName, telegramFileId: tgFileId }];
+          stage.telegramPartCount = 1;
+          stage.telegramFileId = tgFileId;
+          stage.telegramMessageId = tgMessageId;
+          stage.telegramBackedUpAt = tgBackedUpAt;
+          stage.telegramFileIds = [tgFileId];
+          stage.telegramStatus = "sent";
+        } catch (error) {
+          telegramWarning = String(error?.message || error).slice(0, 500);
+          stage.telegramStatus = "failed_drive_preserved";
+          stage.telegramStatusMessage = telegramWarning;
+        }
+      } else {
+        stage.telegramStatus = "skipped_size_limit";
+      }
     }
+
+    const backupStatus = computeBackupStatus({ ...stage, telegramFileId: tgFileId });
+    stage.backupStatus = backupStatus;
+    await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
+
+    if (tgFileId || backupStatus) {
+      const partsList = Array.isArray(stage.telegramParts) ? stage.telegramParts : [];
+      await persistTelegramPartsOnStageAndRecords(env, uploadId, partsList, {
+        telegramFileId: tgFileId,
+        telegramMessageId: tgMessageId,
+        telegramBackedUpAt: tgBackedUpAt,
+        backupStatus
+      });
+    }
+
+    if (telegramWarning && !tgFileId) {
+      return json({
+        ok: false,
+        drivePreserved: true,
+        warning: "Google Drive upload succeeded, but Telegram relay failed.",
+        error: telegramWarning,
+        backupStatus
+      }, 502);
+    }
+
+    return json({
+      ok: true,
+      telegramFileId: tgFileId,
+      telegramMessageId: tgMessageId,
+      telegramBackedUpAt: tgBackedUpAt,
+      backupStatus
+    });
   }
   if (path === "/api/files/upload-telegram-part" && method === "POST") {
     if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
@@ -3353,14 +4483,19 @@ async function handler(request, env, ctx) {
     const partLabel = body.partLabel ? String(body.partLabel).trim().slice(0, 127) : null;
     const partFilename = body.partFilename ? preserveFileName(body.partFilename) : (groupId ? file.fileName : null);
     const tgParts = Array.isArray(file.telegramParts) ? file.telegramParts : [];
+    const primaryTgId = file.telegramFileId || tgParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
     const id = await nextId(env, "resources");
     const r = {
       id, title: String(body.title).trim(), description: String(body.description || "").trim(),
       resourceType: file.resourceType, fileUrl: "", fileName: file.fileName, storageChunks: file.storageChunks,
       uploadId: file.uploadId, driveId: file.driveId || "D1", storageMode: file.storageMode || "dual",
       googleDriveFileIds: file.storageChunks.map((c) => c.googleDriveFileId || null),
-      telegramFileIds: tgParts.length ? tgParts.map((p) => p.telegramFileId || null) : [],
-      telegramParts: tgParts, telegramPermanent: tgParts.length > 0 && tgParts.every((p) => Boolean(p?.telegramFileId)),
+      telegramFileId: primaryTgId,
+      telegramMessageId: file.telegramMessageId ?? null,
+      telegramBackedUpAt: file.telegramBackedUpAt ?? (primaryTgId ? now() : null),
+      telegramFileIds: tgParts.length ? tgParts.map((p) => p.telegramFileId || null) : (primaryTgId ? [primaryTgId] : []),
+      telegramParts: tgParts, telegramPermanent: (tgParts.length > 0 && tgParts.every((p) => Boolean(p?.telegramFileId))) || Boolean(primaryTgId),
+      backupStatus: file.backupStatus || computeBackupStatus({ ...file, telegramFileId: primaryTgId }),
       targetGrade: grade, targetDivision: div, uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename,
       createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
     };
@@ -3479,7 +4614,20 @@ async function handler(request, env, ctx) {
       pdfName = reportUpload.fileName;
     }
     const id = await nextId(env, "reports");
-    const r = { id, department: actor.department, submittedBy: actor.id, title: String(body.title).trim(), content: String(body.content).trim(), pdfUrl: null, pdfName, storageChunks: reportUpload?.storageChunks || null, driveId: reportUpload?.driveId || "D1", googleDriveFileIds: reportUpload?.storageChunks?.map((c) => c.googleDriveFileId || null) || [], telegramFileIds: reportUpload?.telegramParts?.map((p) => p.telegramFileId || null) || [], telegramParts: reportUpload?.telegramParts || [], telegramPermanent: Array.isArray(reportUpload?.telegramParts) && reportUpload.telegramParts.length > 0 && reportUpload.telegramParts.every((p) => Boolean(p?.telegramFileId)), uploadId: reportUpload?.uploadId || null, storageMode: reportUpload?.storageMode || "gdrive_perm", status: "pending", createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS };
+    const tgPartsRep = reportUpload?.telegramParts || [];
+    const primaryTgRep = reportUpload?.telegramFileId || tgPartsRep.find((p) => p?.telegramFileId)?.telegramFileId || null;
+    const r = {
+      id, department: actor.department, submittedBy: actor.id, title: String(body.title).trim(), content: String(body.content).trim(),
+      pdfUrl: null, pdfName, storageChunks: reportUpload?.storageChunks || null, driveId: reportUpload?.driveId || "D1",
+      googleDriveFileIds: reportUpload?.storageChunks?.map((c) => c.googleDriveFileId || null) || [],
+      telegramFileId: primaryTgRep,
+      telegramMessageId: reportUpload?.telegramMessageId ?? null,
+      telegramBackedUpAt: reportUpload?.telegramBackedUpAt ?? (primaryTgRep ? now() : null),
+      telegramFileIds: tgPartsRep.map((p) => p.telegramFileId || null), telegramParts: tgPartsRep,
+      telegramPermanent: (tgPartsRep.length > 0 && tgPartsRep.every((p) => Boolean(p?.telegramFileId))) || Boolean(primaryTgRep),
+      backupStatus: reportUpload ? (reportUpload.backupStatus || computeBackupStatus({ ...reportUpload, telegramFileId: primaryTgRep })) : "pending",
+      uploadId: reportUpload?.uploadId || null, storageMode: reportUpload?.storageMode || "gdrive_perm", status: "pending", createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
+    };
     await put(env, "reports", r);
     await sendTelegramBridgeNotification(env, `አዲስ የክፍል ሪፖርት (${actor.department}): ${r.title}`);
     return json({ report: { ...publicFileRecord(r, "report"), submitterName: actor.fullName } }, 201);
@@ -3556,14 +4704,19 @@ async function handler(request, env, ctx) {
     const partLabel = body.partLabel ? String(body.partLabel).trim().slice(0, 127) : null;
     const partFilename = body.partFilename ? preserveFileName(body.partFilename) : (groupId ? f.fileName : null);
     const tgParts = Array.isArray(f.telegramParts) ? f.telegramParts : [];
+    const primaryTgMat = f.telegramFileId || tgParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
     const id = await nextId(env, "materials");
     const m = {
       id, department: actor.department, title: String(body.title).trim(), description: String(body.description || "").trim(),
       fileType: f.resourceType, fileUrl: "", fileName: f.fileName, storageChunks: f.storageChunks, uploadId: f.uploadId,
       driveId: f.driveId || "D1", storageMode: f.storageMode || "dual",
       googleDriveFileIds: f.storageChunks.map((c) => c.googleDriveFileId || null),
-      telegramFileIds: tgParts.length ? tgParts.map((p) => p.telegramFileId || null) : [],
-      telegramParts: tgParts, telegramPermanent: tgParts.length > 0 && tgParts.every((p) => Boolean(p?.telegramFileId)),
+      telegramFileId: primaryTgMat,
+      telegramMessageId: f.telegramMessageId ?? null,
+      telegramBackedUpAt: f.telegramBackedUpAt ?? (primaryTgMat ? now() : null),
+      telegramFileIds: tgParts.length ? tgParts.map((p) => p.telegramFileId || null) : (primaryTgMat ? [primaryTgMat] : []),
+      telegramParts: tgParts, telegramPermanent: (tgParts.length > 0 && tgParts.every((p) => Boolean(p?.telegramFileId))) || Boolean(primaryTgMat),
+      backupStatus: f.backupStatus || computeBackupStatus({ ...f, telegramFileId: primaryTgMat }),
       uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename, createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
     };
     await put(env, "materials", m);
@@ -3625,6 +4778,7 @@ async function handler(request, env, ctx) {
 
 export async function scheduled(event, env, ctx) {
   ctx.waitUntil((async () => {
+    await hydrateDynamicInfraCache(env, true);
     await ensureSchema(env);
     await ensureSeed(env);
     try { await migrateKvBatch(env, 1000); } catch {}
@@ -3634,7 +4788,8 @@ export async function scheduled(event, env, ctx) {
       try {
         const rows = await execShardSql(s, "SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?", [s.database]);
         const used = Number(rows[0]?.used_bytes || 0);
-        await sql(env, "UPDATE senbet_shard_registry SET used_bytes=?, status=?, last_checked_at=? WHERE shard_id=?", [used, used >= SHARD_SOFT_CAP_BYTES ? "FULL" : "ACTIVE", now(), s.shardId]);
+        const cap = Number(s.maxBytes || SHARD_SOFT_CAP_BYTES);
+        await sql(env, "UPDATE senbet_shard_registry SET used_bytes=?, status=?, last_checked_at=? WHERE shard_id=?", [used, used >= cap ? "FULL" : "ACTIVE", now(), s.shardId]);
       } catch {}
     }
     for (const d of await resolveDriveConfigs(env)) {

@@ -141,7 +141,22 @@ export interface TelegramPartInfo {
   downloadUrl: string;
 }
 
-export interface EducationalResource {
+export type FileBackupStatus =
+  | 'complete'
+  | 'telegram_backed_up'
+  | 'drive_only'
+  | 'pending';
+
+export interface FileBackupMetadata {
+  driveBackedUp?: boolean;
+  telegramBackedUp?: boolean;
+  telegramMessageId?: number | null;
+  telegramBackedUpAt?: string | null;
+  backupStatus?: FileBackupStatus;
+  restoreUrl?: string | null;
+}
+
+export interface EducationalResource extends FileBackupMetadata {
   id: number;
   title: string;
   description: string;
@@ -190,7 +205,7 @@ export interface AttendanceRecord {
   createdAt: string;
 }
 
-export interface DepartmentReport {
+export interface DepartmentReport extends FileBackupMetadata {
   id: number;
   department: DepartmentId;
   submittedBy: number;
@@ -216,7 +231,7 @@ export interface Directive {
   createdAt: string;
 }
 
-export interface DepartmentMaterial {
+export interface DepartmentMaterial extends FileBackupMetadata {
   id: number;
   department: DepartmentId;
   title: string;
@@ -323,28 +338,79 @@ export interface HealthLogEntry {
   created_at: number;
 }
 
+export interface InfrastructureShardItem {
+  shardId: string;
+  orgIndex: number;
+  starterIndex: number;
+  host?: string;
+  username?: string;
+  database: string;
+  usedBytes: number;
+  maxBytes: number;
+  physicalCapacityBytes?: number;
+  enabled?: boolean;
+  source?: 'admin' | 'env';
+  passwordConfigured?: boolean;
+  passwordMask?: string;
+  status: string;
+  latencyMs: number;
+  lastCheckedAt?: string | null;
+  error: string | null;
+}
+
+export interface InfrastructureDriveItem {
+  driveId: string;
+  label: string;
+  scriptUrl?: string;
+  folderId?: string;
+  enabled?: boolean;
+  source?: 'admin' | 'env';
+  hmacSecretConfigured?: boolean;
+  hmacSecretMask?: string;
+  limitBytes: number;
+  usageBytes: number;
+  availableBytes: number;
+  pendingReservedBytes?: number;
+  pendingReservedUntil?: number;
+  mailRemainingQuota: number;
+  status: string;
+  updatedAt?: string | null;
+  error: string | null;
+}
+
+export interface InfrastructurePoolSummary {
+  tidb: {
+    configuredCount: number;
+    activeCount: number;
+    maxShards: number;
+    physicalCapacityBytes: number;
+    maxPossibleBytes: number;
+    softCapTotalBytes: number;
+    totalUsedBytes: number;
+    activeWriteShardId: string | null;
+  };
+  drive: {
+    configuredCount: number;
+    activeCount: number;
+    totalLimitBytes: number;
+    totalUsageBytes: number;
+    totalAvailableBytes: number;
+    totalMailRemainingQuota: number;
+    activeWriteDriveId: string | null;
+  };
+}
+
+export interface InfrastructureSnapshot {
+  shards: InfrastructureShardItem[];
+  drives: InfrastructureDriveItem[];
+  pool: InfrastructurePoolSummary;
+  checkedAt?: string;
+}
+
 export interface DiagnosticsReport {
-  shards: Array<{
-    shardId: string;
-    orgIndex: number;
-    starterIndex: number;
-    database: string;
-    usedBytes: number;
-    maxBytes: number;
-    status: string;
-    latencyMs: number;
-    error: string | null;
-  }>;
-  drives: Array<{
-    driveId: string;
-    label: string;
-    limitBytes: number;
-    usageBytes: number;
-    availableBytes: number;
-    mailRemainingQuota: number;
-    status: string;
-    error: string | null;
-  }>;
+  shards: InfrastructureShardItem[];
+  drives: InfrastructureDriveItem[];
+  pool?: InfrastructurePoolSummary;
   telegram: {
     configured: boolean;
     ok: boolean;
@@ -353,6 +419,9 @@ export interface DiagnosticsReport {
     source?: 'admin' | 'env' | 'none';
     chatId?: string | null;
     autoRelayOnDriveUpload?: boolean;
+    backupEnabled?: boolean;
+    backedUpCount?: number;
+    pendingCount?: number;
   };
   resendConfigured: boolean;
   gasOtpConfigured?: boolean;
@@ -372,6 +441,7 @@ export interface TelegramBridgeConfig {
   chatId: string;
   folderId: string;
   autoRelayOnDriveUpload: boolean;
+  telegramBackupEnabled?: boolean;
   botUsername: string | null;
   source: 'admin' | 'env' | 'none';
   resendConfigured?: boolean;
@@ -390,8 +460,28 @@ export interface DriveTelegramSyncResult {
   uploadedCount: number;
   skippedCount: number;
   failedCount: number;
-  uploaded: Array<{ source: string; fileName: string; fileId?: string; telegramFileId: string }>;
+  uploaded: Array<{ source: string; fileName: string; fileId?: string; telegramFileId: string; telegramMessageId?: number | null }>;
   skipped: Array<{ source: string; fileName: string; reason: string }>;
   failed: Array<{ source: string; fileName: string; error: string }>;
 }
+
+export interface BackupQueueItem extends FileBackupMetadata {
+  kind: 'resource' | 'material' | 'report';
+  id: number;
+  title: string;
+  fileName: string;
+  createdAt: string;
+  downloadUrl: string;
+}
+
+export interface BackupQueueResponse {
+  summary: {
+    totalFiles: number;
+    driveBackedUpCount: number;
+    telegramBackedUpCount: number;
+    telegramPendingCount: number;
+  };
+  items: BackupQueueItem[];
+}
+
 

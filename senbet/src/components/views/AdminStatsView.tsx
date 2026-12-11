@@ -5,6 +5,7 @@ import {
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
+  CloudUpload,
   Database,
   Download,
   FileClock,
@@ -14,11 +15,16 @@ import {
   Link2,
   Mail,
   MessageCircle,
+  Pencil,
+  Plus,
+  Power,
   RefreshCw,
+  RotateCcw,
   Settings2,
   ShieldAlert,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
@@ -33,13 +39,24 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { apiFetch, getSystemSettings, invalidateUploadConfigCache, updateSystemSettings } from '../../utils/api';
+import {
+  apiFetch,
+  downloadAuthenticatedFile,
+  getSystemSettings,
+  invalidateUploadConfigCache,
+  updateSystemSettings,
+} from '../../utils/api';
 import { formatEthiopianDate } from '../../utils/school';
 import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
 import type {
   AuditLogEntry,
+  BackupQueueItem,
+  BackupQueueResponse,
   DiagnosticsReport,
   DriveTelegramSyncResult,
+  InfrastructureDriveItem,
+  InfrastructureShardItem,
+  InfrastructureSnapshot,
   SystemSettings,
   TelegramBridgeConfig,
   UserRecord,
@@ -172,7 +189,7 @@ export function AdminStatsView({
   const [statusMsg, setStatusMsg] = useState('');
   const [attendanceMetric, setAttendanceMetric] = useState<'counts' | 'rate'>('counts');
 
-  // Admin Drive Apps Script, Folder ID & Telegram Bot Sync state
+  // Admin Drive Apps Script, Folder ID & Telegram Permanent Vault state
   const [tgConfig, setTgConfig] = useState<TelegramBridgeConfig | null>(null);
   const [tgDriveScriptUrlInput, setTgDriveScriptUrlInput] = useState('');
   const [tgBotTokenInput, setTgBotTokenInput] = useState('');
@@ -185,7 +202,50 @@ export function AdminStatsView({
   const [gasHmacSecretInput, setGasHmacSecretInput] = useState('');
   const [savingTgConfig, setSavingTgConfig] = useState(false);
   const [syncingDriveToTg, setSyncingDriveToTg] = useState(false);
+  const [restoringKey, setRestoringKey] = useState<string | null>(null);
   const [lastSyncResult, setLastSyncResult] = useState<DriveTelegramSyncResult | null>(null);
+  const [backupQueue, setBackupQueue] = useState<BackupQueueResponse | null>(null);
+
+  // Dynamic Multi-TiDB (50 Shards / 250 GiB) & Multi-Drive (D1..Dn) Pool State
+  const [infra, setInfra] = useState<InfrastructureSnapshot | null>(null);
+  const [showShardForm, setShowShardForm] = useState(false);
+  const [editingShardId, setEditingShardId] = useState<string | null>(null);
+  const [shardOrgIndex, setShardOrgIndex] = useState(1);
+  const [shardStarterIndex, setShardStarterIndex] = useState(1);
+  const [shardHost, setShardHost] = useState('');
+  const [shardUsername, setShardUsername] = useState('');
+  const [shardPassword, setShardPassword] = useState('');
+  const [shardPasswordMask, setShardPasswordMask] = useState('');
+  const [shardDatabase, setShardDatabase] = useState('');
+  const [shardEnabled, setShardEnabled] = useState(true);
+  const [testingShard, setTestingShard] = useState(false);
+  const [savingShard, setSavingShard] = useState(false);
+  const [rebalancingShards, setRebalancingShards] = useState(false);
+  const [shardTestResult, setShardTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [confirmDeleteShardId, setConfirmDeleteShardId] = useState<string | null>(null);
+  const [busyShardId, setBusyShardId] = useState<string | null>(null);
+
+  const [showDriveForm, setShowDriveForm] = useState(false);
+  const [editingDriveId, setEditingDriveId] = useState<string | null>(null);
+  const [driveIdInput, setDriveIdInput] = useState('D1');
+  const [driveLabelInput, setDriveLabelInput] = useState('');
+  const [driveScriptUrlInput, setDriveScriptUrlInput] = useState('');
+  const [driveFolderIdInput, setDriveFolderIdInput] = useState('');
+  const [driveHmacSecretInput, setDriveHmacSecretInput] = useState('');
+  const [driveHmacSecretMask, setDriveHmacSecretMask] = useState('');
+  const [driveEnabled, setDriveEnabled] = useState(true);
+  const [testingDrive, setTestingDrive] = useState(false);
+  const [savingDrive, setSavingDrive] = useState(false);
+  const [probingDrives, setProbingDrives] = useState(false);
+  const [driveTestResult, setDriveTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [confirmDeleteDriveId, setConfirmDeleteDriveId] = useState<string | null>(null);
+  const [busyDriveId, setBusyDriveId] = useState<string | null>(null);
 
   const useEthiopian = (localSettings || systemSettings)?.ethiopian_calendar !== false;
   const allowUniversalExport = (localSettings || systemSettings)?.universal_exports !== false;
@@ -193,6 +253,45 @@ export function AdminStatsView({
   useEffect(() => {
     if (systemSettings) setLocalSettings(systemSettings);
   }, [systemSettings]);
+
+  function applyBridgeConfigToInputs(cfg: TelegramBridgeConfig) {
+    setTgConfig(cfg);
+    setTgDriveScriptUrlInput(cfg.driveScriptUrl || '');
+    setTgChatIdInput(cfg.chatId || '');
+    setTgFolderIdInput(cfg.folderId || '');
+    setTgAutoRelay(cfg.telegramBackupEnabled ?? cfg.autoRelayOnDriveUpload !== false);
+    setResendFromEmailInput(cfg.resendFromEmail || '');
+    setGasOtpUrlInput(cfg.gasOtpUrl || '');
+  }
+
+  function applyInfrastructureSnapshot(snap: InfrastructureSnapshot | null) {
+    if (!snap) return;
+    setInfra(snap);
+    setDiagnostics((prev) =>
+      prev
+        ? {
+            ...prev,
+            shards: snap.shards,
+            drives: snap.drives,
+            pool: snap.pool,
+            tidbConfigured: snap.pool.tidb.activeCount > 0,
+            checkedAt: snap.checkedAt || prev.checkedAt,
+          }
+        : prev
+    );
+  }
+
+  async function refreshBackupStatus() {
+    if (!isSupremeHead) return;
+    const [queueRes, diagRes, infraRes] = await Promise.all([
+      apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
+      apiFetch<DiagnosticsReport>('/api/admin/diagnostics').catch(() => null),
+      apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
+    ]);
+    if (queueRes) setBackupQueue(queueRes);
+    if (diagRes) setDiagnostics(diagRes);
+    if (infraRes) applyInfrastructureSnapshot(infraRes);
+  }
 
   async function loadStats() {
     setLoading(true);
@@ -208,20 +307,16 @@ export function AdminStatsView({
         onSettingsUpdated?.(settingsRes);
       }
       if (isSupremeHead) {
-        const [diagRes, tgRes] = await Promise.all([
+        const [diagRes, tgRes, queueRes, infraRes] = await Promise.all([
           apiFetch<DiagnosticsReport>('/api/admin/diagnostics').catch(() => null),
           apiFetch<{ config: TelegramBridgeConfig }>('/api/admin/telegram-config').catch(() => null),
+          apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
+          apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
         ]);
         if (diagRes) setDiagnostics(diagRes);
-        if (tgRes?.config) {
-          setTgConfig(tgRes.config);
-          setTgDriveScriptUrlInput(tgRes.config.driveScriptUrl || '');
-          setTgChatIdInput(tgRes.config.chatId || '');
-          setTgFolderIdInput(tgRes.config.folderId || '');
-          setTgAutoRelay(tgRes.config.autoRelayOnDriveUpload !== false);
-          setResendFromEmailInput(tgRes.config.resendFromEmail || '');
-          setGasOtpUrlInput(tgRes.config.gasOtpUrl || '');
-        }
+        if (tgRes?.config) applyBridgeConfigToInputs(tgRes.config);
+        if (queueRes) setBackupQueue(queueRes);
+        if (infraRes) applyInfrastructureSnapshot(infraRes);
       }
       if (canViewAuditLogs) {
         const auditRes = await apiFetch<{ auditLogs: AuditLogEntry[] }>('/api/audit-logs').catch(() => null);
@@ -265,11 +360,377 @@ export function AdminStatsView({
         method: 'POST',
       });
       setDiagnostics(res);
-      setStatusMsg('የ50 TiDB፣ Drive፣ Telegram እና Resend የጤና ምርመራ ተጠናቋል።');
+      if (res.pool) {
+        setInfra({
+          shards: res.shards,
+          drives: res.drives,
+          pool: res.pool,
+          checkedAt: res.checkedAt,
+        });
+      }
+      setStatusMsg('የTiDB Shards፣ Google Drive، Telegram እና Resend የጤና ምርመራ ተጠናቋል።');
     } catch (err: any) {
       setError(err.message || 'የጤና ምርመራው አልተሳካም።');
     } finally {
       setProbing(false);
+    }
+  }
+
+  function openNewShardForm() {
+    const existingIds = new Set((infra?.shards || []).map((s) => s.shardId.toLowerCase()));
+    let nextOrg = 1;
+    let nextStarter = 1;
+    outer: for (let o = 1; o <= 10; o++) {
+      for (let st = 1; st <= 5; st++) {
+        const id = `org${String(o).padStart(2, '0')}_s${st}`;
+        if (!existingIds.has(id)) {
+          nextOrg = o;
+          nextStarter = st;
+          break outer;
+        }
+      }
+    }
+    setEditingShardId(null);
+    setShardOrgIndex(nextOrg);
+    setShardStarterIndex(nextStarter);
+    setShardHost('');
+    setShardUsername('');
+    setShardPassword('');
+    setShardPasswordMask('');
+    setShardDatabase('');
+    setShardEnabled(true);
+    setShardTestResult(null);
+    setShowShardForm(true);
+  }
+
+  function openEditShardForm(shard: InfrastructureShardItem) {
+    setEditingShardId(shard.shardId);
+    setShardOrgIndex(shard.orgIndex);
+    setShardStarterIndex(shard.starterIndex);
+    setShardHost(shard.host || '');
+    setShardUsername(shard.username || '');
+    setShardPassword('');
+    setShardPasswordMask(shard.passwordMask || '');
+    setShardDatabase(shard.database || '');
+    setShardEnabled(shard.enabled !== false);
+    setShardTestResult(null);
+    setShowShardForm(true);
+  }
+
+  async function handleTestTiDbShard() {
+    if (!isSupremeHead) return;
+    setTestingShard(true);
+    setShardTestResult(null);
+    setError('');
+    try {
+      const shardId = `org${String(shardOrgIndex).padStart(2, '0')}_s${shardStarterIndex}`;
+      const res = await apiFetch<{
+        ok: boolean;
+        shardId: string;
+        usedBytes: number;
+        maxBytes: number;
+        status: string;
+        latencyMs: number;
+      }>('/api/admin/tidb-shards/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          shardId,
+          orgIndex: shardOrgIndex,
+          starterIndex: shardStarterIndex,
+          host: shardHost.trim(),
+          username: shardUsername.trim(),
+          password: shardPassword.trim() || undefined,
+          database: shardDatabase.trim(),
+        }),
+      });
+      setShardTestResult({
+        ok: true,
+        message: `${res.shardId} ግንኙነት ተሳክቷል (${res.latencyMs} ms · ጥቅም ላይ፡ ${formatBytes(res.usedBytes)} / ${formatBytes(res.maxBytes)})`,
+      });
+    } catch (err: any) {
+      setShardTestResult({
+        ok: false,
+        message: err.message || 'የTiDB ግንኙነት ሙከራ አልተሳካም።',
+      });
+    } finally {
+      setTestingShard(false);
+    }
+  }
+
+  async function handleSaveTiDbShard(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isSupremeHead) return;
+    setSavingShard(true);
+    setError('');
+    setStatusMsg('');
+    setShardTestResult(null);
+    try {
+      const shardId = `org${String(shardOrgIndex).padStart(2, '0')}_s${shardStarterIndex}`;
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean; shardId: string; latencyMs: number }>(
+        '/api/admin/tidb-shards',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            shardId,
+            orgIndex: shardOrgIndex,
+            starterIndex: shardStarterIndex,
+            host: shardHost.trim(),
+            username: shardUsername.trim(),
+            password: shardPassword.trim() || undefined,
+            database: shardDatabase.trim(),
+            enabled: shardEnabled,
+          }),
+        }
+      );
+      applyInfrastructureSnapshot(res);
+      setShowShardForm(false);
+      setShardPassword('');
+      setStatusMsg(`${res.shardId} ተረጋግጦ Schema ተዘጋጅቷል (${res.latencyMs} ms)።`);
+    } catch (err: any) {
+      setError(err.message || 'የTiDB Shard ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingShard(false);
+    }
+  }
+
+  async function handleToggleTiDbShard(shard: InfrastructureShardItem) {
+    if (!isSupremeHead || !shard.host || !shard.username || !shard.database) return;
+    setBusyShardId(shard.shardId);
+    setError('');
+    setStatusMsg('');
+    try {
+      const nextEnabled = shard.enabled === false;
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean }>('/api/admin/tidb-shards', {
+        method: 'POST',
+        body: JSON.stringify({
+          shardId: shard.shardId,
+          orgIndex: shard.orgIndex,
+          starterIndex: shard.starterIndex,
+          host: shard.host,
+          username: shard.username,
+          database: shard.database,
+          enabled: nextEnabled,
+        }),
+      });
+      applyInfrastructureSnapshot(res);
+      setStatusMsg(`${shard.shardId} ${nextEnabled ? 'ነቅቷል (ACTIVE)' : 'ታግዷል (DISABLED)'}።`);
+    } catch (err: any) {
+      setError(err.message || 'የShard ሁኔታ መቀየር አልተቻለም።');
+    } finally {
+      setBusyShardId(null);
+    }
+  }
+
+  async function handleDeleteTiDbShard(shardId: string) {
+    if (!isSupremeHead) return;
+    setBusyShardId(shardId);
+    setError('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean }>(
+        `/api/admin/tidb-shards/${encodeURIComponent(shardId)}`,
+        { method: 'DELETE' }
+      );
+      applyInfrastructureSnapshot(res);
+      setConfirmDeleteShardId(null);
+      setStatusMsg(`${shardId} ከስርዓቱ ተወግዷል።`);
+    } catch (err: any) {
+      setError(err.message || 'Shard ማጥፋት አልተቻለም።');
+    } finally {
+      setBusyShardId(null);
+    }
+  }
+
+  async function handleRebalanceTiDbShards() {
+    if (!isSupremeHead) return;
+    setRebalancingShards(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean; reclaimedRecords: number }>(
+        '/api/admin/tidb-shards/rebalance',
+        { method: 'POST', body: JSON.stringify({ reclaim: true }) }
+      );
+      applyInfrastructureSnapshot(res);
+      setStatusMsg(
+        `የTiDB Shards ሚዛን ታድሷል (${res.shards.length} Shards ተመርምረዋል · Active target: ${res.pool.tidb.activeWriteShardId || 'KV Fallback'})።`
+      );
+    } catch (err: any) {
+      setError(err.message || 'የTiDB ሚዛን ማደስ አልተቻለም።');
+    } finally {
+      setRebalancingShards(false);
+    }
+  }
+
+  function openNewDriveForm() {
+    const existingIds = new Set((infra?.drives || []).map((d) => d.driveId.toUpperCase()));
+    let nextIdx = 1;
+    while (existingIds.has(`D${nextIdx}`)) nextIdx++;
+    setEditingDriveId(null);
+    setDriveIdInput(`D${nextIdx}`);
+    setDriveLabelInput(`Drive #${nextIdx}`);
+    setDriveScriptUrlInput('');
+    setDriveFolderIdInput('');
+    setDriveHmacSecretInput('');
+    setDriveHmacSecretMask('');
+    setDriveEnabled(true);
+    setDriveTestResult(null);
+    setShowDriveForm(true);
+  }
+
+  function openEditDriveForm(drive: InfrastructureDriveItem) {
+    setEditingDriveId(drive.driveId);
+    setDriveIdInput(drive.driveId);
+    setDriveLabelInput(drive.label || `Drive #${drive.driveId.slice(1)}`);
+    setDriveScriptUrlInput(drive.scriptUrl || '');
+    setDriveFolderIdInput(drive.folderId || '');
+    setDriveHmacSecretInput('');
+    setDriveHmacSecretMask(drive.hmacSecretMask || '');
+    setDriveEnabled(drive.enabled !== false);
+    setDriveTestResult(null);
+    setShowDriveForm(true);
+  }
+
+  async function handleTestDriveAccount() {
+    if (!isSupremeHead) return;
+    setTestingDrive(true);
+    setDriveTestResult(null);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        driveId: string;
+        limitBytes: number;
+        usageBytes: number;
+        availableBytes: number;
+        mailRemainingQuota: number;
+      }>('/api/admin/drive-accounts/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          driveId: driveIdInput.trim().toUpperCase(),
+          scriptUrl: driveScriptUrlInput.trim(),
+          hmacSecret: driveHmacSecretInput.trim() || undefined,
+        }),
+      });
+      setDriveTestResult({
+        ok: true,
+        message: `${res.driveId} ተሳክቷል · ቀሪ ቦታ: ${formatBytes(res.availableBytes)} / ${formatBytes(res.limitBytes)} · MailApp: ${res.mailRemainingQuota}/ቀን`,
+      });
+    } catch (err: any) {
+      setDriveTestResult({
+        ok: false,
+        message: err.message || 'የGoogle Drive ሙከራ አልተሳካም።',
+      });
+    } finally {
+      setTestingDrive(false);
+    }
+  }
+
+  async function handleSaveDriveAccount(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isSupremeHead) return;
+    setSavingDrive(true);
+    setError('');
+    setStatusMsg('');
+    setDriveTestResult(null);
+    try {
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean; driveId: string; gasSynced?: boolean }>(
+        '/api/admin/drive-accounts',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            driveId: driveIdInput.trim().toUpperCase(),
+            label: driveLabelInput.trim(),
+            scriptUrl: driveScriptUrlInput.trim(),
+            folderId: driveFolderIdInput.trim(),
+            hmacSecret: driveHmacSecretInput.trim() || undefined,
+            enabled: driveEnabled,
+          }),
+        }
+      );
+      applyInfrastructureSnapshot(res);
+      invalidateUploadConfigCache();
+      setShowDriveForm(false);
+      setDriveHmacSecretInput('');
+      if (res.driveId === 'D1') {
+        const tgRes = await apiFetch<{ config: TelegramBridgeConfig }>('/api/admin/telegram-config').catch(() => null);
+        if (tgRes?.config) applyBridgeConfigToInputs(tgRes.config);
+      }
+      setStatusMsg(
+        `${res.driveId} ተረጋግጦ ተቀምጧል${res.gasSynced ? ' · Telegram Vault Config ወደ Apps Script ተልኳል።' : '።'}`
+      );
+    } catch (err: any) {
+      setError(err.message || 'የGoogle Drive አካውንት ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingDrive(false);
+    }
+  }
+
+  async function handleToggleDriveAccount(drive: InfrastructureDriveItem) {
+    if (!isSupremeHead || !drive.scriptUrl) return;
+    setBusyDriveId(drive.driveId);
+    setError('');
+    setStatusMsg('');
+    try {
+      const nextEnabled = drive.enabled === false;
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean }>('/api/admin/drive-accounts', {
+        method: 'POST',
+        body: JSON.stringify({
+          driveId: drive.driveId,
+          label: drive.label,
+          scriptUrl: drive.scriptUrl,
+          folderId: drive.folderId || '',
+          enabled: nextEnabled,
+        }),
+      });
+      applyInfrastructureSnapshot(res);
+      invalidateUploadConfigCache();
+      setStatusMsg(`${drive.driveId} ${nextEnabled ? 'ነቅቷል (ACTIVE)' : 'ታግዷል (DISABLED)'}።`);
+    } catch (err: any) {
+      setError(err.message || 'የDrive ሁኔታ መቀየር አልተቻለም።');
+    } finally {
+      setBusyDriveId(null);
+    }
+  }
+
+  async function handleDeleteDriveAccount(driveId: string) {
+    if (!isSupremeHead) return;
+    setBusyDriveId(driveId);
+    setError('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<InfrastructureSnapshot & { ok: boolean }>(
+        `/api/admin/drive-accounts/${encodeURIComponent(driveId)}`,
+        { method: 'DELETE' }
+      );
+      applyInfrastructureSnapshot(res);
+      invalidateUploadConfigCache();
+      setConfirmDeleteDriveId(null);
+      if (driveId === 'D1') {
+        const tgRes = await apiFetch<{ config: TelegramBridgeConfig }>('/api/admin/telegram-config').catch(() => null);
+        if (tgRes?.config) applyBridgeConfigToInputs(tgRes.config);
+      }
+      setStatusMsg(`${driveId} ከDrive ቋት ተወግዷል።`);
+    } catch (err: any) {
+      setError(err.message || 'Drive አካውንቱን ማጥፋት አልተቻለም።');
+    } finally {
+      setBusyDriveId(null);
+    }
+  }
+
+  async function handleProbeDrives() {
+    if (!isSupremeHead) return;
+    setProbingDrives(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure?probe=1');
+      applyInfrastructureSnapshot(res);
+      setStatusMsg('የሁሉም Google Drive አካውንቶች ኮታ ታድሷል።');
+    } catch (err: any) {
+      setError(err.message || 'የDrive ኮታ ማደስ አልተቻለም።');
+    } finally {
+      setProbingDrives(false);
     }
   }
 
@@ -295,25 +756,26 @@ export function AdminStatsView({
           chatId: tgChatIdInput.trim(),
           folderId: tgFolderIdInput.trim(),
           autoRelayOnDriveUpload: tgAutoRelay,
+          telegramBackupEnabled: tgAutoRelay,
           resendApiKey: resendApiKeyInput.trim() || undefined,
           resendFromEmail: resendFromEmailInput.trim(),
           gasOtpUrl: gasOtpUrlInput.trim(),
           gasHmacSecret: gasHmacSecretInput.trim() || undefined,
         }),
       });
-      setTgConfig(res.config);
+      applyBridgeConfigToInputs(res.config);
       invalidateUploadConfigCache();
-      setTgDriveScriptUrlInput(res.config.driveScriptUrl || '');
       setTgBotTokenInput('');
-      setTgChatIdInput(res.config.chatId || '');
-      setTgFolderIdInput(res.config.folderId || '');
-      setTgAutoRelay(res.config.autoRelayOnDriveUpload !== false);
       setResendApiKeyInput('');
-      setResendFromEmailInput(res.config.resendFromEmail || '');
-      setGasOtpUrlInput(res.config.gasOtpUrl || '');
       setGasHmacSecretInput('');
-      const diagRes = await apiFetch<DiagnosticsReport>('/api/admin/diagnostics?probe=1', { method: 'POST' }).catch(() => null);
+      const [diagRes, queueRes, infraRes] = await Promise.all([
+        apiFetch<DiagnosticsReport>('/api/admin/diagnostics?probe=1', { method: 'POST' }).catch(() => null),
+        apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
+        apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
+      ]);
       if (diagRes) setDiagnostics(diagRes);
+      if (queueRes) setBackupQueue(queueRes);
+      if (infraRes) applyInfrastructureSnapshot(infraRes);
       const tgLabel = res.config.configured
         ? `${res.botUsername ? `@${res.botUsername}` : 'Telegram Bot'} (${res.config.chatId})`
         : 'Google Drive';
@@ -339,16 +801,12 @@ export function AdminStatsView({
       const res = await apiFetch<{ config: TelegramBridgeConfig }>('/api/admin/telegram-config', {
         method: 'DELETE',
       });
-      setTgConfig(res.config);
+      applyBridgeConfigToInputs(res.config);
       invalidateUploadConfigCache();
-      setTgDriveScriptUrlInput(res.config.driveScriptUrl || '');
       setTgBotTokenInput('');
-      setTgChatIdInput(res.config.chatId || '');
-      setTgFolderIdInput(res.config.folderId || '');
       setResendApiKeyInput('');
-      setResendFromEmailInput(res.config.resendFromEmail || '');
-      setGasOtpUrlInput(res.config.gasOtpUrl || '');
       setGasHmacSecretInput('');
+      await refreshBackupStatus();
       setStatusMsg('በአስተዳዳሪ የተቀመጠው የDrive፣ Telegram እና Email OTP ውቅር ተሰርዟል።');
     } catch (err: any) {
       setError(err.message || 'ውቅሩን ማጥፋት አልተቻለም።');
@@ -371,6 +829,7 @@ export function AdminStatsView({
         }),
       });
       setLastSyncResult(res);
+      await refreshBackupStatus();
       setStatusMsg(
         `የDrive -> Telegram ማመሳሰል ተጠናቋል፡ ${res.uploadedCount} ተጭነዋል፣ ${res.skippedCount} ታልፈዋል፣ ${res.failedCount} አልተሳኩም።`
       );
@@ -378,6 +837,20 @@ export function AdminStatsView({
       setError(err.message || 'ከDrive አቃፊ ወደ Telegram መላክ አልተቻለም።');
     } finally {
       setSyncingDriveToTg(false);
+    }
+  }
+
+  async function handleRestoreFromTelegram(item: BackupQueueItem) {
+    if (!item.restoreUrl) return;
+    const key = `${item.kind}:${item.id}`;
+    setRestoringKey(key);
+    setError('');
+    try {
+      await downloadAuthenticatedFile(item.restoreUrl, item.fileName);
+    } catch (err: any) {
+      setError(err.message || 'ፋይሉን ከTelegram መመለስ አልተቻለም።');
+    } finally {
+      setRestoringKey(null);
     }
   }
 
@@ -855,17 +1328,17 @@ export function AdminStatsView({
         </div>
       )}
 
-      {/* ADMIN DRIVE APPS SCRIPT & TELEGRAM AUTO-UPLOAD CONFIG (shown in Settings & Diagnostics for Head) */}
+      {/* ADMIN PERMANENT STORAGE BACKUP CONFIG (Google Drive + Telegram Vault) */}
       {(section === 'settings' || section === 'diagnostics') && isSupremeHead && (
         <div className="glass-card rounded-2xl p-6 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/15 pb-3">
             <div>
               <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
-                <MessageCircle className="h-4 w-4 text-sky-300" />
-                <span>የGoogle Drive Apps Script እና Telegram ራስ-ሰር መላኪያ (Standalone Settings)</span>
+                <CloudUpload className="h-4 w-4 text-sky-300" />
+                <span>Permanent Storage Backup (Google Drive + Telegram Vault)</span>
               </h3>
               <p className="mt-1 text-xs text-white/70">
-                ምንም .env ሚስጥር ሳያስፈልግ Google Apps Script Web App URL፣ Drive Folder ID፣ Telegram Bot Token እና Chat ID እዚህ ያስገቡ። ፋይል ሲጫን ወደ Drive አቃፊ ተቀምጦ በራስ-ሰር ወደ Telegram ይላካል።
+                ምንም .env ሚስጥር ሳያስፈልግ Google Apps Script Web App URL እና Telegram Permanent Vault እዚህ ያዋቅሩ።
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -882,171 +1355,185 @@ export function AdminStatsView({
               </span>
               <span
                 className={`rounded-full border px-3 py-1 text-[11px] font-bold ${
-                  tgConfig?.configured
+                  tgConfig?.configured && tgConfig?.telegramBackupEnabled !== false
                     ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
                     : 'border-amber-400/40 bg-amber-500/15 text-amber-200'
                 }`}
               >
                 {tgConfig?.configured
                   ? `Telegram${tgConfig.botUsername ? ` (@${tgConfig.botUsername})` : ''} · ${
-                      tgConfig.source === 'admin' ? 'Admin UI' : 'Env Fallback'
+                      tgConfig.telegramBackupEnabled !== false ? 'ON' : 'OFF'
                     }`
                   : 'Telegram አልተዋቀረም'}
               </span>
             </div>
           </div>
 
-          <form onSubmit={handleSaveTelegramConfig} className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="space-y-1.5 md:col-span-2">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <Link2 className="h-3.5 w-3.5 text-emerald-300" />
-                <span>Google Apps Script Web App URL (Code.gs)</span>
-              </label>
-              <input
-                type="url"
-                value={tgDriveScriptUrlInput}
-                onChange={(e) => setTgDriveScriptUrlInput(e.target.value)}
-                placeholder="https://script.google.com/macros/s/AKfycb.../exec"
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <HardDrive className="h-3.5 w-3.5 text-amber-300" />
-                <span>Google Drive Folder ID</span>
-              </label>
-              <input
-                type="text"
-                value={tgFolderIdInput}
-                onChange={(e) => setTgFolderIdInput(e.target.value)}
-                placeholder="ባዶ ከሆነ የCode.gs ነባሪ አቃፊ ይጠቀማል"
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <MessageCircle className="h-3.5 w-3.5 text-sky-300" />
-                <span>Telegram Chat ID (Group / Channel)</span>
-              </label>
-              <input
-                type="text"
-                value={tgChatIdInput}
-                onChange={(e) => setTgChatIdInput(e.target.value)}
-                placeholder="-1001234567890 ወይም @channel_username"
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <KeyRound className="h-3.5 w-3.5 text-amber-300" />
-                <span>Telegram Bot Token</span>
-              </label>
-              <input
-                type="password"
-                autoComplete="off"
-                value={tgBotTokenInput}
-                onChange={(e) => setTgBotTokenInput(e.target.value)}
-                placeholder={
-                  tgConfig?.botTokenConfigured
-                    ? `ተቀምጧል (${tgConfig.botTokenMask}) — ለመቀየር አዲስ Token ያስገቡ`
-                    : '123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
-                }
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
-            </div>
-
-            <div className="flex items-center justify-between rounded-xl border border-white/15 bg-white/5 px-4 py-3">
-              <div>
-                <p className="text-xs font-semibold text-white">Drive ፋይል ሲያገኝ በራስ-ሰር ወደ Telegram ላክ</p>
-                <p className="mt-0.5 text-[11px] text-white/65">
-                  ፋይል ወደ Drive ሲገባ ወይም በአቃፊ ውስጥ ሲገኝ ቀጥታ ወደ Telegram ያስተላልፋል
-                </p>
+          <form onSubmit={handleSaveTelegramConfig} className="space-y-5">
+            {/* Google Drive Primary */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <Link2 className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Google Apps Script Web App URL (Code.gs)</span>
+                </label>
+                <input
+                  type="url"
+                  value={tgDriveScriptUrlInput}
+                  onChange={(e) => setTgDriveScriptUrlInput(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                  className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                />
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={tgAutoRelay}
-                onClick={() => setTgAutoRelay((v) => !v)}
-                className={`rounded-full border px-3.5 py-1 text-[11px] font-bold transition-colors ${
-                  tgAutoRelay
-                    ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
-                    : 'border-white/20 bg-white/10 text-white/70'
-                }`}
-              >
-                {tgAutoRelay ? 'ON' : 'OFF'}
-              </button>
+
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <HardDrive className="h-3.5 w-3.5 text-amber-300" />
+                  <span>Google Drive Folder ID</span>
+                </label>
+                <input
+                  type="text"
+                  value={tgFolderIdInput}
+                  onChange={(e) => setTgFolderIdInput(e.target.value)}
+                  placeholder="ባዶ ከሆነ የCode.gs ነባሪ አቃፊ ይጠቀማል"
+                  className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                />
+              </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <Mail className="h-3.5 w-3.5 text-amber-300" />
-                <span>Resend API Key (አማራጭ OTP Email)</span>
-              </label>
-              <input
-                type="password"
-                autoComplete="off"
-                value={resendApiKeyInput}
-                onChange={(e) => setResendApiKeyInput(e.target.value)}
-                placeholder={
-                  tgConfig?.resendConfigured
-                    ? `ተቀምጧል (${tgConfig.resendApiKeyMask}) — ለመቀየር አዲስ Key ያስገቡ`
-                    : 're_xxxxxxxxxxxxxxxxxxxxxxxxxx'
-                }
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
+            {/* Backup Target 1: Telegram Permanent Vault */}
+            <div className="rounded-xl border border-sky-400/25 bg-sky-950/20 p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-2.5">
+                <div>
+                  <h4 className="inline-flex items-center gap-2 text-xs font-bold text-white">
+                    <MessageCircle className="h-4 w-4 text-sky-300" />
+                    <span>1. Telegram Permanent Vault (telegram_backup_enabled)</span>
+                  </h4>
+                  <p className="mt-0.5 text-[11px] text-white/65">
+                    ፋይል ሲጫን በራስ-ሰር ወደ Telegram ቋሚ ቻናል/ቡድን ተልኮ የፋይሉ file_id እና message_id ይመዘገባል
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={tgAutoRelay}
+                  onClick={() => setTgAutoRelay((v) => !v)}
+                  className={`rounded-full border px-3.5 py-1 text-[11px] font-bold transition-colors ${
+                    tgAutoRelay
+                      ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+                      : 'border-white/20 bg-white/10 text-white/70'
+                  }`}
+                >
+                  {tgAutoRelay ? 'Telegram Vault ON' : 'Telegram Vault OFF'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                    <KeyRound className="h-3.5 w-3.5 text-amber-300" />
+                    <span>Telegram Bot Token (telegram_bot_token)</span>
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={tgBotTokenInput}
+                    onChange={(e) => setTgBotTokenInput(e.target.value)}
+                    placeholder={
+                      tgConfig?.botTokenConfigured
+                        ? `ተቀምጧል (${tgConfig.botTokenMask}) — ለመቀየር አዲስ Token ያስገቡ`
+                        : '123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+                    }
+                    className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                    <MessageCircle className="h-3.5 w-3.5 text-sky-300" />
+                    <span>Telegram Chat ID (telegram_chat_id)</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={tgChatIdInput}
+                    onChange={(e) => setTgChatIdInput(e.target.value)}
+                    placeholder="-1001234567890 ወይም @channel_username"
+                    className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <Mail className="h-3.5 w-3.5 text-sky-300" />
-                <span>Sender Email (From Address)</span>
-              </label>
-              <input
-                type="text"
-                value={resendFromEmailInput}
-                onChange={(e) => setResendFromEmailInput(e.target.value)}
-                placeholder="SENBET Portal <onboarding@resend.dev>"
-                className="glass-input w-full px-3.5 py-2.5 text-xs"
-              />
+            {/* Optional Email OTP / HMAC fields */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <Mail className="h-3.5 w-3.5 text-amber-300" />
+                  <span>Resend API Key (አማራጭ OTP Email)</span>
+                </label>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={resendApiKeyInput}
+                  onChange={(e) => setResendApiKeyInput(e.target.value)}
+                  placeholder={
+                    tgConfig?.resendConfigured
+                      ? `ተቀምጧል (${tgConfig.resendApiKeyMask}) — ለመቀየር አዲስ Key ያስገቡ`
+                      : 're_xxxxxxxxxxxxxxxxxxxxxxxxxx'
+                  }
+                  className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <Mail className="h-3.5 w-3.5 text-sky-300" />
+                  <span>Sender Email (From Address)</span>
+                </label>
+                <input
+                  type="text"
+                  value={resendFromEmailInput}
+                  onChange={(e) => setResendFromEmailInput(e.target.value)}
+                  placeholder="SENBET Portal <onboarding@resend.dev>"
+                  className="glass-input w-full px-3.5 py-2.5 text-xs"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <Link2 className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Dedicated OTP Script URL (አማራጭ)</span>
+                </label>
+                <input
+                  type="url"
+                  value={gasOtpUrlInput}
+                  onChange={(e) => setGasOtpUrlInput(e.target.value)}
+                  placeholder="ባዶ ከሆነ ከላይ ያለውን Code.gs URL ይጠቀማል"
+                  className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <KeyRound className="h-3.5 w-3.5 text-rose-300" />
+                  <span>Apps Script HMAC Secret (አማራጭ)</span>
+                </label>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={gasHmacSecretInput}
+                  onChange={(e) => setGasHmacSecretInput(e.target.value)}
+                  placeholder={
+                    tgConfig?.gasHmacSecretConfigured
+                      ? `ተቀምጧል (${tgConfig.gasHmacSecretMask}) — ለመቀየር ያስገቡ`
+                      : 'ከCode.gs HMAC_SECRET ጋር የሚመሳሰል ሚስጥር'
+                  }
+                  className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
+                />
+              </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <Link2 className="h-3.5 w-3.5 text-emerald-300" />
-                <span>Dedicated OTP Script URL (አማራጭ)</span>
-              </label>
-              <input
-                type="url"
-                value={gasOtpUrlInput}
-                onChange={(e) => setGasOtpUrlInput(e.target.value)}
-                placeholder="ባዶ ከሆነ ከላይ ያለውን Code.gs URL ይጠቀማል"
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <KeyRound className="h-3.5 w-3.5 text-rose-300" />
-                <span>Apps Script HMAC Secret (አማራጭ)</span>
-              </label>
-              <input
-                type="password"
-                autoComplete="off"
-                value={gasHmacSecretInput}
-                onChange={(e) => setGasHmacSecretInput(e.target.value)}
-                placeholder={
-                  tgConfig?.gasHmacSecretConfigured
-                    ? `ተቀምጧል (${tgConfig.gasHmacSecretMask}) — ለመቀየር ያስገቡ`
-                    : 'ከCode.gs HMAC_SECRET ጋር የሚመሳሰል ሚስጥር'
-                }
-                className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5 md:col-span-2">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="submit"
                 disabled={savingTgConfig}
@@ -1065,8 +1552,8 @@ export function AdminStatsView({
                 <FolderSync className="h-3.5 w-3.5" />
                 <span>
                   {syncingDriveToTg
-                    ? 'ከDrive አቃፊ ወደ Telegram በመላክ ላይ...'
-                    : 'ከDrive አቃፊ ወደ Telegram አሁን ላክ (Sync Folder)'}
+                    ? 'ወደ Telegram በመላክ ላይ...'
+                    : 'Sync All Pending → Telegram'}
                 </span>
               </button>
 
@@ -1123,6 +1610,622 @@ export function AdminStatsView({
               )}
             </div>
           )}
+
+        </div>
+      )}
+
+      {/* MULTI-TIDB CLOUD SHARDS & MULTI-GOOGLE-DRIVE POOL MANAGER */}
+      {(section === 'settings' || section === 'diagnostics') && isSupremeHead && (
+        <div className="space-y-6">
+          {/* 1. TiDB Cloud Multi-Shard Pool (Up to 50 Shards / 250 GiB) */}
+          <div className="glass-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/15 pb-3">
+              <div>
+                <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
+                  <Database className="h-4 w-4 text-sky-300" />
+                  <span>TiDB Cloud Multi-Shard Pool (Up to 50 Starter Shards · 250 GiB)</span>
+                </h3>
+                <p className="mt-1 text-xs text-white/70">
+                  እያንዳንዱ TiDB Starter 4.5 GiB (90% Soft Cap) ሲሞላ በራስ-ሰር ወደ ቀጣዩ Shard ይሸጋገራል — ምንም .env ሳያስፈልግ እዚህ ያክሉ።
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={rebalancingShards}
+                  onClick={handleRebalanceTiDbShards}
+                  className="glass-btn-secondary px-3 py-1.5 text-xs"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${rebalancingShards ? 'animate-spin' : ''}`} />
+                  <span>{rebalancingShards ? 'በማደስ ላይ...' : 'Refresh & Rebalance'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={(infra?.shards.length || 0) >= 50}
+                  onClick={openNewShardForm}
+                  className="glass-btn-primary px-3 py-1.5 text-xs"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>አዲስ TiDB Shard ጨምር</span>
+                </button>
+              </div>
+            </div>
+
+            {infra && (
+              <div className="rounded-xl border border-white/15 bg-white/5 p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-white">
+                    ንቁ Shards: <span className="font-mono text-sky-200">{infra.pool.tidb.activeCount} / 50</span> · ጠቅላላ አቅም:{' '}
+                    <span className="font-mono text-emerald-200">{formatBytes(infra.pool.tidb.physicalCapacityBytes)}</span> / 250 GiB
+                  </span>
+                  <span className="font-mono text-white/80">
+                    Active Write Target:{' '}
+                    <strong className="text-amber-200">
+                      {infra.pool.tidb.activeWriteShardId || 'KV Fallback (No TiDB)'}
+                    </strong>
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
+                  <div
+                    className="h-full rounded-full bg-sky-400 transition-all"
+                    style={{
+                      width: `${
+                        infra.pool.tidb.softCapTotalBytes > 0
+                          ? Math.min(100, Math.round((infra.pool.tidb.totalUsedBytes / infra.pool.tidb.softCapTotalBytes) * 100))
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 font-mono text-[11px] text-white/65 tabular-nums">
+                  <span>
+                    ጥቅም ላይ የዋለ: {formatBytes(infra.pool.tidb.totalUsedBytes)} / {formatBytes(infra.pool.tidb.softCapTotalBytes)} (Soft Cap)
+                  </span>
+                  <span>የተዋቀሩ Shards: {infra.pool.tidb.configuredCount}</span>
+                </div>
+              </div>
+            )}
+
+            {showShardForm && (
+              <form onSubmit={handleSaveTiDbShard} className="rounded-xl border border-sky-400/30 bg-sky-950/25 p-4 space-y-4">
+                <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                  <h4 className="text-xs font-bold text-white">
+                    {editingShardId ? `TiDB Shard ማስተካከያ (${editingShardId})` : 'አዲስ TiDB Cloud Starter Shard መመዝገቢያ'}
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setShowShardForm(false)}
+                    className="text-white/60 hover:text-white"
+                    aria-label="ዝጋ"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Org ቁጥር (1–10)</label>
+                    <select
+                      disabled={Boolean(editingShardId)}
+                      value={shardOrgIndex}
+                      onChange={(e) => setShardOrgIndex(Number(e.target.value))}
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    >
+                      {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+                        <option key={n} value={n} className="bg-slate-900 text-white">
+                          Org {String(n).padStart(2, '0')}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Starter ቁጥር (1–5)</label>
+                    <select
+                      disabled={Boolean(editingShardId)}
+                      value={shardStarterIndex}
+                      onChange={(e) => setShardStarterIndex(Number(e.target.value))}
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option key={n} value={n} className="bg-slate-900 text-white">
+                          Starter #{n}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">የሚሰጠው Shard Slot</label>
+                    <div className="glass-input flex items-center justify-between px-3 py-2 text-xs font-mono font-bold text-amber-200">
+                      <span>{`org${String(shardOrgIndex).padStart(2, '0')}_s${shardStarterIndex}`}</span>
+                      <button
+                        type="button"
+                        onClick={() => setShardEnabled((v) => !v)}
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                          shardEnabled
+                            ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                            : 'border-white/20 bg-white/10 text-white/60'
+                        }`}
+                      >
+                        {shardEnabled ? 'ENABLED' : 'DISABLED'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">TiDB Hostname</label>
+                    <input
+                      type="text"
+                      required
+                      value={shardHost}
+                      onChange={(e) => setShardHost(e.target.value)}
+                      placeholder="gateway01.us-west-2.prod.aws.tidbcloud.com"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Database Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={shardDatabase}
+                      onChange={(e) => setShardDatabase(e.target.value)}
+                      placeholder="senbet_db"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Username</label>
+                    <input
+                      type="text"
+                      required
+                      value={shardUsername}
+                      onChange={(e) => setShardUsername(e.target.value)}
+                      placeholder="3xxxxxxxxxx.root"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Password</label>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      required={!editingShardId}
+                      value={shardPassword}
+                      onChange={(e) => setShardPassword(e.target.value)}
+                      placeholder={
+                        editingShardId && shardPasswordMask
+                          ? `ተቀምጧል (${shardPasswordMask}) — ባዶ ከተዉት ይቀጥላል`
+                          : 'TiDB Cloud Password'
+                      }
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                {shardTestResult && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      shardTestResult.ok
+                        ? 'border-emerald-400/35 bg-emerald-950/60 text-emerald-100'
+                        : 'border-rose-400/35 bg-rose-950/60 text-rose-100'
+                    }`}
+                  >
+                    {shardTestResult.message}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={testingShard || savingShard}
+                    onClick={handleTestTiDbShard}
+                    className="glass-btn-secondary px-3 py-2 text-xs"
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                    <span>{testingShard ? 'በመሞከር ላይ...' : 'ግንኙነት ሞክር (Test Connection)'}</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingShard || testingShard}
+                    className="glass-btn-primary px-3 py-2 text-xs"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>{savingShard ? 'Schema በማዘጋጀት ላይ...' : 'አስቀምጥ እና Schema አዘጋጅ'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {!infra || infra.shards.length === 0 ? (
+              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-xs text-white/70">
+                ምንም TiDB Shard አልተዋቀረም — ድረ-ገጹ አሁን በCloudflare KV fallback ሁኔታ ያለ ችግር ይሰራል። ከላይ <strong className="text-white">+ አዲስ TiDB Shard ጨምር</strong> የሚለውን በመጫን እስከ 50 Starters (250 GiB) መጨመር ይችላሉ።
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {infra.shards.map((s) => {
+                  const pct = s.maxBytes > 0 ? Math.min(100, Math.round((s.usedBytes / s.maxBytes) * 100)) : 0;
+                  const barColor = pct >= 90 || s.status === 'FULL' ? 'bg-rose-400' : pct >= 75 ? 'bg-amber-400' : 'bg-emerald-400';
+                  const isBusy = busyShardId === s.shardId;
+                  return (
+                    <div key={s.shardId} className="rounded-xl border border-white/15 bg-white/[0.04] p-4 space-y-2.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-sm font-bold text-white">{s.shardId}</span>
+                            <span className="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/75">
+                              {s.source === 'env' ? 'ENV' : 'ADMIN'}
+                            </span>
+                            {infra.pool.tidb.activeWriteShardId === s.shardId && (
+                              <span className="rounded border border-emerald-400/35 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                                WRITE TARGET
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 truncate font-mono text-[11px] text-white/60">
+                            {s.database} · {s.host || 'configured'}
+                          </p>
+                        </div>
+                        <span className={`font-mono font-bold ${healthStatusColor(s.status)}`}>{s.status}</span>
+                      </div>
+
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                        <div className={`h-full rounded-full ${barColor}`} style={{ width: `${pct}%` }} />
+                      </div>
+
+                      <div className="flex items-center justify-between font-mono text-[11px] text-white/75 tabular-nums">
+                        <span>{formatBytes(s.usedBytes)} / {formatBytes(s.maxBytes)} ({pct}%)</span>
+                        <span>{s.latencyMs} ms</span>
+                      </div>
+
+                      {s.error && <p className="text-[11px] text-rose-200">{s.error}</p>}
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                        <button
+                          type="button"
+                          onClick={() => openEditShardForm(s)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-white/85 hover:bg-white/10"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>አስተካክል</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleToggleTiDbShard(s)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-white/85 hover:bg-white/10 disabled:opacity-50"
+                        >
+                          <Power className="h-3 w-3" />
+                          <span>{s.enabled === false ? 'አንቃ' : 'አግድ'}</span>
+                        </button>
+                        {confirmDeleteShardId === s.shardId ? (
+                          <div className="inline-flex items-center gap-1 ml-auto">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleDeleteTiDbShard(s.shardId)}
+                              className="rounded-lg border border-rose-400/50 bg-rose-500/25 px-2.5 py-1 text-[11px] font-bold text-rose-100 hover:bg-rose-500/40"
+                            >
+                              {isBusy ? '...' : 'አረጋግጥ'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteShardId(null)}
+                              className="rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[11px] text-white/75"
+                            >
+                              ተው
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteShardId(s.shardId)}
+                            className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>አጥፋ</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Google Drive Multi-Account Pool (D1, D2, D3, ... · 15 GB / Account) */}
+          <div className="glass-card rounded-2xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/15 pb-3">
+              <div>
+                <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
+                  <HardDrive className="h-4 w-4 text-amber-300" />
+                  <span>Google Drive Pool Manager (D1, D2, D3, ... · 15 GB / Account)</span>
+                </h3>
+                <p className="mt-1 text-xs text-white/70">
+                  ተጨማሪ Google Drive (Code.gs) አካውንቶችን ሲያክሉ ስርዓቱ Smart First-Fit፣ Gap Backfill እና የ15 ደቂቃ Reservation Lock በራስ-ሰር ይጠቀማል።
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={probingDrives}
+                  onClick={handleProbeDrives}
+                  className="glass-btn-secondary px-3 py-1.5 text-xs"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${probingDrives ? 'animate-spin' : ''}`} />
+                  <span>{probingDrives ? 'በመመርመር ላይ...' : 'ኮታዎችን አድስ (Probe)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openNewDriveForm}
+                  className="glass-btn-primary px-3 py-1.5 text-xs"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>አዲስ Drive አካውንት ጨምር</span>
+                </button>
+              </div>
+            </div>
+
+            {infra && (
+              <div className="rounded-xl border border-white/15 bg-white/5 p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-white">
+                    ንቁ Drives: <span className="font-mono text-amber-200">{infra.pool.drive.activeCount}</span> · ጠቅላላ ነጻ ቦታ:{' '}
+                    <span className="font-mono text-emerald-200">{formatBytes(infra.pool.drive.totalAvailableBytes)}</span> /{' '}
+                    <span className="font-mono">{formatBytes(infra.pool.drive.totalLimitBytes)}</span>
+                  </span>
+                  <span className="font-mono text-white/80">
+                    Active Write Drive: <strong className="text-amber-200">{infra.pool.drive.activeWriteDriveId || 'None'}</strong> · MailApp:{' '}
+                    <strong className="text-sky-200">{infra.pool.drive.totalMailRemainingQuota}/ቀን</strong>
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
+                  <div
+                    className="h-full rounded-full bg-amber-300 transition-all"
+                    style={{
+                      width: `${
+                        infra.pool.drive.totalLimitBytes > 0
+                          ? Math.min(100, Math.round((infra.pool.drive.totalUsageBytes / infra.pool.drive.totalLimitBytes) * 100))
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {showDriveForm && (
+              <form onSubmit={handleSaveDriveAccount} className="rounded-xl border border-amber-400/30 bg-amber-950/20 p-4 space-y-4">
+                <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                  <h4 className="text-xs font-bold text-white">
+                    {editingDriveId ? `Google Drive ማስተካከያ (${editingDriveId})` : 'አዲስ Google Drive (Code.gs) አካውንት መጨመሪያ'}
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setShowDriveForm(false)}
+                    className="text-white/60 hover:text-white"
+                    aria-label="ዝጋ"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Drive Slot (D1, D2, ...)</label>
+                    <input
+                      type="text"
+                      required
+                      disabled={Boolean(editingDriveId)}
+                      value={driveIdInput}
+                      onChange={(e) => setDriveIdInput(e.target.value.toUpperCase())}
+                      placeholder="D2"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono uppercase"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">መለያ ስም (Label)</label>
+                    <input
+                      type="text"
+                      value={driveLabelInput}
+                      onChange={(e) => setDriveLabelInput(e.target.value)}
+                      placeholder="Drive #2"
+                      className="glass-input w-full px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">ሁኔታ (Status)</label>
+                    <button
+                      type="button"
+                      onClick={() => setDriveEnabled((v) => !v)}
+                      className={`glass-input flex w-full items-center justify-between px-3 py-2 text-xs font-bold ${
+                        driveEnabled ? 'text-emerald-200' : 'text-white/60'
+                      }`}
+                    >
+                      <span>{driveEnabled ? 'ENABLED (Active in Pool)' : 'DISABLED (Paused)'}</span>
+                      <Power className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="space-y-1 md:col-span-2">
+                    <label className="text-[11px] font-semibold text-white/80">Google Apps Script Web App URL (Code.gs)</label>
+                    <input
+                      type="url"
+                      required
+                      value={driveScriptUrlInput}
+                      onChange={(e) => setDriveScriptUrlInput(e.target.value)}
+                      placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Drive Folder ID (አማራጭ)</label>
+                    <input
+                      type="text"
+                      value={driveFolderIdInput}
+                      onChange={(e) => setDriveFolderIdInput(e.target.value)}
+                      placeholder="ባዶ ከሆነ ዋናውን Folder ID ይጠቀማል"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Per-Drive HMAC Secret (አማራጭ)</label>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={driveHmacSecretInput}
+                      onChange={(e) => setDriveHmacSecretInput(e.target.value)}
+                      placeholder={
+                        editingDriveId && driveHmacSecretMask
+                          ? `ተቀምጧል (${driveHmacSecretMask}) — ባዶ ከተዉት ይቀጥላል`
+                          : 'ባዶ ከሆነ ዋናውን HMAC Secret ይጠቀማል'
+                      }
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                {driveTestResult && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      driveTestResult.ok
+                        ? 'border-emerald-400/35 bg-emerald-950/60 text-emerald-100'
+                        : 'border-rose-400/35 bg-rose-950/60 text-rose-100'
+                    }`}
+                  >
+                    {driveTestResult.message}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={testingDrive || savingDrive}
+                    onClick={handleTestDriveAccount}
+                    className="glass-btn-secondary px-3 py-2 text-xs"
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                    <span>{testingDrive ? 'በመሞከር ላይ...' : 'ኮታ ሞክር (Test Quota)'}</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingDrive || testingDrive}
+                    className="glass-btn-primary px-3 py-2 text-xs"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>{savingDrive ? 'በማስቀመጥ ላይ...' : 'አስቀምጥ (Save Drive)'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {!infra || infra.drives.length === 0 ? (
+              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-xs text-white/70">
+                ምንም Google Drive አካውንት አልተዋቀረም — <strong className="text-white">+ አዲስ Drive አካውንት ጨምር</strong> የሚለውን በመጫን D1, D2, D3, D4... መጨመር ይችላሉ።
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {infra.drives.map((d) => {
+                  const pct = d.limitBytes > 0 ? Math.min(100, Math.round((d.usageBytes / d.limitBytes) * 100)) : 0;
+                  const isBusy = busyDriveId === d.driveId;
+                  return (
+                    <div key={d.driveId} className="rounded-xl border border-white/15 bg-white/[0.04] p-4 space-y-2.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-sm font-bold text-white">{d.driveId}</span>
+                            <span className="font-semibold text-white/85 truncate">{d.label}</span>
+                            <span className="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/75">
+                              {d.source === 'env' ? 'ENV' : 'ADMIN'}
+                            </span>
+                            {infra.pool.drive.activeWriteDriveId === d.driveId && (
+                              <span className="rounded border border-amber-400/35 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                                ACTIVE TARGET
+                              </span>
+                            )}
+                          </div>
+                          {d.folderId && (
+                            <p className="mt-0.5 truncate font-mono text-[11px] text-white/55">Folder: {d.folderId}</p>
+                          )}
+                        </div>
+                        <span className={`font-mono font-bold ${healthStatusColor(d.status)}`}>{d.status}</span>
+                      </div>
+
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                        <div className="h-full rounded-full bg-amber-300" style={{ width: `${pct}%` }} />
+                      </div>
+
+                      <div className="flex flex-wrap justify-between gap-2 font-mono text-[11px] text-white/75 tabular-nums">
+                        <span>ቀሪ: {formatBytes(d.availableBytes)} / {formatBytes(d.limitBytes)}</span>
+                        <span>MailApp: {d.mailRemainingQuota}/ቀን</span>
+                      </div>
+
+                      {Number(d.pendingReservedBytes || 0) > 0 && (
+                        <p className="font-mono text-[11px] text-sky-200">
+                          15-min Reservation Lock: {formatBytes(Number(d.pendingReservedBytes || 0))}
+                        </p>
+                      )}
+                      {d.error && <p className="text-[11px] text-rose-200">{d.error}</p>}
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                        <button
+                          type="button"
+                          onClick={() => openEditDriveForm(d)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-white/85 hover:bg-white/10"
+                        >
+                          <Pencil className="h-3 w-3" />
+                          <span>አስተካክል</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleToggleDriveAccount(d)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-white/85 hover:bg-white/10 disabled:opacity-50"
+                        >
+                          <Power className="h-3 w-3" />
+                          <span>{d.enabled === false ? 'አንቃ' : 'አግድ'}</span>
+                        </button>
+                        {confirmDeleteDriveId === d.driveId ? (
+                          <div className="inline-flex items-center gap-1 ml-auto">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handleDeleteDriveAccount(d.driveId)}
+                              className="rounded-lg border border-rose-400/50 bg-rose-500/25 px-2.5 py-1 text-[11px] font-bold text-rose-100 hover:bg-rose-500/40"
+                            >
+                              {isBusy ? '...' : 'አረጋግጥ'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteDriveId(null)}
+                              className="rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[11px] text-white/75"
+                            >
+                              ተው
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteDriveId(d.driveId)}
+                            className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>አጥፋ</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1133,7 +2236,8 @@ export function AdminStatsView({
             <div>
               <h3 className="text-base font-bold text-white">የስርዓት ብልሽት መመርመሪያ (Fault Localization & Probes)</h3>
               <p className="mt-0.5 text-xs text-white/70">
-                50 የTiDB Shards፣ 4 የGoogle Drive አካውንቶች፣ MailApp ኮታ፣ Telegram Bot እና Resend API በአንድ ቁልፍ ይመርምሩ
+                {diagnostics?.pool?.tidb?.activeCount ?? diagnostics?.shards?.length ?? 0} የTiDB Shards፣{' '}
+                {diagnostics?.pool?.drive?.activeCount ?? diagnostics?.drives?.length ?? 0} የGoogle Drive አካውንቶች፣ Telegram Vault እና Email OTP በአንድ ቁልፍ ይመርምሩ
               </p>
             </div>
             <button
@@ -1150,11 +2254,11 @@ export function AdminStatsView({
           {diagnostics && (
             <>
               {/* Telegram + Resend Summary */}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="glass-card rounded-2xl p-4 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
-                      <MessageCircle className="h-4 w-4 text-sky-300" /> Telegram Bot API
+                      <MessageCircle className="h-4 w-4 text-sky-300" /> Telegram Bot Vault
                     </span>
                     <span
                       className={`text-xs font-bold ${
@@ -1172,6 +2276,11 @@ export function AdminStatsView({
                         : 'NOT CONFIGURED'}
                     </span>
                   </div>
+                  {(diagnostics.telegram.backedUpCount !== undefined || diagnostics.telegram.pendingCount !== undefined) && (
+                    <p className="text-[11px] text-white/70">
+                      Backed up: {diagnostics.telegram.backedUpCount ?? 0} · Pending: {diagnostics.telegram.pendingCount ?? 0}
+                    </p>
+                  )}
                   {diagnostics.telegram.error && (
                     <p className="text-[11px] text-rose-200">{diagnostics.telegram.error}</p>
                   )}
@@ -1180,7 +2289,7 @@ export function AdminStatsView({
                 <div className="glass-card rounded-2xl p-4 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
-                      <Mail className="h-4 w-4 text-amber-300" /> Email OTP (Resend / Gmail MailApp)
+                      <Mail className="h-4 w-4 text-amber-300" /> Email OTP (Resend / MailApp)
                     </span>
                     <span
                       className={`text-xs font-bold ${
@@ -1190,9 +2299,9 @@ export function AdminStatsView({
                       }`}
                     >
                       {diagnostics.resendConfigured
-                        ? 'RESEND + MAILAPP READY'
+                        ? 'RESEND + MAILAPP'
                         : diagnostics.gasOtpConfigured
-                        ? 'GMAIL MAILAPP READY'
+                        ? 'GMAIL MAILAPP'
                         : 'NOT CONFIGURED'}
                     </span>
                   </div>
@@ -1202,12 +2311,103 @@ export function AdminStatsView({
                 </div>
               </div>
 
-              {/* Google Drive Accounts (D1..D4) */}
+              {/* Drive + Telegram Backup Tracking Table */}
+              {backupQueue && (
+                <div className="glass-card overflow-hidden rounded-2xl">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 px-5 py-3.5">
+                    <div>
+                      <h4 className="inline-flex items-center gap-2 text-sm font-bold text-white">
+                        <FolderSync className="h-4 w-4 text-sky-300" />
+                        <span>የፋይሎች Backup መከታተያ (Drive · Telegram)</span>
+                      </h4>
+                      <p className="mt-0.5 text-[11px] text-white/65">
+                        ጠቅላላ: {backupQueue.summary.totalFiles} · Drive ✓: {backupQueue.summary.driveBackedUpCount} · Telegram ✓: {backupQueue.summary.telegramBackedUpCount}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => refreshBackupStatus()}
+                      className="glass-btn-secondary px-3 py-1.5 text-xs"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>አድስ</span>
+                    </button>
+                  </div>
+                  {backupQueue.items.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-white/65">ምንም የተመዘገበ ፋይል የለም።</div>
+                  ) : (
+                    <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/15 bg-white/5 text-white/75">
+                          <tr>
+                            <th className="px-4 py-2.5">ፋይል</th>
+                            <th className="px-4 py-2.5">Drive</th>
+                            <th className="px-4 py-2.5">Telegram</th>
+                            <th className="px-4 py-2.5 text-right">እርምጃዎች</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {backupQueue.items.slice(0, 60).map((item) => {
+                            const rowKey = `${item.kind}:${item.id}`;
+                            return (
+                              <tr key={rowKey} className="hover:bg-white/[0.03]">
+                                <td className="px-4 py-2.5">
+                                  <div className="font-semibold text-white truncate max-w-[240px]">{item.title}</div>
+                                  <div className="text-[11px] text-white/55 truncate max-w-[240px]">
+                                    {item.fileName} · {item.kind}
+                                  </div>
+                                </td>
+                                <td className="px-4 py-2.5 whitespace-nowrap">
+                                  <span
+                                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                                      item.driveBackedUp
+                                        ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                                        : 'border-white/15 bg-white/5 text-white/60'
+                                    }`}
+                                  >
+                                    {item.driveBackedUp ? 'Drive ✓' : 'Pending'}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2.5 whitespace-nowrap">
+                                  <span
+                                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                                      item.telegramBackedUp
+                                        ? 'border-sky-400/35 bg-sky-500/15 text-sky-200'
+                                        : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                                    }`}
+                                  >
+                                    {item.telegramBackedUp ? 'Telegram ✓' : 'Pending'}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                                  {item.restoreUrl && (
+                                    <button
+                                      type="button"
+                                      disabled={restoringKey === rowKey}
+                                      onClick={() => handleRestoreFromTelegram(item)}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                                    >
+                                      <RotateCcw className="h-3 w-3" />
+                                      <span>{restoringKey === rowKey ? '...' : 'Restore from Telegram'}</span>
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Google Drive Accounts (D1..Dn) */}
               <div className="glass-card rounded-2xl p-5 space-y-3">
                 <div className="flex items-center gap-2 border-b border-white/15 pb-3">
                   <HardDrive className="h-4 w-4 text-amber-300" />
                   <h4 className="text-sm font-bold text-white">
-                    Google Drive አካውንቶች (60 GB Pool · {diagnostics.drives.length} Active)
+                    Google Drive አካውንቶች ({formatBytes(diagnostics.pool?.drive?.totalLimitBytes ?? diagnostics.drives.reduce((n, d) => n + d.limitBytes, 0))} Pool · {diagnostics.pool?.drive?.activeCount ?? diagnostics.drives.length} Active)
                   </h4>
                 </div>
                 {diagnostics.drives.length === 0 ? (

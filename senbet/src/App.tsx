@@ -8,6 +8,7 @@ import { apiFetch, getStoredToken, setStoredToken } from './utils/api';
 import type { SystemSettings, UserRecord } from './types';
 import { PublicPortal } from './components/PublicPortal';
 import { WorkspaceLayout } from './components/WorkspaceLayout';
+import { LoginWelcomeOverlay } from './components/LoginWelcomeOverlay';
 
 const DEFAULT_SETTINGS: SystemSettings = {
   ethiopian_calendar: true,
@@ -21,6 +22,7 @@ export default function App() {
   const [user, setUser] = useState<UserRecord | null>(null);
   const [systemSettings, setSystemSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [showWelcomeOverlay, setShowWelcomeOverlay] = useState(false);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -47,6 +49,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    setShowWelcomeOverlay(false);
     setStoredToken(null);
     setUser(null);
   }
@@ -70,7 +73,8 @@ export default function App() {
   if (!user) {
     return (
       <PublicPortal
-        onAuthenticated={(u, settings) => {
+        onAuthenticated={(u, settings, options) => {
+          setShowWelcomeOverlay(Boolean(options?.isFreshLogin));
           setUser(u);
           if (settings) setSystemSettings(settings);
         }}
@@ -79,12 +83,20 @@ export default function App() {
   }
 
   return (
-    <WorkspaceLayout
-      currentUser={user}
-      systemSettings={systemSettings}
-      onSettingsUpdated={(s) => setSystemSettings(s)}
-      onUserUpdated={(u) => setUser(u)}
-      onLogout={handleLogout}
-    />
+    <>
+      <WorkspaceLayout
+        currentUser={user}
+        systemSettings={systemSettings}
+        onSettingsUpdated={(s) => setSystemSettings(s)}
+        onUserUpdated={(u) => setUser(u)}
+        onLogout={handleLogout}
+      />
+      {showWelcomeOverlay && (
+        <LoginWelcomeOverlay
+          user={user}
+          onComplete={() => setShowWelcomeOverlay(false)}
+        />
+      )}
+    </>
   );
 }

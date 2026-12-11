@@ -151,6 +151,55 @@ export function getEntityPreviewUrl(
   return fileUrl;
 }
 
+export async function downloadAuthenticatedFile(
+  url: string,
+  fallbackFileName = 'download'
+): Promise<void> {
+  const token = getStoredToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(url, { method: 'GET', headers });
+  if (!res.ok) {
+    const raw = await res.text().catch(() => '');
+    let msg = `HTTP ${res.status}`;
+    try {
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed?.error) msg = String(parsed.error);
+    } catch {
+      if (raw.trim()) msg = raw.trim().slice(0, 180);
+    }
+    throw new Error(msg);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  let fileName = fallbackFileName || 'download';
+  const utf8Match = cd.match(/filename\*\s*=\s*UTF-8''([^;\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      fileName = decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      fileName = utf8Match[1].trim();
+    }
+  } else {
+    const asciiMatch = cd.match(/filename\s*=\s*"?([^";\n]+)"?/i);
+    if (asciiMatch?.[1]) fileName = asciiMatch[1].trim();
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  }
+}
+
 export interface StoredFileUploadResult {
   uploadId: string;
   originalFileName: string;

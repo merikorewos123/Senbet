@@ -7,12 +7,13 @@ import {
   Headphones,
   Layers,
   Plus,
+  RotateCcw,
   Trash2,
   Upload,
   Video,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
-import { apiFetch, getEntityDownloadUrl, uploadOriginalAndTelegramSegments, validateUploadFile } from '../../utils/api';
+import { apiFetch, downloadAuthenticatedFile, getEntityDownloadUrl, uploadOriginalAndTelegramSegments, validateUploadFile } from '../../utils/api';
 import {
   DIVISIONS,
   getDivisionLabel,
@@ -79,6 +80,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
   const [uploadStatus, setUploadStatus] = useState('');
   const [uploadedBytes, setUploadedBytes] = useState(0);
   const [totalUploadBytes, setTotalUploadBytes] = useState(0);
+  const [restoringId, setRestoringId] = useState<number | null>(null);
   const [error, setError] = useState('');
 
   // Preview modal
@@ -196,6 +198,22 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
       setResources((prev) => prev.filter((r) => r && !deletedSet.has(r.id)));
     } catch (err: any) {
       setError(err.message);
+    }
+  }
+
+  async function handleRestoreFromTelegram(resource: EducationalResource) {
+    if (!resource.restoreUrl) return;
+    setError('');
+    setRestoringId(resource.id);
+    try {
+      await downloadAuthenticatedFile(
+        resource.restoreUrl,
+        resource.partFilename || resource.fileName || `resource-${resource.id}`
+      );
+    } catch (err: any) {
+      setError(err?.message || 'ከTelegram መመለስ አልተሳካም።');
+    } finally {
+      setRestoringId(null);
     }
   }
 
@@ -408,6 +426,15 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
         />
       </div>
 
+      {!showUpload && error && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-red-400/35 bg-red-950/60 px-3.5 py-2 text-xs text-red-100">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError('')} className="text-red-200 underline hover:text-white">
+            ዝጋ
+          </button>
+        </div>
+      )}
+
       {search.trim() && groupSearch.suggestion && !groupSearch.exactMatch && (
         <p className="px-1 text-xs text-amber-100/90" role="status">
           ምናልባት ይህን ፈልገው ይሆን?{' '}
@@ -481,6 +508,29 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                     <p className="mt-1.5 text-xs leading-relaxed text-white/75">{item.description}</p>
                   )}
 
+                  {!isReceiver && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                          item.driveBackedUp
+                            ? 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                            : 'border border-white/15 bg-white/10 text-white/65'
+                        }`}
+                      >
+                        {item.driveBackedUp ? 'Drive ✓' : 'Drive —'}
+                      </span>
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                          item.telegramBackedUp || item.telegramBackedUpAt
+                            ? 'border border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                            : 'border border-amber-400/30 bg-amber-500/15 text-amber-200'
+                        }`}
+                      >
+                        {item.telegramBackedUp || item.telegramBackedUpAt ? 'Telegram ✓' : 'Telegram Pending'}
+                      </span>
+                    </div>
+                  )}
+
                   {group.isMultiPart && (
                     <div className="mt-3 flex flex-wrap gap-2">
                       {group.parts.map((part) => {
@@ -525,7 +575,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                     <span />
                   )}
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {!group.isMultiPart && (
                       <>
                         <button
@@ -541,6 +591,18 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                           <span>አውርድ</span>
                         </a>
                       </>
+                    )}
+                    {!isReceiver && item.restoreUrl && (
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreFromTelegram(item)}
+                        disabled={restoringId === item.id}
+                        className="glass-btn-secondary px-2.5 py-1.5 text-[11px]"
+                        title="Restore from Telegram"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>{restoringId === item.id ? 'በመመለስ ላይ...' : 'Restore from Telegram'}</span>
+                      </button>
                     )}
                     {!isReceiver && canDelete && (
                       <button
