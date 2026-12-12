@@ -16,7 +16,7 @@ import {
   Video,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
-import { apiFetch, getEntityDownloadUrl, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind } from '../../utils/api';
+import { apiFetch, getEntityDownloadUrl, getUploadConfig, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind, type UploadServerConfig } from '../../utils/api';
 import {
   DEFAULT_DEPARTMENTS,
   formatEthiopianDate,
@@ -116,6 +116,14 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [repPdf, setRepPdf] = useState<File | null>(null);
   const [submittingRep, setSubmittingRep] = useState(false);
   const [repUploadProgress, setRepUploadProgress] = useState<number | null>(null);
+  const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
+
+  const isTeleCloudActive = Boolean(
+    uploadCfg?.telecloudEnabled &&
+      (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
+        uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
+        !uploadCfg.driveEnabled)
+  );
 
   // Sub-department composer
   const [subParentDept, setSubParentDept] = useState<string>(currentUser.department || 'education');
@@ -190,6 +198,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
 
   useEffect(() => {
     loadAll();
+    getUploadConfig().then(setUploadCfg).catch(() => {});
   }, []);
 
   async function handleSendDirective(e: React.FormEvent) {
@@ -235,7 +244,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       setErrorMsg('እባክዎ ፋይል ይምረጡ።');
       return;
     }
-    const validationError = validateUploadFile(matFile);
+    const validationError = validateUploadFile(matFile, { allowLargeTelecloud: isTeleCloudActive });
     if (validationError) {
       setErrorMsg(validationError);
       return;
@@ -243,7 +252,11 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
 
     setUploadingMat(true);
     setMatUploadProgress(0);
-    setMatUploadStatus('ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...');
+    setMatUploadStatus(
+      isTeleCloudActive
+        ? 'ሙሉ ፋይሉን ወደ Ethio telecom TeleCloud በመጫን ላይ...'
+        : 'ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...'
+    );
     try {
       const { splitWarning, telegramPartCount: _telegramPartCount, ...uploadedFile } = await uploadOriginalAndTelegramSegments(
         matFile,
@@ -311,8 +324,8 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     setErrorMsg('');
     setStatusMsg('');
 
-    if (repPdf && validateUploadFile(repPdf)) {
-      setErrorMsg(validateUploadFile(repPdf)!);
+    if (repPdf && validateUploadFile(repPdf, { allowLargeTelecloud: isTeleCloudActive })) {
+      setErrorMsg(validateUploadFile(repPdf, { allowLargeTelecloud: isTeleCloudActive })!);
       return;
     }
     setSubmittingRep(true);
@@ -515,7 +528,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     onChange={(e) => {
                       const selected = e.target.files?.[0] || null;
                       setRepPdf(selected);
-                      setErrorMsg(selected ? validateUploadFile(selected) || '' : '');
+                      setErrorMsg(selected ? validateUploadFile(selected, { allowLargeTelecloud: isTeleCloudActive }) || '' : '');
                     }}
                     className="glass-input mt-1 block w-full px-3 py-1.5 text-xs text-white/85 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold file:text-zinc-950"
                   />
@@ -789,7 +802,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     onChange={(e) => {
                       const selected = e.target.files?.[0] || null;
                       setMatFile(selected);
-                      setErrorMsg(selected ? validateUploadFile(selected) || '' : '');
+                      setErrorMsg(selected ? validateUploadFile(selected, { allowLargeTelecloud: isTeleCloudActive }) || '' : '');
                     }}
                     className="glass-input mt-1 block w-full px-3 py-1.5 text-xs text-white/85 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold file:text-zinc-950"
                   />
@@ -875,6 +888,11 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                               {group.parts.length} ክፍሎች
                             </span>
                           </>
+                        )}
+                        {(m.telecloudBackedUp || m.telecloudObjectKey) && (
+                          <span className="rounded border border-teal-400/40 bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-teal-200">
+                            TeleCloud ✓
+                          </span>
                         )}
                       </div>
                       <h4 className="mt-2 text-base font-bold text-white">{m.title}</h4>

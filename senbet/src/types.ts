@@ -69,12 +69,20 @@ export interface UserRecord {
   createdAt: string;
 }
 
+export type PermanentStorageProvider = 'TELEGRAM' | 'TELECLOUD' | 'BOTH_REDUNDANT';
+
 export interface SystemSettings {
   ethiopian_calendar: boolean;
   absence_alerts: boolean;
   telegram_bridge_notifications: boolean;
   registration_approval_queue: boolean;
   universal_exports: boolean;
+  student_can_message_head?: boolean;
+  student_can_message_members?: boolean;
+  restrict_order_to_leadership?: boolean;
+  message_rate_limit_per_min?: number;
+  permanent_storage_provider?: PermanentStorageProvider;
+  telecloud_enabled?: boolean;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -144,6 +152,8 @@ export interface TelegramPartInfo {
 export type FileBackupStatus =
   | 'complete'
   | 'telegram_backed_up'
+  | 'telecloud_backed_up'
+  | 'both_redundant'
   | 'drive_only'
   | 'pending';
 
@@ -152,6 +162,11 @@ export interface FileBackupMetadata {
   telegramBackedUp?: boolean;
   telegramMessageId?: number | null;
   telegramBackedUpAt?: string | null;
+  telecloudBackedUp?: boolean;
+  telecloudBucket?: string | null;
+  telecloudObjectKey?: string | null;
+  telecloudEtag?: string | null;
+  telecloudSizeBytes?: number | null;
   backupStatus?: FileBackupStatus;
   restoreUrl?: string | null;
 }
@@ -249,16 +264,86 @@ export interface DepartmentMaterial extends FileBackupMetadata {
   createdAt: string;
 }
 
-export interface TargetedMessage {
+export type MessageKind = 'MESSAGE' | 'ORDER';
+
+export type MessageTargetMode =
+  | 'DIRECT_USERS'
+  | 'ALL'
+  | 'DIVISION'
+  | 'GRADE'
+  | 'DEPARTMENT'
+  | 'TEACHERS';
+
+export type DeliveryStatus = 'UNREAD' | 'READ' | 'ACKNOWLEDGED';
+
+export interface DirectoryRecipient {
   id: number;
+  fullName: string;
+  role: UserRole;
+  department: DepartmentId | null;
+  assignedGrade: number | null;
+}
+
+export interface MessageRecipientStatus {
+  recipientId: number;
+  recipientName: string;
+  recipientRole: UserRole | string;
+  recipientDepartment?: DepartmentId | null;
+  recipientGrade?: number | null;
+  deliveryStatus: DeliveryStatus;
+  readAt?: string | null;
+  acknowledgedAt?: string | null;
+}
+
+export interface MessageAttachmentSummary {
+  materialId?: number | null;
+  fileName?: string | null;
+  mimeType?: string | null;
+  fileType?: ResourceType | null;
+  previewUrl?: string | null;
+  downloadUrl?: string | null;
+}
+
+export interface DirectMessageRecord {
+  id: string;
+  shardId?: string;
+  msgKind: MessageKind;
+  targetMode: MessageTargetMode;
+  targetValue: string;
   senderId: number;
   senderName: string;
   senderRole: UserRole;
   senderDepartment: DepartmentId | null;
-  targetType: 'all' | 'division' | 'grade' | 'department' | 'teachers';
+  title: string;
+  body: string;
+  attachmentMaterialId?: number | null;
+  attachment?: MessageAttachmentSummary | null;
+  deliveryStatus?: DeliveryStatus;
+  readAt?: string | null;
+  acknowledgedAt?: string | null;
+  recipientCount?: number;
+  readCount?: number;
+  acknowledgedCount?: number;
+  recipients?: MessageRecipientStatus[];
+  createdAt: string;
+}
+
+export interface TargetedMessage {
+  id: number | string;
+  msgKind?: MessageKind;
+  targetMode?: MessageTargetMode;
+  senderId: number;
+  senderName: string;
+  senderRole: UserRole;
+  senderDepartment: DepartmentId | null;
+  targetType: 'all' | 'division' | 'grade' | 'department' | 'teachers' | 'direct_users';
   targetValue: string;
   title: string;
   body: string;
+  attachment?: MessageAttachmentSummary | null;
+  deliveryStatus?: DeliveryStatus;
+  readAt?: string | null;
+  acknowledgedAt?: string | null;
   createdAt: string;
 }
 
@@ -340,9 +425,13 @@ export interface HealthLogEntry {
 
 export interface InfrastructureShardItem {
   shardId: string;
+  shardIndex?: number;
+  label?: string;
+  orgEmailOrNote?: string;
   orgIndex: number;
   starterIndex: number;
   host?: string;
+  port?: number;
   username?: string;
   database: string;
   usedBytes: number;
@@ -352,15 +441,19 @@ export interface InfrastructureShardItem {
   source?: 'admin' | 'env';
   passwordConfigured?: boolean;
   passwordMask?: string;
+  connectionUrlConfigured?: boolean;
   status: string;
   latencyMs: number;
   lastCheckedAt?: string | null;
+  createdAt?: string | null;
   error: string | null;
 }
 
 export interface InfrastructureDriveItem {
   driveId: string;
+  accountIndex?: number;
   label: string;
+  ownerEmail?: string;
   scriptUrl?: string;
   folderId?: string;
   enabled?: boolean;
@@ -374,6 +467,7 @@ export interface InfrastructureDriveItem {
   pendingReservedUntil?: number;
   mailRemainingQuota: number;
   status: string;
+  lastCheckedAt?: string | null;
   updatedAt?: string | null;
   error: string | null;
 }
@@ -382,9 +476,10 @@ export interface InfrastructurePoolSummary {
   tidb: {
     configuredCount: number;
     activeCount: number;
-    maxShards: number;
+    unlimited?: boolean;
+    maxShards: number | null;
     physicalCapacityBytes: number;
-    maxPossibleBytes: number;
+    maxPossibleBytes: number | null;
     softCapTotalBytes: number;
     totalUsedBytes: number;
     activeWriteShardId: string | null;
@@ -407,6 +502,36 @@ export interface InfrastructureSnapshot {
   checkedAt?: string;
 }
 
+export interface TeleCloudConfig {
+  enabled: boolean;
+  configured: boolean;
+  endpointUrl: string;
+  region: string;
+  bucketName: string;
+  accessKeyIdMask: string;
+  secretAccessKeyConfigured: boolean;
+  secretAccessKeyMask: string;
+  keyPrefix: string;
+  permanentStorageProvider: PermanentStorageProvider;
+  source?: 'admin' | 'env' | 'none';
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface TeleCloudDiagnostics {
+  enabled: boolean;
+  configured: boolean;
+  ok: boolean;
+  endpointUrl?: string;
+  bucketName?: string;
+  region?: string;
+  latencyMs?: number;
+  status?: string;
+  error?: string | null;
+  backedUpCount?: number;
+  pendingCount?: number;
+}
+
 export interface DiagnosticsReport {
   shards: InfrastructureShardItem[];
   drives: InfrastructureDriveItem[];
@@ -423,6 +548,7 @@ export interface DiagnosticsReport {
     backedUpCount?: number;
     pendingCount?: number;
   };
+  telecloud?: TeleCloudDiagnostics;
   resendConfigured: boolean;
   gasOtpConfigured?: boolean;
   tidbConfigured?: boolean;
@@ -480,6 +606,7 @@ export interface BackupQueueResponse {
     driveBackedUpCount: number;
     telegramBackedUpCount: number;
     telegramPendingCount: number;
+    telecloudBackedUpCount?: number;
   };
   items: BackupQueueItem[];
 }

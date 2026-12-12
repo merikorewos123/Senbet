@@ -27,6 +27,15 @@ export interface UniversalExportPayload {
   emptyText?: string;
 }
 
+export function sanitizeExportCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -46,7 +55,7 @@ export async function exportRowsToDOCX(payload: Omit<UniversalExportPayload, 'fo
         shading: { fill: 'F4F4F5' },
         children: [
           new Paragraph({
-            children: [new TextRun({ text: String(h), bold: true, size: 20 })],
+            children: [new TextRun({ text: sanitizeExportCell(h), bold: true, size: 20 })],
           }),
         ],
       })
@@ -64,7 +73,7 @@ export async function exportRowsToDOCX(payload: Omit<UniversalExportPayload, 'fo
                       new Paragraph({
                         children: [
                           new TextRun({
-                            text: cell === null || cell === undefined || cell === '' ? '—' : String(cell),
+                            text: cell === null || cell === undefined || cell === '' ? '—' : sanitizeExportCell(cell),
                             size: 20,
                           }),
                         ],
@@ -136,11 +145,17 @@ export async function exportRowsToDOCX(payload: Omit<UniversalExportPayload, 'fo
 export function exportRowsToXLSX(payload: Omit<UniversalExportPayload, 'format'>): void {
   const wb = XLSX.utils.book_new();
   const sheetData: Array<Array<string | number>> = [
-    [payload.title],
-    [payload.meta],
+    [sanitizeExportCell(payload.title)],
+    [sanitizeExportCell(payload.meta)],
     [],
-    payload.headers,
-    ...payload.rows.map((r) => r.map((c) => (c === null || c === undefined ? '' : c))),
+    payload.headers.map((h) => sanitizeExportCell(h)),
+    ...payload.rows.map((r) =>
+      r.map((c) => {
+        if (c === null || c === undefined) return '';
+        if (typeof c === 'number' && Number.isFinite(c)) return c;
+        return sanitizeExportCell(c);
+      })
+    ),
   ];
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
   XLSX.utils.book_append_sheet(wb, ws, 'Data');

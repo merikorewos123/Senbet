@@ -3,6 +3,15 @@ import html2canvas from 'html2canvas-pro';
 import type { AttendanceRecord, ExamResult } from '../types';
 import { ATTENDANCE_LABELS, formatEthiopianDate, getGradeLabel } from './school';
 
+function sanitizePdfCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 function triggerPdfDownload(pdf: jsPDF, filename: string) {
   const finalName = filename.toLowerCase().endsWith('.pdf') ? filename : `${filename}.pdf`;
   try {
@@ -94,7 +103,7 @@ export async function exportTableToPdf(options: PdfTableExportOptions): Promise<
     th.style.fontSize = '11px';
     th.style.fontWeight = '700';
     th.style.color = '#3f3f46';
-    th.textContent = String(h);
+    th.textContent = sanitizePdfCell(h);
     headRow.appendChild(th);
   }
   thead.appendChild(headRow);
@@ -121,7 +130,7 @@ export async function exportTableToPdf(options: PdfTableExportOptions): Promise<
         td.style.padding = '8px 10px';
         td.style.fontSize = '12px';
         td.style.color = '#18181b';
-        td.textContent = cell === null || cell === undefined || cell === '' ? '—' : String(cell);
+        td.textContent = cell === null || cell === undefined || cell === '' ? '—' : sanitizePdfCell(cell);
         tr.appendChild(td);
       });
       tbody.appendChild(tr);

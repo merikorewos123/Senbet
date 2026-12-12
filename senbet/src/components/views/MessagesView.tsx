@@ -1,112 +1,631 @@
-import React, { useEffect, useState } from 'react';
-import { MessageSquare, Send } from 'lucide-react';
-import { apiFetch } from '../../utils/api';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  CheckCheck,
+  Download,
+  Eye,
+  Inbox,
+  MailCheck,
+  MessageSquare,
+  Paperclip,
+  PenSquare,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldAlert,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  acknowledgeMessage,
+  apiFetch,
+  fetchMessageInbox,
+  fetchMessagingRecipients,
+  fetchSentMessages,
+  getEntityDownloadUrl,
+  getUploadConfig,
+  sendDirectMessage,
+  softDeleteMessage,
+  uploadOriginalAndTelegramSegments,
+  validateUploadFile,
+  type UploadConfigInfo,
+} from '../../utils/api';
 import { fuzzySearch } from '../../utils/fuzzySearch';
 import {
   DEFAULT_DEPARTMENTS,
   DIVISIONS,
+  formatEthiopianDate,
   formatMessageTarget,
+  getDepartmentLabel,
   getGradeLabel,
   GRADES,
   isAdminStaff,
   ROLE_LABELS,
   syncDepartmentsRegistry,
 } from '../../utils/school';
-import type { DepartmentRecord, TargetedMessage, UserRecord } from '../../types';
+import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
+import { MediaPreviewModal } from '../MediaPreviewModal';
+import type {
+  DepartmentRecord,
+  DirectMessageRecord,
+  DirectoryRecipient,
+  MessageKind,
+  MessageTargetMode,
+  ResourceType,
+  SystemSettings,
+  UserRecord,
+  UserRole,
+} from '../../types';
 
 interface MessagesViewProps {
   currentUser: UserRecord;
+  systemSettings?: SystemSettings;
 }
 
-export function MessagesView({ currentUser }: MessagesViewProps) {
-  const [messages, setMessages] = useState<TargetedMessage[]>([]);
+type MsgSubTab = 'inbox' | 'sent' | 'compose';
+
+function getAllowedTargetModes(role: UserRole): MessageTargetMode[] {
+  if (role === 'student') return ['DIRECT_USERS'];
+  if (role === 'dept_member' || role === 'accountant') return ['DIRECT_USERS', 'DEPARTMENT'];
+  if (role === 'teacher') return ['DIRECT_USERS', 'GRADE', 'DIVISION'];
+  if (role === 'dept_head') return ['DIRECT_USERS', 'DEPARTMENT', 'GRADE', 'DIVISION'];
+  return ['DIRECT_USERS', 'DIVISION', 'GRADE', 'DEPARTMENT', 'TEACHERS', 'ALL'];
+}
+
+function getTargetModeLabel(mode: MessageTargetMode): string {
+  switch (mode) {
+    case 'DIRECT_USERS':
+      return 'በስም የተመረጡ ሰዎች (Direct Recipients)';
+    case 'DIVISION':
+      return 'በክፍለ-ደረጃ (ወጣኒ / ማእከላዊ / ወጣት)';
+    case 'GRADE':
+      return 'በተወሰነ የትምህርት ክፍል (1ኛ–12ኛ)';
+    case 'DEPARTMENT':
+      return 'በስራ ክፍል (Department)';
+    case 'TEACHERS':
+      return 'ለሁሉም መምህራን';
+    case 'ALL':
+      return 'ለሁሉም የሰንበት ትምህርት ቤት ክፍላት';
+  }
+}
+
+function formatMessageTargetDisplay(mode: MessageTargetMode, value: string): string {
+  if (mode === 'DIRECT_USERS') {
+    const count = Number(value);
+    return Number.isFinite(count) && count > 0 ? `ለ${count} የተመረጡ ተቀባዮች` : 'ለተመረጡ ሰዎች (በስም)';
+  }
+  return formatMessageTarget(mode.toLowerCase() as any, value);
+}
+
+function getDeliveryBadge(status?: string) {
+  if (status === 'ACKNOWLEDGED') {
+    return {
+      label: 'ተቀብያለሁ',
+      className: 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200',
+    };
+  }
+  if (status === 'READ') {
+    return {
+      label: 'ተነቧል',
+      className: 'border-sky-400/40 bg-sky-500/20 text-sky-200',
+    };
+  }
+  return {
+    label: 'አዲስ (ያልተነበበ)',
+    className: 'border-amber-400/45 bg-amber-500/20 text-amber-200',
+  };
+}
+
+export function MessagesView({ currentUser, systemSettings }: MessagesViewProps) {
+  const isStudent = currentUser.role === 'student';
+  const isLeadership = isAdminStaff(currentUser.role) || currentUser.role === 'dept_head';
+  const restrictOrderToLeadership = Boolean(systemSettings?.restrict_order_to_leadership);
+  const canSendOrder = !restrictOrderToLeadership || currentUser.role === 'head' || currentUser.role === 'deputy' || currentUser.role === 'dept_head';
+  const useEthiopian = systemSettings?.ethiopian_calendar !== false;
+  const allowUniversalExport = systemSettings?.universal_exports !== false;
+
+  const allowedModes = useMemo(() => getAllowedTargetModes(currentUser.role), [currentUser.role]);
+
+  const [subTab, setSubTab] = useState<MsgSubTab>('inbox');
+  const [kindFilter, setKindFilter] = useState<'ALL' | MessageKind>('ALL');
   const [search, setSearch] = useState('');
+
+  const [inbox, setInbox] = useState<DirectMessageRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [sent, setSent] = useState<DirectMessageRecord[]>([]);
+  const [recipients, setRecipients] = useState<DirectoryRecipient[]>([]);
+  const [recipientPolicy, setRecipientPolicy] = useState<{ canMessageHead?: boolean; canMessageMembers?: boolean }>({});
   const [departments, setDepartments] = useState<DepartmentRecord[]>(DEFAULT_DEPARTMENTS);
-  const [loading, setLoading] = useState(true);
-  const [targetType, setTargetType] = useState<'all' | 'division' | 'grade' | 'department' | 'teachers'>('division');
-  const [targetValue, setTargetValue] = useState('wetani');
+  const [uploadConfig, setUploadConfig] = useState<UploadConfigInfo | null>(null);
+
+  const [loadingInbox, setLoadingInbox] = useState(true);
+  const [loadingSent, setLoadingSent] = useState(false);
+  const [loadingRecipients, setLoadingRecipients] = useState(false);
+
+  // Compose state
+  const [msgKind, setMsgKind] = useState<MessageKind>('MESSAGE');
+  const [targetMode, setTargetMode] = useState<MessageTargetMode>('DIRECT_USERS');
+  const [targetValue, setTargetValue] = useState('');
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [selectedRecipients, setSelectedRecipients] = useState<DirectoryRecipient[]>([]);
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
+  const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
+  const [uploadPercent, setUploadPercent] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState('');
   const [sending, setSending] = useState(false);
+
+  // Interaction & feedback state
+  const [busyMsgId, setBusyMsgId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedSentId, setExpandedSentId] = useState<string | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<UniversalExportFormat | null>(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Admin staff (Head, Deputy, Secretary), Member Admin Head, and Member Admin Members can broadcast targeted messages
-  const canBroadcast =
-    isAdminStaff(currentUser.role) ||
-    ((currentUser.role === 'dept_head' || currentUser.role === 'dept_member') &&
-      currentUser.department === 'member_admin');
+  // Preview Modal state
+  const [previewTarget, setPreviewTarget] = useState<{
+    id: string;
+    title: string;
+    description: string;
+    fileType: ResourceType;
+    fileName: string;
+    fileUrl: string;
+  } | null>(null);
 
-  async function loadMessages() {
-    setLoading(true);
+  function notifyHeaderBadge() {
+    window.dispatchEvent(new Event('senbet:messages-updated'));
+  }
+
+  async function loadInbox(activeKindFilter: 'ALL' | MessageKind = kindFilter) {
+    setLoadingInbox(true);
     try {
-      const [msgRes, deptRes] = await Promise.all([
-        apiFetch<{ messages: TargetedMessage[] }>('/api/messages'),
+      const res = await fetchMessageInbox({ limit: 80, kind: activeKindFilter });
+      setInbox(res.messages || []);
+      setUnreadCount(Number(res.unreadCount || 0));
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'ገቢ መልእክቶችን መጫን አልተቻለም።');
+    } finally {
+      setLoadingInbox(false);
+    }
+  }
+
+  async function loadSent() {
+    setLoadingSent(true);
+    try {
+      const res = await fetchSentMessages({ limit: 80 });
+      setSent(res.messages || []);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'የተላኩ መልእክቶችን መጫን አልተቻለም።');
+    } finally {
+      setLoadingSent(false);
+    }
+  }
+
+  async function loadDirectoryAndMeta() {
+    setLoadingRecipients(true);
+    try {
+      const [recRes, deptRes, upCfg] = await Promise.all([
+        fetchMessagingRecipients(),
         apiFetch<{ departments: DepartmentRecord[] }>('/api/departments').catch(() => ({
           departments: DEFAULT_DEPARTMENTS,
         })),
+        getUploadConfig('message').catch(() => null),
       ]);
-      setMessages(msgRes.messages);
-      setDepartments(deptRes.departments);
-      syncDepartmentsRegistry(deptRes.departments);
+      setRecipients(recRes.recipients || []);
+      setRecipientPolicy({
+        canMessageHead: recRes.canMessageHead,
+        canMessageMembers: recRes.canMessageMembers,
+      });
+      setDepartments(deptRes.departments || DEFAULT_DEPARTMENTS);
+      syncDepartmentsRegistry(deptRes.departments || DEFAULT_DEPARTMENTS);
+      if (upCfg) setUploadConfig(upCfg);
     } catch (err: any) {
-      setErrorMsg(err.message);
+      setErrorMsg(err?.message || 'የተቀባዮች ዝርዝር መጫን አልተቻለም።');
     } finally {
-      setLoading(false);
+      setLoadingRecipients(false);
     }
   }
 
   useEffect(() => {
-    loadMessages();
+    loadInbox(kindFilter);
+  }, [kindFilter]);
+
+  useEffect(() => {
+    loadDirectoryAndMeta();
   }, []);
 
-  const messageSearch = fuzzySearch(
-    search,
-    messages,
-    (message) => [message.title, message.body, message.senderName, formatMessageTarget(message.targetType, message.targetValue)].join(' '),
-    (message) => message.title,
-  );
-  const visibleMessages = search.trim() ? messageSearch.matches : messages;
+  useEffect(() => {
+    if (subTab === 'sent') {
+      loadSent();
+    }
+  }, [subTab]);
 
-  function handleTargetTypeChange(nextType: typeof targetType) {
-    setTargetType(nextType);
-    if (nextType === 'all') setTargetValue('all');
-    else if (nextType === 'teachers') setTargetValue('teachers');
-    else if (nextType === 'division') setTargetValue('wetani');
-    else if (nextType === 'grade') setTargetValue('1');
-    else if (nextType === 'department') setTargetValue('choir');
+  useEffect(() => {
+    if (!canSendOrder && msgKind === 'ORDER') {
+      setMsgKind('MESSAGE');
+    }
+  }, [canSendOrder, msgKind]);
+
+  useEffect(() => {
+    if (!allowedModes.includes(targetMode)) {
+      setTargetMode(allowedModes[0] || 'DIRECT_USERS');
+    }
+  }, [allowedModes, targetMode]);
+
+  function handleTargetModeChange(nextMode: MessageTargetMode) {
+    setTargetMode(nextMode);
+    if (nextMode === 'ALL') setTargetValue('all');
+    else if (nextMode === 'TEACHERS') setTargetValue('teachers');
+    else if (nextMode === 'DIVISION') setTargetValue('wetani');
+    else if (nextMode === 'GRADE') setTargetValue('1');
+    else if (nextMode === 'DEPARTMENT') setTargetValue(currentUser.department || departments[0]?.id || 'choir');
+    else setTargetValue('');
+  }
+
+  const recipientSearchResult = useMemo(() => {
+    const query = recipientSearch.trim();
+    if (!query) {
+      return { matches: recipients.slice(0, 60), suggestion: null as string | null, exactMatch: true };
+    }
+    return fuzzySearch(
+      query,
+      recipients,
+      (r) =>
+        [
+          r.fullName,
+          ROLE_LABELS[r.role] || r.role,
+          r.department ? getDepartmentLabel(r.department) : '',
+          r.assignedGrade ? getGradeLabel(r.assignedGrade) : '',
+        ].join(' '),
+      (r) => r.fullName
+    );
+  }, [recipientSearch, recipients]);
+
+  function toggleRecipient(rec: DirectoryRecipient) {
+    setSelectedRecipients((prev) => {
+      const exists = prev.some((x) => String(x.id) === String(rec.id));
+      if (exists) return prev.filter((x) => String(x.id) !== String(rec.id));
+      return [...prev, rec];
+    });
+  }
+
+  function handleAttachmentSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    setErrorMsg('');
+    const file = e.target.files?.[0] || null;
+    if (!file) {
+      setAttachmentFile(null);
+      return;
+    }
+    const allowLargeTelecloud = Boolean(
+      uploadConfig?.telecloudEnabled &&
+        (uploadConfig.permanentStorageProvider === 'TELECLOUD' ||
+          uploadConfig.permanentStorageProvider === 'BOTH_REDUNDANT' ||
+          !uploadConfig.driveEnabled)
+    );
+    const err = validateUploadFile(file, { allowLargeTelecloud });
+    if (err) {
+      setErrorMsg(err);
+      setAttachmentFile(null);
+      e.target.value = '';
+      return;
+    }
+    setAttachmentFile(file);
   }
 
   async function handleSend(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg('');
     setStatusMsg('');
+
+    if (targetMode === 'DIRECT_USERS' && selectedRecipients.length === 0) {
+      setErrorMsg('እባክዎ ቢያንስ አንድ ተቀባይ በስም ይምረጡ።');
+      return;
+    }
+    if (!title.trim() || !body.trim()) {
+      setErrorMsg('እባክዎ የመልእክቱን ርዕስ እና ይዘት ያስገቡ።');
+      return;
+    }
+
     setSending(true);
+    setUploadPercent(0);
+    setUploadStatusText('');
     try {
-      const res = await apiFetch<{ message: TargetedMessage }>('/api/messages', {
-        method: 'POST',
-        body: JSON.stringify({ targetType, targetValue, title, body }),
+      let attachmentPayload: {
+        uploadId?: string;
+        originalFileName?: string;
+        mimeType?: string;
+        fileSize?: number;
+      } = {};
+
+      if (attachmentFile) {
+        const uploaded = await uploadOriginalAndTelegramSegments(
+          attachmentFile,
+          (pct, _loaded, _total, status) => {
+            setUploadPercent(pct);
+            if (status) setUploadStatusText(status);
+          },
+          { forMessage: true, storageMode: 'both' }
+        );
+        attachmentPayload = {
+          uploadId: uploaded.uploadId,
+          originalFileName: uploaded.originalFileName,
+          mimeType: uploaded.mimeType,
+          fileSize: attachmentFile.size,
+        };
+      }
+
+      await sendDirectMessage({
+        msgKind,
+        targetMode,
+        targetValue: targetMode === 'DIRECT_USERS' ? null : targetValue,
+        recipientIds: targetMode === 'DIRECT_USERS' ? selectedRecipients.map((r) => r.id) : undefined,
+        title: title.trim(),
+        body: body.trim(),
+        ...attachmentPayload,
       });
-      setMessages((prev) => [res.message, ...prev]);
+
       setTitle('');
       setBody('');
-      setStatusMsg('መልእክቱ ለተመረጠው ክፍል በተሳካ ሁኔታ ተላልፏል።');
+      setSelectedRecipients([]);
+      setRecipientSearch('');
+      setAttachmentFile(null);
+      setUploadPercent(0);
+      setUploadStatusText('');
+      setStatusMsg(
+        msgKind === 'ORDER'
+          ? 'ትእዛዙ ለተመረጡት ተቀባዮች በተሳካ ሁኔታ ተልኳል።'
+          : 'መልእክቱ ለተመረጡት ተቀባዮች በተሳካ ሁኔታ ተልኳል።'
+      );
+      setSubTab('sent');
+      await loadSent();
+      notifyHeaderBadge();
     } catch (err: any) {
-      setErrorMsg(err.message);
+      setErrorMsg(err?.message || 'መልእክቱን መላክ አልተቻለም።');
     } finally {
       setSending(false);
     }
   }
 
+  async function handleAck(msg: DirectMessageRecord, action: 'READ' | 'ACKNOWLEDGED') {
+    setBusyMsgId(msg.id);
+    setErrorMsg('');
+    try {
+      const res = await acknowledgeMessage(msg.id, action);
+      const nowIso = new Date().toISOString();
+      setInbox((prev) =>
+        prev.map((m) =>
+          m.id === msg.id
+            ? {
+                ...m,
+                deliveryStatus: res.deliveryStatus,
+                readAt: m.readAt || nowIso,
+                acknowledgedAt: action === 'ACKNOWLEDGED' ? nowIso : m.acknowledgedAt,
+              }
+            : m
+        )
+      );
+      if (msg.deliveryStatus === 'UNREAD') {
+        setUnreadCount((c) => Math.max(0, c - 1));
+      }
+      notifyHeaderBadge();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'ሁኔታውን ማዘመን አልተቻለም።');
+    } finally {
+      setBusyMsgId(null);
+    }
+  }
+
+  async function handleSoftDelete(msgId: string) {
+    setBusyMsgId(msgId);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await softDeleteMessage(msgId);
+      setInbox((prev) => {
+        const target = prev.find((m) => m.id === msgId);
+        if (target?.deliveryStatus === 'UNREAD') {
+          setUnreadCount((c) => Math.max(0, c - 1));
+        }
+        return prev.filter((m) => m.id !== msgId);
+      });
+      setSent((prev) => prev.filter((m) => m.id !== msgId));
+      setConfirmDeleteId(null);
+      setStatusMsg('መልእክቱ ከእይታዎ ተደብቋል (Soft-deleted)።');
+      notifyHeaderBadge();
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'መልእክቱን ማጥፋት አልተቻለም።');
+    } finally {
+      setBusyMsgId(null);
+    }
+  }
+
+  const activeFeed = subTab === 'sent' ? sent : inbox;
+  const feedSearch = useMemo(() => {
+    const q = search.trim();
+    if (!q) return { matches: activeFeed, suggestion: null as string | null, exactMatch: true };
+    return fuzzySearch(
+      q,
+      activeFeed,
+      (m) =>
+        [
+          m.title,
+          m.body,
+          m.senderName,
+          formatMessageTargetDisplay(m.targetMode, m.targetValue),
+          ...(m.recipients || []).map((r) => r.recipientName),
+        ].join(' '),
+      (m) => m.title
+    );
+  }, [search, activeFeed]);
+  const visibleFeed = search.trim() ? feedSearch.matches : activeFeed;
+
+  async function handleExport(format: UniversalExportFormat) {
+    setErrorMsg('');
+    setExportingFormat(format);
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const isSent = subTab === 'sent';
+      await exportUniversal({
+        format,
+        title: isSent ? 'የተላኩ መልእክቶችና ትእዛዞች ዝርዝር' : 'ገቢ መልእክቶችና ትእዛዞች ዝርዝር',
+        meta: `ተጠቃሚ፡ ${currentUser.fullName} · ቀን፡ ${formatEthiopianDate(today, useEthiopian)}`,
+        headers: isSent
+          ? ['ዓይነት', 'ርዕስ', 'ተቀባይ', 'ተነቧል/ተቀብሏል', 'ቀን']
+          : ['ዓይነት', 'ላኪ', 'ርዕስ', 'ሁኔታ', 'ቀን'],
+        rows: visibleFeed.map((m) =>
+          isSent
+            ? [
+                m.msgKind === 'ORDER' ? 'ትእዛዝ' : 'መልእክት',
+                m.title,
+                formatMessageTargetDisplay(m.targetMode, m.targetValue),
+                `${m.readCount ?? 0}/${m.acknowledgedCount ?? 0}/${m.recipientCount ?? 0}`,
+                formatEthiopianDate(m.createdAt.slice(0, 10), useEthiopian),
+              ]
+            : [
+                m.msgKind === 'ORDER' ? 'ትእዛዝ' : 'መልእክት',
+                `${m.senderName} (${ROLE_LABELS[m.senderRole] || m.senderRole})`,
+                m.title,
+                getDeliveryBadge(m.deliveryStatus).label,
+                formatEthiopianDate(m.createdAt.slice(0, 10), useEthiopian),
+              ]
+        ),
+        filenameBase: `senbet-messages-${isSent ? 'sent' : 'inbox'}-${today}`,
+      });
+      setStatusMsg(`ዝርዝሩ በ${format.toUpperCase()} ወርዷል።`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'ፋይሉን ማውረድ አልተቻለም።');
+    } finally {
+      setExportingFormat(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-lg font-bold text-white">የክፍላት መልእክቶችና ማስታወቂያዎች</h2>
-        <p className="mt-0.5 text-xs text-white/70">
-          {canBroadcast
-            ? 'ለሁሉም ክፍላት (ወጣኒ፣ ማእከላዊ፣ ወጣት፣ 1ኛ-12ኛ ክፍል ወይም 5ቱ የስራ ክፍሎች) ተለይተው መልእክት ያስተላልፉ'
-            : 'ወደ እርስዎ ክፍል የተላለፉ መልእክቶችና ማስታወቂያዎች'}
-        </p>
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-bold text-white">መልእክት እና ትእዛዝ (Direct Messaging & Orders)</h2>
+          <p className="mt-0.5 text-xs text-white/70">
+            {isStudent
+              ? 'ለመምህራንና ለስራ ክፍል ሀላፊዎች በስም መልእክት መላክ እና ወደ እርስዎ የመጡ መልእክቶችን መከታተል ይችላሉ'
+              : 'በስም ለተመረጡ ግለሰቦች ወይም ለቡድን መልእክትና ትእዛዝ ይላኩ፤ የእያንዳንዱን ተቀባይ ንባብና መቀበል ይከታተሉ'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {subTab !== 'compose' && visibleFeed.length > 0 && (
+            <>
+              <button
+                type="button"
+                disabled={exportingFormat !== null}
+                onClick={() => handleExport('pdf')}
+                className="glass-btn-secondary px-3 py-1.5 text-xs"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>PDF</span>
+              </button>
+              {allowUniversalExport && (
+                <>
+                  <button
+                    type="button"
+                    disabled={exportingFormat !== null}
+                    onClick={() => handleExport('docx')}
+                    className="glass-btn-secondary px-3 py-1.5 text-xs"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>DOCX</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingFormat !== null}
+                    onClick={() => handleExport('xlsx')}
+                    className="glass-btn-secondary px-3 py-1.5 text-xs"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>XLSX</span>
+                  </button>
+                </>
+              )}
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (subTab === 'sent') loadSent();
+              else if (subTab === 'compose') loadDirectoryAndMeta();
+              else loadInbox(kindFilter);
+              notifyHeaderBadge();
+            }}
+            className="glass-btn-secondary px-3 py-1.5 text-xs"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            <span>አድስ</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/10 p-1 backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => setSubTab('inbox')}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'inbox' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
+            }`}
+          >
+            <Inbox className="h-3.5 w-3.5" />
+            <span>ገቢ ሳጥን (Inbox)</span>
+            {unreadCount > 0 && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                  subTab === 'inbox' ? 'bg-amber-500 text-zinc-950' : 'bg-amber-400/25 text-amber-200'
+                }`}
+              >
+                {unreadCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('sent')}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'sent' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
+            }`}
+          >
+            <MailCheck className="h-3.5 w-3.5" />
+            <span>የተላኩ (Sent)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('compose')}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'compose' ? 'bg-amber-300 text-zinc-950 shadow-xs' : 'text-amber-200 hover:text-white'
+            }`}
+          >
+            <PenSquare className="h-3.5 w-3.5" />
+            <span>አዲስ መልእክት / ትእዛዝ</span>
+          </button>
+        </div>
+
+        {subTab === 'inbox' && (
+          <div className="flex items-center gap-1 rounded-full border border-white/15 bg-white/10 p-1">
+            {(['ALL', 'MESSAGE', 'ORDER'] as const).map((k) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setKindFilter(k)}
+                className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                  kindFilter === k ? 'bg-white text-zinc-950' : 'text-white/75 hover:text-white'
+                }`}
+              >
+                {k === 'ALL' ? 'ሁሉም' : k === 'MESSAGE' ? 'መልእክት' : 'ትእዛዝ'}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {statusMsg && (
@@ -120,173 +639,580 @@ export function MessagesView({ currentUser }: MessagesViewProps) {
         </div>
       )}
 
-      {canBroadcast && (
-        <form
-          onSubmit={handleSend}
-          className="glass-card rounded-2xl p-6 space-y-4"
-        >
-          <div className="border-b border-white/15 pb-3">
-            <h3 className="text-sm font-bold text-white">
-              ለተለየ ክፍል መልእክት ማስተላለፊያ
-            </h3>
-            <p className="text-xs text-white/65">
-              የሰንበት ትምህርት ቤት ሀላፊ፣ የአባላት አስተዳደር ሀላፊ እና የአባላት አስተዳደር አባላት ለየክፍሉ ተለይተው መልእክት መላክ ይችላሉ
-            </p>
-          </div>
+      {/* COMPOSE TAB */}
+      {subTab === 'compose' && (
+        <form onSubmit={handleSend} className="glass-card rounded-2xl p-6 space-y-5">
+          {isStudent && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-amber-400/35 bg-amber-950/45 px-4 py-3 text-xs text-amber-100">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">
+                  ለመምህራን እና ለየትኛውም የስራ ክፍል ሀላፊ ብቻ በስማቸው መልእክት መላክ ይችላሉ (ተማሪ ለተማሪ አይፈቀድም)
+                </p>
+                <p className="text-[11px] text-amber-200/80">
+                  {recipientPolicy.canMessageHead ? '· ዋና ሀላፊ (head) ተፈቅዷል' : ''}
+                  {recipientPolicy.canMessageMembers ? ' · የክፍል አባላት/ሂሳብ ሹም ተፈቅዷል' : ''}
+                </p>
+              </div>
+            </div>
+          )}
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-semibold text-white/80">የተቀባይ ክፍል አይነት</label>
-              <select
-                value={targetType}
-                onChange={(e) => handleTargetTypeChange(e.target.value as any)}
-                className="glass-input mt-1 w-full px-3 py-2 text-xs"
-              >
-                <option value="division" className="bg-slate-900 text-white">በክፍለ-ደረጃ (ወጣኒ / ማእከላዊ / ወጣት)</option>
-                <option value="grade" className="bg-slate-900 text-white">በተወሰነ የትምህርት ክፍል (1ኛ - 12ኛ)</option>
-                <option value="department" className="bg-slate-900 text-white">በስራ ክፍል (ትምህርት፣ መዝሙር፣ ንብረት...)</option>
-                <option value="teachers" className="bg-slate-900 text-white">ለሁሉም መምህራን</option>
-                <option value="all" className="bg-slate-900 text-white">ለሁሉም የሰንበት ትምህርት ቤት ክፍላት</option>
-              </select>
+          {/* Kind & Target Mode */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-white/85">የመልእክት ዓይነት</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMsgKind('MESSAGE')}
+                  className={`rounded-xl border px-3 py-2 text-xs font-bold transition-colors ${
+                    msgKind === 'MESSAGE'
+                      ? 'border-sky-400/60 bg-sky-500/25 text-white'
+                      : 'border-white/15 bg-white/5 text-white/70 hover:bg-white/10'
+                  }`}
+                >
+                  መልእክት (MESSAGE)
+                </button>
+                <button
+                  type="button"
+                  disabled={!canSendOrder}
+                  onClick={() => setMsgKind('ORDER')}
+                  className={`rounded-xl border px-3 py-2 text-xs font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    msgKind === 'ORDER'
+                      ? 'border-amber-400/65 bg-amber-500/25 text-amber-100'
+                      : 'border-white/15 bg-white/5 text-white/70 hover:bg-white/10'
+                  }`}
+                >
+                  ትእዛዝ (ORDER)
+                </button>
+              </div>
+              {!canSendOrder && (
+                <p className="text-[11px] text-amber-200/80">
+                  ትእዛዝ (ORDER) መላክ በአስተዳደር ቅንብር ለአመራሮች ብቻ ተገድቧል።
+                </p>
+              )}
             </div>
 
-            {targetType === 'division' && (
-              <div>
-                <label className="block text-xs font-semibold text-white/80">ክፍለ-ደረጃ ይምረጡ</label>
-                <select
-                  value={targetValue}
-                  onChange={(e) => setTargetValue(e.target.value)}
-                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
-                >
-                  {DIVISIONS.map((d) => (
-                    <option key={d.id} value={d.id} className="bg-slate-900 text-white">
-                      {d.label} ({d.rangeLabel})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold text-white/85">የመላኪያ ዘዴ (Target Mode)</label>
+              <select
+                value={targetMode}
+                disabled={isStudent}
+                onChange={(e) => handleTargetModeChange(e.target.value as MessageTargetMode)}
+                className="glass-input w-full px-3 py-2 text-xs"
+              >
+                {allowedModes.map((mode) => (
+                  <option key={mode} value={mode} className="bg-slate-900 text-white">
+                    {getTargetModeLabel(mode)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
-            {targetType === 'grade' && (
-              <div>
-                <label className="block text-xs font-semibold text-white/80">ክፍል ይምረጡ</label>
-                <select
-                  value={targetValue}
-                  onChange={(e) => setTargetValue(e.target.value)}
-                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
-                >
-                  {GRADES.map((g) => (
-                    <option key={g} value={String(g)} className="bg-slate-900 text-white">
-                      {getGradeLabel(g)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+          {/* Group dropdowns when not DIRECT_USERS */}
+          {targetMode === 'DIVISION' && (
+            <div>
+              <label className="block text-xs font-semibold text-white/85">ክፍለ-ደረጃ ይምረጡ</label>
+              <select
+                value={targetValue}
+                onChange={(e) => setTargetValue(e.target.value)}
+                className="glass-input mt-1 w-full px-3 py-2 text-xs"
+              >
+                {DIVISIONS.map((d) => (
+                  <option key={d.id} value={d.id} className="bg-slate-900 text-white">
+                    {d.label} ({d.rangeLabel})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-            {targetType === 'department' && (
-              <div>
-                <label className="block text-xs font-semibold text-white/80">የስራ ክፍል ይምረጡ</label>
-                <select
-                  value={targetValue}
-                  onChange={(e) => setTargetValue(e.target.value)}
-                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
-                >
-                  {departments.map((d) => (
-                    <option key={d.id} value={d.id} className="bg-slate-900 text-white">
-                      {d.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+          {targetMode === 'GRADE' && (
+            <div>
+              <label className="block text-xs font-semibold text-white/85">ክፍል ይምረጡ</label>
+              <select
+                value={targetValue}
+                onChange={(e) => setTargetValue(e.target.value)}
+                className="glass-input mt-1 w-full px-3 py-2 text-xs"
+              >
+                {GRADES.map((g) => (
+                  <option key={g} value={String(g)} className="bg-slate-900 text-white">
+                    {getGradeLabel(g)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-white/80">የመልእክቱ ርዕስ</label>
+          {targetMode === 'DEPARTMENT' && (
+            <div>
+              <label className="block text-xs font-semibold text-white/85">የስራ ክፍል ይምረጡ</label>
+              <select
+                value={targetValue}
+                onChange={(e) => setTargetValue(e.target.value)}
+                className="glass-input mt-1 w-full px-3 py-2 text-xs"
+              >
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id} className="bg-slate-900 text-white">
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Named-Recipient Fuzzy Search & Multi-Select Chips */}
+          {targetMode === 'DIRECT_USERS' && (
+            <div className="space-y-3 rounded-xl border border-white/15 bg-white/[0.04] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
+                  <Users className="h-3.5 w-3.5 text-amber-300" />
+                  <span>የተመረጡ ሰዎች (በስም) · Selected: {selectedRecipients.length}</span>
+                </label>
+                {selectedRecipients.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRecipients([])}
+                    className="text-[11px] font-semibold text-rose-200 hover:text-rose-100"
+                  >
+                    ሁሉንም አጽዳ
+                  </button>
+                )}
+              </div>
+
+              {selectedRecipients.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedRecipients.map((r) => (
+                    <span
+                      key={r.id}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/40 bg-amber-400/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100"
+                    >
+                      <span>{r.fullName}</span>
+                      <span className="text-[10px] text-amber-200/80">
+                        ({ROLE_LABELS[r.role] || r.role})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleRecipient(r)}
+                        aria-label={`Remove ${r.fullName}`}
+                        className="rounded-full p-0.5 hover:bg-white/15"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-white/50" />
+                <input
+                  type="search"
+                  value={recipientSearch}
+                  onChange={(e) => setRecipientSearch(e.target.value)}
+                  placeholder="በስም፣ በሚና፣ በስራ ክፍል ወይም በክፍል ይፈልጉ (እስከ አያት ስም)..."
+                  className="glass-input w-full pl-9 pr-3 py-2 text-xs"
+                />
+              </div>
+
+              {recipientSearch.trim() && recipientSearchResult.suggestion && !recipientSearchResult.exactMatch && (
+                <p className="text-[11px] text-amber-100/90">
+                  ምናልባት ይህን ፈልገው ይሆን?{' '}
+                  <button
+                    type="button"
+                    onClick={() => setRecipientSearch(recipientSearchResult.suggestion || '')}
+                    className="font-semibold text-amber-300 underline"
+                  >
+                    {recipientSearchResult.suggestion}
+                  </button>
+                </p>
+              )}
+
+              <div className="max-h-56 overflow-y-auto divide-y divide-white/10 rounded-xl border border-white/10 bg-slate-950/35">
+                {loadingRecipients ? (
+                  <div className="p-4 text-center text-xs text-white/60">ተቀባዮችን በመጫን ላይ...</div>
+                ) : recipientSearchResult.matches.length === 0 ? (
+                  <div className="p-4 text-center text-xs text-white/60">
+                    ምንም የሚመሳሰል ተቀባይ አልተገኘም።
+                  </div>
+                ) : (
+                  recipientSearchResult.matches.slice(0, 60).map((r) => {
+                    const isSelected = selectedRecipients.some((x) => String(x.id) === String(r.id));
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => toggleRecipient(r)}
+                        className={`flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors ${
+                          isSelected ? 'bg-amber-400/15 text-white' : 'text-white/85 hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold">{r.fullName}</p>
+                          <p className="truncate text-[11px] text-white/60">
+                            {ROLE_LABELS[r.role] || r.role}
+                            {r.department ? ` · ${getDepartmentLabel(r.department)}` : ''}
+                            {r.assignedGrade ? ` · ${getGradeLabel(r.assignedGrade)}` : ''}
+                          </p>
+                        </div>
+                        <span
+                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
+                            isSelected
+                              ? 'border-amber-300 bg-amber-300 text-zinc-950'
+                              : 'border-white/25 bg-white/5 text-transparent'
+                          }`}
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Title & Body */}
+          <div className="space-y-4">
+            <div>
+              <label className="block text-xs font-semibold text-white/85">ርዕስ</label>
               <input
                 type="text"
                 required
+                maxLength={250}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="የመልእክቱ ርዕስ..."
-                className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                placeholder={msgKind === 'ORDER' ? 'የትእዛዙ ርዕስ...' : 'የመልእክቱ ርዕስ...'}
+                className="glass-input mt-1 w-full px-3.5 py-2 text-xs"
               />
             </div>
 
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-white/80">መልእክት</label>
+            <div>
+              <label className="block text-xs font-semibold text-white/85">ዝርዝር መልእክት</label>
               <textarea
-                rows={3}
+                rows={4}
                 required
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder="ለተመረጠው ክፍል የሚተላለፍ መልእክት..."
-                className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                placeholder="መልእክቱን ወይም ትእዛዙን እዚህ ይጻፉ..."
+                className="glass-input mt-1 w-full px-3.5 py-2 text-xs"
               />
+            </div>
+
+            {/* Optional Attachment */}
+            <div className="rounded-xl border border-white/15 bg-white/[0.03] p-3.5 space-y-2">
+              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                <Paperclip className="h-3.5 w-3.5 text-sky-300" />
+                <span>ፋይል አያይዝ (አማራጭ — PDF / Word / ምስል / ድምጽ / ቪዲዮ)</span>
+              </label>
+              <div className="flex flex-wrap items-center gap-3">
+                <input
+                  type="file"
+                  onChange={handleAttachmentSelect}
+                  className="text-xs text-white/80 file:mr-3 file:rounded-lg file:border file:border-white/20 file:bg-white/10 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-white/20"
+                />
+                {attachmentFile && (
+                  <button
+                    type="button"
+                    onClick={() => setAttachmentFile(null)}
+                    className="inline-flex items-center gap-1 text-[11px] text-rose-200 hover:text-rose-100"
+                  >
+                    <X className="h-3 w-3" /> ፋይሉን አንሳ ({attachmentFile.name})
+                  </button>
+                )}
+              </div>
+              {sending && attachmentFile && (
+                <div className="space-y-1 pt-1">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full bg-sky-400 transition-all"
+                      style={{ width: `${uploadPercent}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-sky-200">
+                    {uploadStatusText || 'ፋይሉን በመጫን ላይ...'} ({uploadPercent}%)
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={sending}
-              className="glass-btn-primary"
-            >
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-white/55">
+              {isLeadership ? 'የስራ ሂደትና ደህንነት በአገልጋዩ ላይ ይረጋገጣል።' : 'ተማሪ-ለተማሪ መልእክት በሰርቨር ደረጃ የተከለከለ ነው።'}
+            </span>
+            <button type="submit" disabled={sending} className="glass-btn-primary">
               <Send className="h-3.5 w-3.5" />
-              <span>{sending ? 'በመላክ ላይ...' : 'መልእክቱን ላክ'}</span>
+              <span>{sending ? 'በመላክ ላይ...' : msgKind === 'ORDER' ? 'ትእዛዝ ላክ' : 'መልእክት ላክ'}</span>
             </button>
           </div>
         </form>
       )}
 
-      {/* Searchable Messages and Announcements Feed */}
-      <div className="space-y-3">
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="መልእክቶችን ወይም ማስታወቂያዎችን ፈልግ... / Search announcements..."
-          aria-label="Search messages and announcements"
-          className="glass-input w-full px-3.5 py-2.5 text-xs"
-        />
-        {search.trim() && messageSearch.suggestion && !messageSearch.exactMatch && (
-          <p className="px-1 text-xs text-amber-100/90" role="status">
-            ምናልባት ይህን ፈልገው ይሆን? / Did you mean:{' '}
-            <button type="button" onClick={() => setSearch(messageSearch.suggestion || '')} className="font-semibold text-amber-300 underline decoration-amber-300/60 underline-offset-2 hover:text-amber-200">
-              {messageSearch.suggestion}
-            </button>
-            ?
-          </p>
-        )}
-        {loading ? (
-          <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">
-            መልእክቶችን በመጫን ላይ...
+      {/* INBOX & SENT FEEDS */}
+      {subTab !== 'compose' && (
+        <div className="space-y-3">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3.5 top-2.5 h-3.5 w-3.5 text-white/50" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="መልእክቶችን፣ ትእዛዞችን ወይም የሰው ስም ይፈልጉ..."
+              aria-label="Search messages and orders"
+              className="glass-input w-full pl-9 pr-3.5 py-2 text-xs"
+            />
           </div>
-        ) : visibleMessages.length === 0 ? (
-          <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">
-            <MessageSquare className="mx-auto mb-2 h-6 w-6 text-white/50" />
-            <p>ወደ እርስዎ ክፍል የተላከ መልእክት የለም።</p>
-          </div>
-        ) : (
-          visibleMessages.map((msg) => (
-            <article key={msg.id} className="glass-card rounded-2xl p-5">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-white/65">
-                <span className="font-semibold text-amber-200">
-                  {formatMessageTarget(msg.targetType, msg.targetValue)}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>ላኪ፡ {msg.senderName} ({ROLE_LABELS[msg.senderRole]})</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">{msg.createdAt.slice(0, 10)}</span>
-              </div>
-              <h3 className="mt-1.5 text-base font-bold text-white">{msg.title}</h3>
-              <p className="mt-2 text-sm leading-relaxed text-white/85 whitespace-pre-line">
-                {msg.body}
+
+          {search.trim() && feedSearch.suggestion && !feedSearch.exactMatch && (
+            <p className="px-1 text-xs text-amber-100/90" role="status">
+              ምናልባት ይህን ፈልገው ይሆን?{' '}
+              <button
+                type="button"
+                onClick={() => setSearch(feedSearch.suggestion || '')}
+                className="font-semibold text-amber-300 underline decoration-amber-300/60 underline-offset-2"
+              >
+                {feedSearch.suggestion}
+              </button>
+            </p>
+          )}
+
+          {(subTab === 'inbox' ? loadingInbox : loadingSent) ? (
+            <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">
+              መልእክቶችን በመጫን ላይ...
+            </div>
+          ) : visibleFeed.length === 0 ? (
+            <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">
+              <MessageSquare className="mx-auto mb-2 h-6 w-6 text-white/50" />
+              <p>
+                {subTab === 'sent'
+                  ? 'እስካሁን የላኩት መልእክት ወይም ትእዛዝ የለም።'
+                  : 'ወደ እርስዎ የተላከ መልእክት ወይም ትእዛዝ የለም።'}
               </p>
-            </article>
-          ))
-        )}
-      </div>
+            </div>
+          ) : (
+            visibleFeed.map((msg) => {
+              const badge = getDeliveryBadge(msg.deliveryStatus);
+              const att = msg.attachment;
+              const isBusy = busyMsgId === msg.id;
+              const isSentTab = subTab === 'sent';
+              const recipientList = msg.recipients || [];
+
+              return (
+                <article
+                  key={msg.id}
+                  className={`glass-card rounded-2xl p-5 space-y-3 ${
+                    !isSentTab && msg.deliveryStatus === 'UNREAD' ? 'border-amber-400/45 bg-amber-950/15' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-white/70">
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                          msg.msgKind === 'ORDER'
+                            ? 'border-amber-400/45 bg-amber-500/20 text-amber-200'
+                            : 'border-sky-400/40 bg-sky-500/20 text-sky-200'
+                        }`}
+                      >
+                        {msg.msgKind === 'ORDER' ? 'ትእዛዝ (ORDER)' : 'መልእክት'}
+                      </span>
+                      <span className="font-semibold text-amber-200">
+                        {formatMessageTargetDisplay(msg.targetMode, msg.targetValue)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {isSentTab
+                          ? `ተቀባዮች፡ ${msg.recipientCount ?? recipientList.length}`
+                          : `ላኪ፡ ${msg.senderName} (${ROLE_LABELS[msg.senderRole] || msg.senderRole})`}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {formatEthiopianDate(msg.createdAt.slice(0, 10), useEthiopian)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {!isSentTab ? (
+                        <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 font-mono text-[10px] text-white/85">
+                          ተነቧል {msg.readCount ?? 0}/{msg.recipientCount ?? recipientList.length} · ተቀብሏል{' '}
+                          {msg.acknowledgedCount ?? 0}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <h3 className="text-base font-bold text-white">{msg.title}</h3>
+                    <p className="mt-1.5 text-sm leading-relaxed text-white/85 whitespace-pre-line">
+                      {msg.body}
+                    </p>
+                  </div>
+
+                  {/* Attachment */}
+                  {att && att.fileName && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/15 bg-white/[0.04] px-3.5 py-2.5 text-xs">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <span className="truncate font-medium text-white">{att.fileName}</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewTarget({
+                              id: msg.id,
+                              title: msg.title,
+                              description: msg.body,
+                              fileType: ((att as any).resourceType || att.fileType || 'doc') as ResourceType,
+                              fileName: att.fileName || 'attachment',
+                              fileUrl: att.previewUrl || '',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+                        >
+                          <Eye className="h-3 w-3" />
+                          <span>ክፈት</span>
+                        </button>
+                        <a
+                          href={getEntityDownloadUrl('message', msg.id, att.downloadUrl || '', att.fileName)}
+                          download={att.fileName}
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/25"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>አውርድ</span>
+                        </a>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Sent Tab Per-Recipient Delivery Breakdown */}
+                  {isSentTab && recipientList.length > 0 && (
+                    <div className="rounded-xl border border-white/10 bg-slate-950/35 p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-white/75">
+                          የእያንዳንዱ ተቀባይ ሁኔታ ({recipientList.length})
+                        </span>
+                        {recipientList.length > 4 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedSentId((prev) => (prev === msg.id ? null : msg.id))
+                            }
+                            className="text-[11px] font-semibold text-amber-200 hover:text-amber-100"
+                          >
+                            {expandedSentId === msg.id ? 'ሰብስብ' : `ሁሉንም አሳይ (${recipientList.length})`}
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(expandedSentId === msg.id ? recipientList : recipientList.slice(0, 6)).map((r) => {
+                          const recRole = (r.recipientRole || (r as any).recipientRoleSnapshot || '') as UserRole;
+                          const recBadge = getDeliveryBadge(r.deliveryStatus);
+                          return (
+                            <span
+                              key={String(r.recipientId)}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${recBadge.className}`}
+                            >
+                              <span className="font-semibold">{r.recipientName || `#${r.recipientId}`}</span>
+                              {recRole && (
+                                <span className="opacity-75">({ROLE_LABELS[recRole] || recRole})</span>
+                              )}
+                              <span className="font-mono text-[10px]">· {recBadge.label}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Actions Row */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5">
+                    {!isSentTab ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {msg.deliveryStatus === 'UNREAD' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAck(msg, 'READ')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            <span>አንብቤዋለሁ (Mark Read)</span>
+                          </button>
+                        )}
+                        {msg.deliveryStatus !== 'ACKNOWLEDGED' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAck(msg, 'ACKNOWLEDGED')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-3 py-1 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                          >
+                            <CheckCheck className="h-3.5 w-3.5" />
+                            <span>ተቀብያለሁ (Acknowledge)</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-white/55">
+                        Shard: <span className="font-mono">{msg.shardId || 'org01_s1'}</span>
+                      </span>
+                    )}
+
+                    {confirmDeleteId === msg.id ? (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleSoftDelete(msg.id)}
+                          className="rounded-lg border border-rose-400/50 bg-rose-500/25 px-2.5 py-1 text-[11px] font-bold text-rose-100 hover:bg-rose-500/40"
+                        >
+                          {isBusy ? '...' : 'አረጋግጥ'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[11px] text-white/75"
+                        >
+                          ተው
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmDeleteId(msg.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>አጥፋ</span>
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {previewTarget && (
+        <MediaPreviewModal
+          isOpen={true}
+          onClose={() => setPreviewTarget(null)}
+          title={previewTarget.title}
+          description={previewTarget.description}
+          fileType={previewTarget.fileType}
+          fileUrl={previewTarget.fileUrl}
+          fileName={previewTarget.fileName}
+          entityKind="message"
+          entityId={previewTarget.id}
+        />
+      )}
     </div>
   );
 }

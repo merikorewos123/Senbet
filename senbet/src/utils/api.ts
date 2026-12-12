@@ -1,4 +1,15 @@
-import type { SystemSettings } from '../types';
+import type {
+  DeliveryStatus,
+  DirectMessageRecord,
+  DirectoryRecipient,
+  InfrastructureSnapshot,
+  MessageKind,
+  MessageTargetMode,
+  PermanentStorageProvider,
+  SystemSettings,
+  TeleCloudConfig,
+  TeleCloudDiagnostics,
+} from '../types';
 import { prepareUploadParts, isMediaFile, MAX_PART_BYTES } from './fileSplitter';
 
 const TOKEN_KEY = 'senbet_auth_token';
@@ -126,27 +137,27 @@ export function getFileDownloadUrl(fileUrl: string, fileName?: string): string {
   return fileUrl;
 }
 
-export type FileEntityKind = 'resource' | 'material' | 'report';
+export type FileEntityKind = 'resource' | 'material' | 'report' | 'message';
 
 export function getEntityDownloadUrl(
   kind: FileEntityKind,
-  id: number,
+  id: number | string,
   fileUrl?: string | null,
   fileName?: string | null
 ): string {
-  if (id > 0) {
-    return `/api/files/download?kind=${encodeURIComponent(kind)}&id=${id}`;
+  if (typeof id === 'string' ? id.trim().length > 0 : id > 0) {
+    return `/api/files/download?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(String(id))}`;
   }
   return fileUrl ? getFileDownloadUrl(fileUrl, fileName || undefined) : '#';
 }
 
 export function getEntityPreviewUrl(
   kind: FileEntityKind | undefined,
-  id: number | undefined,
+  id: number | string | undefined,
   fileUrl: string
 ): string {
-  if (kind && id && id > 0) {
-    return `/api/files/preview?kind=${encodeURIComponent(kind)}&id=${id}`;
+  if (kind && id !== undefined && (typeof id === 'string' ? id.trim().length > 0 : id > 0)) {
+    return `/api/files/preview?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(String(id))}`;
   }
   return fileUrl;
 }
@@ -204,13 +215,18 @@ export interface StoredFileUploadResult {
   uploadId: string;
   originalFileName: string;
   mimeType: string;
+  telecloudBucket?: string | null;
+  telecloudObjectKey?: string | null;
+  telecloudEtag?: string | null;
+  telecloudSizeBytes?: number | null;
 }
 
 export const SINGLE_UPLOAD_LIMIT = 18_874_368; // 18 MiB
 export const CHUNK_THRESHOLD = SINGLE_UPLOAD_LIMIT;
 export const DOC_LIMIT_BYTES = 70 * 1024 * 1024; // 70 MB
 export const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
-const TELEGRAM_POLICY_MAX_BYTES = 20 * 1024 * 1024; // 250 MB
+export const TELECLOUD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const TELEGRAM_POLICY_MAX_BYTES = 20 * 1024 * 1024; // 20 MB
 
 export const FILE_LIMITS = {
   pdf: DOC_LIMIT_BYTES,
@@ -224,7 +240,10 @@ const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi']);
 const DOC_EXTENSIONS = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf', 'odt', 'ods', 'odp', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
 const BLOCKED_EXTENSIONS = new Set(['html', 'htm', 'js', 'mjs', 'cjs', 'exe', 'msi', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx', 'dll', 'so']);
 
-export function validateUploadFile(file: File): string | null {
+export function validateUploadFile(
+  file: File,
+  options?: { allowLargeTelecloud?: boolean }
+): string | null {
   const extension = file.name.toLowerCase().split('.').pop() || '';
   if (BLOCKED_EXTENSIONS.has(extension)) {
     return 'ይህ የፋይል አይነት ለደህንነት ሲባል አይፈቀድም።';
@@ -243,8 +262,11 @@ export function validateUploadFile(file: File): string | null {
   if (!kind) {
     return 'የተፈቀዱ የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች እና የድምጽ/ቪዲዮ ፋይሎች ብቻ ናቸው።';
   }
-  const limit = FILE_LIMITS[kind];
+  const limit = options?.allowLargeTelecloud ? TELECLOUD_MAX_FILE_BYTES : FILE_LIMITS[kind];
   if (file.size > limit) {
+    if (options?.allowLargeTelecloud) {
+      return 'በTeleCloud አንድ ሙሉ ፋይል እስከ 2 GB ብቻ ይፈቀዳል።';
+    }
     const mb = Math.round(limit / (1024 * 1024));
     return kind === 'pdf' || kind === 'doc'
       ? `ሰነዶች እና PDF እስከ ${mb} MB ብቻ ናቸው።`
@@ -309,52 +331,72 @@ class DirectDriveUploadError extends Error {
   }
 }
 
-interface UploadServerConfig {
+export interface UploadServerConfig {
   enabled: boolean;
   directUpload: boolean;
+  driveEnabled: boolean;
   telegramEnabled: boolean;
+  telecloudEnabled: boolean;
+  permanentStorageProvider: PermanentStorageProvider;
+  telecloudMaxFileBytes: number;
   serverMediaSplit: boolean;
+  driveCount: number;
 }
 
-let cachedUploadConfig: { token: string; promise: Promise<UploadServerConfig> } | null = null;
+export type UploadConfigInfo = UploadServerConfig;
+
+const cachedUploadConfigs = new Map<string, Promise<UploadServerConfig>>();
 let directDriveBlockedForSession = false;
 
 export function invalidateUploadConfigCache() {
-  cachedUploadConfig = null;
+  cachedUploadConfigs.clear();
 }
 
-async function getUploadConfig(): Promise<UploadServerConfig> {
+export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<UploadServerConfig> {
   const token = getStoredToken() || '';
-  if (!cachedUploadConfig || cachedUploadConfig.token !== token) {
-    cachedUploadConfig = {
-      token,
-      promise: apiFetch<{
-        enabled?: boolean;
-        directUpload?: boolean;
-        telegramEnabled?: boolean;
-        serverMediaSplit?: boolean;
-      }>('/api/files/upload-config')
-        .then((res) => ({
+  const cacheKey = `${token}:${purpose || 'default'}`;
+  if (!cachedUploadConfigs.has(cacheKey)) {
+    const endpoint =
+      purpose === 'message' ? '/api/files/upload-config?purpose=message' : '/api/files/upload-config';
+    cachedUploadConfigs.set(
+      cacheKey,
+      apiFetch<Partial<UploadServerConfig>>(endpoint)
+        .then((res): UploadServerConfig => ({
           enabled: Boolean(res?.enabled),
-          directUpload: res?.directUpload ?? Boolean(res?.enabled),
+          directUpload: res?.directUpload ?? Boolean(res?.driveEnabled),
+          driveEnabled: res?.driveEnabled ?? Boolean(res?.directUpload),
           telegramEnabled: Boolean(res?.telegramEnabled),
+          telecloudEnabled: Boolean(res?.telecloudEnabled),
+          permanentStorageProvider: (
+            res?.permanentStorageProvider === 'TELECLOUD' ||
+            res?.permanentStorageProvider === 'BOTH_REDUNDANT'
+              ? res.permanentStorageProvider
+              : 'TELEGRAM'
+          ) as PermanentStorageProvider,
+          telecloudMaxFileBytes: Number(res?.telecloudMaxFileBytes || TELECLOUD_MAX_FILE_BYTES),
           serverMediaSplit: Boolean(res?.serverMediaSplit),
+          driveCount: Number(res?.driveCount || 0),
         }))
         .catch(() => ({
           enabled: false,
           directUpload: false,
+          driveEnabled: false,
           telegramEnabled: false,
+          telecloudEnabled: false,
+          permanentStorageProvider: 'TELEGRAM' as PermanentStorageProvider,
+          telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
           serverMediaSplit: false,
-        })),
-    };
+          driveCount: 0,
+        }))
+    );
   }
-  return cachedUploadConfig.promise;
+  return cachedUploadConfigs.get(cacheKey)!;
 }
 
-async function canUseDirectDriveUpload(): Promise<boolean> {
+async function canUseDirectDriveUpload(purpose?: 'message' | 'default'): Promise<boolean> {
   if (directDriveBlockedForSession) return false;
-  const cfg = await getUploadConfig();
-  return Boolean(cfg.enabled && cfg.directUpload !== false);
+  const cfg = await getUploadConfig(purpose);
+  return Boolean(cfg.driveEnabled && cfg.directUpload !== false);
 }
 
 function uploadRawBinaryPutWithProgress(
@@ -408,9 +450,162 @@ function uploadRawBinaryPutWithProgress(
 export interface UploadStorageOptions {
   deptId?: string | null;
   grade?: string | number | null;
-  storageMode?: 'both' | 'gdrive_temp' | 'gdrive_perm' | 'telegram';
+  storageMode?: 'both' | 'gdrive_temp' | 'gdrive_perm' | 'telegram' | 'telecloud' | 'both_redundant';
   skipTelegram?: boolean;
   telegramSegmented?: boolean;
+  forMessage?: boolean;
+}
+
+function putBlobToPresignedS3Url(
+  presignedUrl: string,
+  payload: Blob,
+  contentType: string | undefined,
+  onProgress: (loaded: number, total: number) => void
+): Promise<{ etag: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', presignedUrl, true);
+    if (contentType) {
+      xhr.setRequestHeader('Content-Type', contentType);
+    }
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(event.loaded, event.total);
+      }
+    };
+    xhr.onerror = () =>
+      reject(
+        new Error(
+          'ወደ TeleCloud Bucket ቀጥታ መጫን አልተቻለም (CORS ወይም የኔትወርክ ችግር)። በTeleCloud Bucket CORS ውስጥ PUT ከዚህ ድረ-ገጽ መፈቀዱን ያረጋግጡ።'
+        )
+      );
+    xhr.ontimeout = () => reject(new Error('የTeleCloud ፋይል መጫኛ ጊዜው አልፏል።'));
+    xhr.onload = () => {
+      if (xhr.status === 0) {
+        reject(new Error('TeleCloud Direct PUT በCORS ታግዷል።'));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(`TeleCloud Upload ስህተት (HTTP ${xhr.status}): ${(xhr.responseText || '').slice(0, 140)}`));
+        return;
+      }
+      const etag = (xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag') || '')
+        .replace(/^"+|"+$/g, '')
+        .trim();
+      resolve({ etag });
+    };
+    xhr.send(payload);
+  });
+}
+
+export async function uploadFileToTeleCloudDirect(
+  file: File,
+  onProgress?: (percent: number, loadedBytes?: number, totalBytes?: number, status?: string) => void,
+  options?: UploadStorageOptions
+): Promise<StoredFileUploadResult> {
+  const uploadId = crypto.randomUUID();
+  const mimeType = file.type || 'application/octet-stream';
+  onProgress?.(0, 0, file.size, 'ወደ Ethio telecom TeleCloud ለመጫን በማዘጋጀት ላይ...');
+
+  const init = await apiFetch<{
+    ok: boolean;
+    mode: 'single' | 'multipart';
+    uploadId: string;
+    bucketName: string;
+    objectKey: string;
+    presignedUrl?: string;
+    s3UploadId?: string;
+    partSize?: number;
+    totalParts?: number;
+    contentType?: string;
+  }>('/api/files/telecloud/upload-init', {
+    method: 'POST',
+    body: JSON.stringify({
+      uploadId,
+      originalFileName: file.name,
+      mimeType,
+      fileSize: file.size,
+      deptId: options?.deptId || undefined,
+      storageMode: options?.storageMode || 'telecloud',
+      telegramSegmented: Boolean(options?.telegramSegmented),
+      forMessage: Boolean(options?.forMessage),
+    }),
+  });
+
+  if (init.mode === 'single' && init.presignedUrl) {
+    const { etag } = await putBlobToPresignedS3Url(init.presignedUrl, file, undefined, (loaded, total) => {
+      const clamped = Math.min(file.size, loaded);
+      const pct = Math.min(96, Math.round((clamped / Math.max(1, total)) * 96));
+      onProgress?.(pct, clamped, file.size, 'ሙሉ ፋይሉን በቀጥታ ወደ TeleCloud በመጫን ላይ...');
+    });
+    const completed = await apiFetch<StoredFileUploadResult>('/api/files/telecloud/complete', {
+      method: 'POST',
+      body: JSON.stringify({ uploadId: init.uploadId, etag: etag || undefined, forMessage: Boolean(options?.forMessage) }),
+    });
+    onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
+    return completed;
+  }
+
+  const partSize = init.partSize || 64 * 1024 * 1024;
+  const totalParts = init.totalParts || Math.ceil(file.size / partSize);
+  const completedParts: Array<{ partNumber: number; etag: string }> = [];
+  let completedBytes = 0;
+
+  for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+    const start = (partNumber - 1) * partSize;
+    const end = Math.min(start + partSize, file.size);
+    const slice = file.slice(start, end);
+    const signed = await apiFetch<{ presignedUrl: string }>('/api/files/telecloud/sign-part', {
+      method: 'POST',
+      body: JSON.stringify({
+        uploadId: init.uploadId,
+        partNumber,
+        forMessage: Boolean(options?.forMessage),
+      }),
+    });
+    let partEtag = '';
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await putBlobToPresignedS3Url(signed.presignedUrl, slice, undefined, (loaded) => {
+          const totalLoaded = Math.min(file.size, completedBytes + loaded);
+          const pct = Math.min(96, Math.round((totalLoaded / Math.max(1, file.size)) * 96));
+          onProgress?.(
+            pct,
+            totalLoaded,
+            file.size,
+            `ሙሉ ፋይሉን ወደ TeleCloud በመጫን ላይ (${partNumber}/${totalParts})`
+          );
+        });
+        partEtag = res.etag;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      }
+    }
+    if (lastErr) throw lastErr;
+    if (!partEtag) {
+      throw new Error(
+        `TeleCloud Multipart ክፍል ${partNumber} ETag አልመለሰም (በTeleCloud Bucket CORS ውስጥ ExposeHeaders: ETag መጨመሩን ያረጋግጡ)።`
+      );
+    }
+    completedParts.push({ partNumber, etag: partEtag });
+    completedBytes = end;
+  }
+
+  onProgress?.(97, file.size, file.size, 'የTeleCloud Multipart Uploadን በማጠናቀቅ ላይ...');
+  const completed = await apiFetch<StoredFileUploadResult>('/api/files/telecloud/complete', {
+    method: 'POST',
+    body: JSON.stringify({
+      uploadId: init.uploadId,
+      parts: completedParts,
+      forMessage: Boolean(options?.forMessage),
+    }),
+  });
+  onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
+  return completed;
 }
 
 async function tryDirectDriveUpload(
@@ -420,7 +615,7 @@ async function tryDirectDriveUpload(
   onProgress?: (percent: number, loadedBytes?: number, totalBytes?: number, status?: string) => void,
   options?: UploadStorageOptions
 ): Promise<boolean> {
-  if (!(await canUseDirectDriveUpload())) return false;
+  if (!(await canUseDirectDriveUpload(options?.forMessage ? 'message' : undefined))) return false;
 
   let session: { uploadUrl?: string; driveId?: string };
   try {
@@ -433,6 +628,7 @@ async function tryDirectDriveUpload(
         deptId: options?.deptId || undefined,
         grade: options?.grade || undefined,
         storageMode: options?.storageMode || 'both',
+        forMessage: Boolean(options?.forMessage),
       }),
     });
   } catch (err) {
@@ -470,6 +666,7 @@ async function tryDirectDriveUpload(
         storageMode: options?.storageMode || 'both',
         skipTelegram: Boolean(options?.skipTelegram),
         telegramSegmented: Boolean(options?.telegramSegmented),
+        forMessage: Boolean(options?.forMessage),
       }),
     });
     return true;
@@ -482,26 +679,30 @@ async function tryDirectDriveUpload(
   }
 }
 
-async function triggerTelegramRelay(uploadId: string, file: File, options?: UploadStorageOptions): Promise<void> {
+async function triggerTelegramRelay(uploadId: string, file: File, options?: UploadStorageOptions): Promise<string | undefined> {
   if (
     file.size > TELEGRAM_POLICY_MAX_BYTES ||
     options?.skipTelegram ||
     options?.telegramSegmented ||
-    options?.storageMode === 'gdrive_temp'
-  ) return;
+    options?.storageMode === 'gdrive_temp' ||
+    options?.storageMode === 'telecloud'
+  ) return undefined;
 
   try {
     const result = await apiFetch<{ ok?: boolean; warning?: string }>('/api/files/relay', {
       method: 'POST',
-      body: JSON.stringify({ uploadId }),
+      body: JSON.stringify({ uploadId, forMessage: Boolean(options?.forMessage) }),
     });
     if (result?.warning) {
-      console.warn('[SENBET] Drive upload succeeded; Telegram relay warning:', result.warning);
+      console.warn('[SENBET] Primary upload succeeded; Telegram relay warning:', result.warning);
+      return result.warning;
     }
   } catch (error) {
-    // Telegram is secondary storage. Never turn a successful Drive upload into a failed upload.
-    console.warn('[SENBET] Drive upload succeeded; Telegram relay failed:', error);
+    // Telegram is secondary storage. Never turn a successful primary upload into a failed upload.
+    console.warn('[SENBET] Primary upload succeeded; Telegram relay failed:', error);
+    return (error as Error)?.message || 'Telegram relay warning';
   }
+  return undefined;
 }
 
 export async function uploadFileToStorage(
@@ -538,6 +739,7 @@ export async function uploadFileToStorage(
     if (options?.deptId) form.append('deptId', options.deptId);
     if (options?.storageMode) form.append('storageMode', options.storageMode);
     if (options?.skipTelegram) form.append('skipTelegram', 'true');
+    if (options?.forMessage) form.append('forMessage', '1');
     form.append('file', file, file.name);
 
     await uploadFormDataWithProgress('/api/files/upload', form, (loaded, total) => {
@@ -560,6 +762,7 @@ export async function uploadFileToStorage(
       form.append('originalName', file.name);
       form.append('mimeType', mimeType);
       if (options?.deptId) form.append('deptId', options.deptId);
+      if (options?.forMessage) form.append('forMessage', '1');
       form.append('file', chunk, file.name);
 
       let lastError: unknown;
@@ -594,7 +797,14 @@ export async function uploadFileToStorage(
     onProgress?.(95, file.size, file.size, 'ሙሉ ፋይሉን በGoogle Drive ላይ በማጠናቀቅ ላይ...');
     await apiFetch('/api/files/finalize', {
       method: 'POST',
-      body: JSON.stringify({ uploadId, deptId: options?.deptId || undefined, storageMode: options?.storageMode || 'both', skipTelegram: Boolean(options?.skipTelegram), telegramSegmented: Boolean(options?.telegramSegmented) }),
+      body: JSON.stringify({
+        uploadId,
+        deptId: options?.deptId || undefined,
+        storageMode: options?.storageMode || 'both',
+        skipTelegram: Boolean(options?.skipTelegram),
+        telegramSegmented: Boolean(options?.telegramSegmented),
+        forMessage: Boolean(options?.forMessage),
+      }),
     });
     await triggerTelegramRelay(uploadId, file, options);
     onProgress?.(100, file.size, file.size, 'ፋይሉ ወደ Google Drive ተጭኗል።');
@@ -700,6 +910,120 @@ export async function uploadOriginalAndTelegramSegments(
   onProgress?: (percent: number, loadedBytes?: number, totalBytes?: number, status?: string) => void,
   options?: UploadStorageOptions
 ): Promise<SplitAwareUploadResult> {
+  if (!file || file.size <= 0) {
+    throw new Error('እባክዎ ባዶ ያልሆነ ፋይል ይምረጡ።');
+  }
+  const cfg = await getUploadConfig(options?.forMessage ? 'message' : undefined);
+  const provider = cfg.permanentStorageProvider || 'TELEGRAM';
+  const useTeleCloud = Boolean(
+    cfg.telecloudEnabled && (provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' || !cfg.driveEnabled)
+  );
+
+  // Path A: TeleCloud Primary / TeleCloud-Only (full unsplit original up to 2 GiB, never split into <=18MB!)
+  if (useTeleCloud) {
+    const validationErr = validateUploadFile(file, { allowLargeTelecloud: true });
+    if (validationErr) throw new Error(validationErr);
+
+    const isRedundantWithTelegram = provider === 'BOTH_REDUNDANT' && cfg.telegramEnabled && !options?.skipTelegram;
+    const stored = await uploadFileToTeleCloudDirect(
+      file,
+      (pct, loaded, total, status) => {
+        const scaled = isRedundantWithTelegram ? Math.round(pct * 0.7) : pct;
+        onProgress?.(scaled, loaded, total, status);
+      },
+      {
+        ...options,
+        storageMode: isRedundantWithTelegram ? 'both_redundant' : 'telecloud',
+        skipTelegram: !isRedundantWithTelegram,
+        telegramSegmented: isRedundantWithTelegram && file.size > TELEGRAM_POLICY_MAX_BYTES,
+      }
+    );
+
+    if (!isRedundantWithTelegram) {
+      return { ...stored, telegramPartCount: 0 };
+    }
+
+    // Secondary Telegram mirroring when BOTH_REDUNDANT is selected
+    if (file.size <= TELEGRAM_POLICY_MAX_BYTES) {
+      onProgress?.(85, file.size, file.size, 'ወደ Telegram Permanent Vault በማመሳሰል ላይ...');
+      const relayWarn = await triggerTelegramRelay(stored.uploadId, file, {
+        ...options,
+        storageMode: 'both_redundant',
+        skipTelegram: false,
+        telegramSegmented: false,
+      });
+      onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleCloud እና Telegram ተቀምጧል።');
+      return {
+        ...stored,
+        telegramPartCount: relayWarn ? 0 : 1,
+        ...(relayWarn ? { splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል፤ ግን Telegram ድጋፍ አልተሳካም: ${relayWarn}` } : {}),
+      };
+    }
+
+    const extension = file.name.toLowerCase().split('.').pop() || '';
+    const splitSupported = extension === 'pdf' || isMediaFile(file);
+    if (!splitSupported) {
+      onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
+      return {
+        ...stored,
+        telegramPartCount: 0,
+        splitWarning: 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል። ይህ ትልቅ ፋይል በገጽ/በጊዜ መከፈል ስለማይችል ወደ Telegram አልተላከም።',
+      };
+    }
+
+    let prepared: Awaited<ReturnType<typeof prepareUploadParts>>;
+    try {
+      prepared = await prepareUploadParts(file, (status, percent) => {
+        onProgress?.(70 + Math.round(percent * 0.1), file.size, file.size, status);
+      });
+    } catch (error) {
+      onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
+      return {
+        ...stored,
+        telegramPartCount: 0,
+        splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል፤ ግን ለTelegram መከፋፈል አልተቻለም: ${String((error as Error)?.message || error)}`,
+      };
+    }
+
+    let uploadedParts = 0;
+    for (let index = 0; index < prepared.parts.length; index += 1) {
+      const part = prepared.parts[index];
+      if (part.file.size <= 0 || part.file.size > MAX_PART_BYTES) {
+        return {
+          ...stored,
+          telegramPartCount: uploadedParts,
+          splitWarning: 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል። አንዱ ክፍል ከ18 MB በላይ ስለሆነ Telegram ማመሳሰል ቆሟል።',
+        };
+      }
+      const form = new FormData();
+      form.append('uploadId', stored.uploadId);
+      form.append('partIndex', String(index));
+      form.append('totalParts', String(prepared.parts.length));
+      form.append('partFilename', part.partFilename);
+      form.append('partLabel', part.partLabel || part.partFilename);
+      form.append('mimeType', part.file.type || 'application/octet-stream');
+      if (options?.forMessage) form.append('forMessage', '1');
+      form.append('file', part.file, part.partFilename);
+
+      try {
+        await uploadFormDataWithProgress('/api/files/upload-telegram-part', form, () => {
+          const pct = 80 + Math.round(((index + 1) / prepared.parts.length) * 20);
+          onProgress?.(pct, file.size, file.size, `Telegram ክፍል ${index + 1}/${prepared.parts.length} በመላክ ላይ...`);
+        });
+        uploadedParts += 1;
+      } catch (error) {
+        return {
+          ...stored,
+          telegramPartCount: uploadedParts,
+          splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል። Telegram ከ${prepared.parts.length} ውስጥ ${uploadedParts} ከላከ በኋላ ቆሟል: ${String((error as Error)?.message || error)}`,
+        };
+      }
+    }
+    onProgress?.(100, file.size, file.size, `ሙሉ ፋይሉ በTeleCloud እና ${uploadedParts} ክፍሎች በTelegram ተቀምጠዋል።`);
+    return { ...stored, telegramPartCount: uploadedParts };
+  }
+
+  // Path B: Default Google Drive + Telegram Vault
   if (file.size <= TELEGRAM_POLICY_MAX_BYTES) {
     const stored = await uploadFileToStorage(file, onProgress, { ...options, storageMode: 'gdrive_perm' });
     return { ...stored, telegramPartCount: 0 };
@@ -707,7 +1031,6 @@ export async function uploadOriginalAndTelegramSegments(
 
   const extension = file.name.toLowerCase().split('.').pop() || '';
   const splitSupported = extension === 'pdf' || isMediaFile(file);
-  const cfg = await getUploadConfig();
   if (!splitSupported || !cfg.telegramEnabled) {
     const stored = await uploadFileToStorage(file, onProgress, {
       ...options,
@@ -788,6 +1111,7 @@ export async function uploadOriginalAndTelegramSegments(
     form.append('partFilename', part.partFilename);
     form.append('partLabel', part.partLabel || part.partFilename);
     form.append('mimeType', part.file.type || 'application/octet-stream');
+    if (options?.forMessage) form.append('forMessage', '1');
     form.append('file', part.file, part.partFilename);
 
     try {
@@ -836,3 +1160,146 @@ export async function uploadMediaHybridToStorage(
 }
 
 export const uploadVideoHybridToStorage = uploadMediaHybridToStorage;
+
+// ---------------- TeleCloud Config & Diagnostics APIs ----------------
+export async function fetchTeleCloudConfig(): Promise<TeleCloudConfig> {
+  const res = await apiFetch<{ config: TeleCloudConfig }>('/api/admin/telecloud-config');
+  return res.config;
+}
+
+export async function saveTeleCloudConfig(payload: {
+  enabled: boolean;
+  endpointUrl: string;
+  region: string;
+  bucketName: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  keyPrefix?: string;
+  permanentStorageProvider?: PermanentStorageProvider;
+}): Promise<{ ok: boolean; config: TeleCloudConfig; settings?: SystemSettings }> {
+  const res = await apiFetch<{ ok: boolean; config: TeleCloudConfig; settings?: SystemSettings }>(
+    '/api/admin/telecloud-config',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateUploadConfigCache();
+  return res;
+}
+
+export async function testTeleCloudConnection(payload: {
+  endpointUrl?: string;
+  region?: string;
+  bucketName?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  keyPrefix?: string;
+}): Promise<TeleCloudDiagnostics & { checkedAt?: string }> {
+  return apiFetch<TeleCloudDiagnostics & { checkedAt?: string }>('/api/admin/telecloud-config/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function clearTeleCloudConfig(): Promise<{ ok: boolean; config: TeleCloudConfig; settings?: SystemSettings }> {
+  const res = await apiFetch<{ ok: boolean; config: TeleCloudConfig; settings?: SystemSettings }>(
+    '/api/admin/telecloud-config',
+    { method: 'DELETE' }
+  );
+  invalidateUploadConfigCache();
+  return res;
+}
+
+// ---------------- Dynamic Registry Reorder APIs ----------------
+export async function reorderTiDbShards(shardIds: string[]): Promise<InfrastructureSnapshot & { ok: boolean }> {
+  return apiFetch<InfrastructureSnapshot & { ok: boolean }>('/api/admin/tidb-shards/reorder', {
+    method: 'PATCH',
+    body: JSON.stringify({ shardIds, orderedIds: shardIds }),
+  });
+}
+
+export async function reorderDriveAccounts(
+  orderedDriveIds: string[]
+): Promise<InfrastructureSnapshot & { ok: boolean }> {
+  const res = await apiFetch<InfrastructureSnapshot & { ok: boolean }>('/api/admin/drive-accounts/reorder', {
+    method: 'PATCH',
+    body: JSON.stringify({ orderedDriveIds, orderedIds: orderedDriveIds }),
+  });
+  invalidateUploadConfigCache();
+  return res;
+}
+
+// ---------------- Unified Messaging & Orders APIs ----------------
+export async function fetchMessagingRecipients(q?: string): Promise<{
+  recipients: DirectoryRecipient[];
+  restrictedToStaff: boolean;
+  canMessageHead?: boolean;
+  canMessageMembers?: boolean;
+}> {
+  const qs = q && q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+  return apiFetch(`/api/messaging/recipients${qs}`);
+}
+
+export async function sendDirectMessage(payload: {
+  msgKind: MessageKind;
+  targetMode: MessageTargetMode;
+  targetValue?: string | null;
+  recipientIds?: Array<number | string>;
+  title: string;
+  body: string;
+  attachmentMaterialId?: number | null;
+  uploadId?: string | null;
+  originalFileName?: string | null;
+  mimeType?: string | null;
+  fileSize?: number | null;
+}): Promise<{ message: DirectMessageRecord }> {
+  return apiFetch<{ message: DirectMessageRecord }>('/api/messages', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchMessageInbox(params?: {
+  limit?: number;
+  offset?: number;
+  kind?: 'ALL' | MessageKind;
+  peek?: boolean;
+}): Promise<{ messages: DirectMessageRecord[]; unreadCount: number; total: number }> {
+  const sp = new URLSearchParams();
+  if (params?.limit) sp.set('limit', String(params.limit));
+  if (params?.offset) sp.set('offset', String(params.offset));
+  if (params?.kind && params.kind !== 'ALL') sp.set('kind', params.kind);
+  if (params?.peek) sp.set('peek', '1');
+  const qs = sp.toString();
+  return apiFetch(`/api/messages/inbox${qs ? `?${qs}` : ''}`);
+}
+
+export async function fetchSentMessages(params?: {
+  limit?: number;
+  offset?: number;
+}): Promise<{ messages: DirectMessageRecord[]; total: number }> {
+  const sp = new URLSearchParams();
+  if (params?.limit) sp.set('limit', String(params.limit));
+  if (params?.offset) sp.set('offset', String(params.offset));
+  const qs = sp.toString();
+  return apiFetch(`/api/messages/sent${qs ? `?${qs}` : ''}`);
+}
+
+export async function acknowledgeMessage(
+  id: string | number,
+  action: 'READ' | 'ACKNOWLEDGED'
+): Promise<{ ok: boolean; messageId: string; deliveryStatus: DeliveryStatus }> {
+  return apiFetch(`/api/messages/${encodeURIComponent(String(id))}/ack`, {
+    method: 'PATCH',
+    body: JSON.stringify({ action }),
+  });
+}
+
+export async function softDeleteMessage(
+  id: string | number
+): Promise<{ ok: boolean; softDeleted: boolean }> {
+  return apiFetch(`/api/messages/${encodeURIComponent(String(id))}`, {
+    method: 'DELETE',
+  });
+}

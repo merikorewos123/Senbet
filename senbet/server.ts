@@ -116,7 +116,9 @@ function fileClass(name: string, mime = ''): 'pdf' | 'audio' | 'video' | 'doc' |
   return null;
 }
 
-function validateUpload(name: string, mime: string, size: number) {
+const TELECLOUD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+function validateUpload(name: string, mime: string, size: number, options: { allowLargeTelecloud?: boolean } = {}) {
   const ext = String(name || '').toLowerCase().split('.').pop() || '';
   const lowerMime = String(mime || '').toLowerCase();
   if (BLOCKED_EXT.has(ext) || lowerMime.includes('text/html') || lowerMime.includes('javascript')) {
@@ -126,13 +128,14 @@ function validateUpload(name: string, mime: string, size: number) {
   if (!kind) {
     return { error: 'የተፈቀዱት የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች፣ Audio እና Video ናቸው።' };
   }
-  const limit = FILE_LIMITS[kind];
+  const limit = options.allowLargeTelecloud ? TELECLOUD_MAX_FILE_BYTES : FILE_LIMITS[kind];
   if (size > limit) {
     return {
-      error:
-        kind === 'audio' || kind === 'video'
-          ? 'የሚዲያ ፋይሎች (Audio/Video) እስከ 250 MB ብቻ ናቸው።'
-          : 'ሰነዶች (PDF/Word/Excel/PPT) እስከ 70 MB ብቻ ናቸው።',
+      error: options.allowLargeTelecloud
+        ? 'በTeleCloud አማካኝነት የሚጫነው ፋይል ከ 2 GB መብለጥ የለበትም።'
+        : kind === 'audio' || kind === 'video'
+        ? 'የሚዲያ ፋይሎች (Audio/Video) እስከ 250 MB ብቻ ናቸው።'
+        : 'ሰነዶች (PDF/Word/Excel/PPT) እስከ 70 MB ብቻ ናቸው።',
     };
   }
   return { kind, limit };
@@ -254,27 +257,82 @@ function isValidTiDbHost(rawHost: unknown): boolean {
   return true;
 }
 
+function isValidShardId(rawId: unknown): boolean {
+  return /^[a-z0-9][a-z0-9_-]{1,62}$/i.test(String(rawId || '').trim());
+}
+
+function parseTiDbConnectionUrl(rawUrl: unknown) {
+  const str = String(rawUrl || '').trim();
+  if (!str) return null;
+  let normalized = str;
+  if (/^mysqls?:\/\//i.test(str)) normalized = 'http://' + str.replace(/^mysqls?:\/\//i, '');
+  else if (/^tidb:\/\//i.test(str)) normalized = 'http://' + str.replace(/^tidb:\/\//i, '');
+  else return { error: 'Connection String በmysql://user:pass@host:4000/db ቅርጸት መጀመር አለበት።' };
+  try {
+    const parsed = new URL(normalized);
+    const host = sanitizeTiDbHost(parsed.hostname);
+    const portNum = parsed.port ? Number(parsed.port) : 4000;
+    const username = decodeURIComponent(parsed.username || '').trim();
+    const password = decodeURIComponent(parsed.password || '');
+    const database = decodeURIComponent(parsed.pathname || '').replace(/^\/+/, '').trim();
+    if (!isValidTiDbHost(host)) return { error: 'በConnection String ውስጥ ያለው TiDB Hostname ትክክል አይደለም።' };
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return { error: 'የTiDB Port ቁጥር ከ1 እስከ 65535 መሆን አለበት።' };
+    if (!username || !database) return { error: 'Connection String Username እና Database Name መያዝ አለበት።' };
+    return { host, port: portNum, username, password, database };
+  } catch {
+    return { error: 'የConnection String ቅርጸት ትክክል አይደለም።' };
+  }
+}
+
+function shardNumericOrder(item: any, fallbackIdx = 0): number {
+  const explicit = Number(item?.shardIndex ?? item?.shard_index);
+  if (Number.isInteger(explicit) && explicit > 0) return explicit;
+  const legacyMatch = String(item?.shardId || '').trim().match(/^org(\d{2})_s(\d+)$/i);
+  if (legacyMatch) return (Number(legacyMatch[1]) - 1) * 5 + Number(legacyMatch[2]);
+  const sMatch = String(item?.shardId || '').trim().match(/(\d+)$/);
+  if (sMatch && Number(sMatch[1]) > 0) return Number(sMatch[1]);
+  return fallbackIdx + 1;
+}
+
 function normalizeShardSlot(item: any, fallbackIdx = 0) {
+  const connParsed = item?.connectionUrl ? parseTiDbConnectionUrl(item.connectionUrl) : null;
+  const fromUrl: any = connParsed && !(connParsed as any).error ? connParsed : {};
+
   let orgIndex = Number(item?.orgIndex);
   let starterIndex = Number(item?.starterIndex);
-  const rawId = String(item?.shardId || '').trim();
+  const rawId = String(item?.shardId || '').trim().toLowerCase();
   const idMatch = rawId.match(/^org(\d{2})_s([1-5])$/i);
   if (idMatch) {
-    if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Number(idMatch[1]);
-    if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = Number(idMatch[2]);
+    if (!Number.isInteger(orgIndex) || orgIndex < 1) orgIndex = Number(idMatch[1]);
+    if (!Number.isInteger(starterIndex) || starterIndex < 1) starterIndex = Number(idMatch[2]);
   }
-  if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Math.min(10, Math.floor(fallbackIdx / 5) + 1);
-  if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = (fallbackIdx % 5) + 1;
-  const shardId = `org${String(orgIndex).padStart(2, '0')}_s${starterIndex}`;
+  const shardIndex = shardNumericOrder(item, fallbackIdx);
+  if (!Number.isInteger(orgIndex) || orgIndex < 1) orgIndex = Math.floor((shardIndex - 1) / 5) + 1;
+  if (!Number.isInteger(starterIndex) || starterIndex < 1) starterIndex = ((shardIndex - 1) % 5) + 1;
+
+  let shardId = '';
+  if (rawId && isValidShardId(rawId)) {
+    shardId = rawId;
+  } else if (Number.isInteger(Number(item?.orgIndex)) && Number(item?.orgIndex) >= 1 && Number(item?.orgIndex) <= 99 && Number.isInteger(Number(item?.starterIndex)) && Number(item?.starterIndex) >= 1 && Number(item?.starterIndex) <= 5) {
+    shardId = `org${String(Number(item.orgIndex)).padStart(2, '0')}_s${Number(item.starterIndex)}`;
+  } else {
+    shardId = `shard_${String(shardIndex).padStart(2, '0')}`;
+  }
   const maxBytes = Number(item?.maxBytes) > 0 ? Number(item.maxBytes) : SHARD_SOFT_CAP_BYTES;
+  const portNum = Number(item?.port || fromUrl.port || 4000);
+  const port = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 4000;
   return {
     shardId,
+    shardIndex,
+    label: String(item?.label || `TiDB Shard #${shardIndex}`).trim().slice(0, 128),
+    orgEmailOrNote: String(item?.orgEmailOrNote || item?.org_email_or_note || '').trim().slice(0, 255),
     orgIndex,
     starterIndex,
-    host: sanitizeTiDbHost(item?.host),
-    username: String(item?.username || item?.user || '').trim(),
-    password: String(item?.password || ''),
-    database: String(item?.database || '').trim(),
+    host: sanitizeTiDbHost(fromUrl.host || item?.host),
+    port,
+    username: String(fromUrl.username || item?.username || item?.user || '').trim(),
+    password: String(fromUrl.password || item?.password || ''),
+    database: String(fromUrl.database || item?.database || '').trim(),
     maxBytes,
     enabled: item?.enabled !== false,
     updatedAt: item?.updatedAt || null,
@@ -283,7 +341,7 @@ function normalizeShardSlot(item: any, fallbackIdx = 0) {
 }
 
 function sortShards(list: any[]) {
-  return list.slice().sort((a, b) => (a.orgIndex - b.orgIndex) || (a.starterIndex - b.starterIndex));
+  return list.slice().sort((a, b) => (shardNumericOrder(a) - shardNumericOrder(b)) || String(a.shardId).localeCompare(String(b.shardId)));
 }
 
 function parseEnvTiDbShardsOptional() {
@@ -333,9 +391,9 @@ async function initTiDbShardSchema(shardCfg: any) {
 
 function sortDriveConfigs(list: any[]) {
   return list.slice().sort((a, b) => {
-    const na = Number(String(a?.driveId || '').replace(/^D/i, '')) || 999;
-    const nb = Number(String(b?.driveId || '').replace(/^D/i, '')) || 999;
-    return na - nb;
+    const ia = Number(a?.accountIndex ?? a?.account_index) || Number(String(a?.driveId || '').replace(/^D/i, '')) || 999;
+    const ib = Number(b?.accountIndex ?? b?.account_index) || Number(String(b?.driveId || '').replace(/^D/i, '')) || 999;
+    return ia - ib || String(a?.driveId || '').localeCompare(String(b?.driveId || ''));
   });
 }
 
@@ -402,9 +460,207 @@ function computeBackupStatus(row: any, _cfg?: any) {
     (Array.isArray(row?.googleDriveFileIds) && row.googleDriveFileIds.some((id: unknown) => Boolean(id)))
   );
   const hasTg = Boolean(rowTelegramFileId(row));
+  const hasTc = Boolean(typeof row?.telecloudObjectKey === 'string' && row.telecloudObjectKey.trim());
+  if (hasTc && hasTg) return 'dual_telecloud_telegram';
+  if (hasTc) return 'telecloud_only';
   if (hasTg) return 'telegram_backed_up';
   if (hasDrive) return 'drive_only';
   return 'pending';
+}
+
+function isValidTeleCloudEndpoint(rawUrl: unknown): boolean {
+  const str = String(rawUrl || '').trim();
+  if (!str) return false;
+  try {
+    const u = new URL(str);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+    if (host === '::1' || host.startsWith('[fc') || host.startsWith('[fd') || host.startsWith('[fe80:')) return false;
+    return host.includes('.');
+  } catch {
+    return false;
+  }
+}
+
+function isValidTeleCloudBucketName(bucket: unknown): boolean {
+  const b = String(bucket || '').trim();
+  return /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(b) && !/\.\./.test(b);
+}
+
+function normalizeTeleCloudPrefix(prefix: unknown): string {
+  const clean = String(prefix ?? 'senbet/').trim().replace(/^\/+/, '');
+  if (!clean) return 'senbet/';
+  return clean.endsWith('/') ? clean : clean + '/';
+}
+
+function getTeleCloudConfig() {
+  const saved = store.telecloudConfig || {};
+  const settings = store.systemSettings || defaultSystemSettings();
+  const endpointUrl = String(saved.endpointUrl || process.env.TELECLOUD_ENDPOINT_URL || '').trim().replace(/\/+$/, '');
+  const region = String(saved.region || process.env.TELECLOUD_REGION || 'af-east-1').trim() || 'af-east-1';
+  const bucketName = String(saved.bucketName || process.env.TELECLOUD_BUCKET || '').trim();
+  const accessKeyId = String(saved.accessKeyId || process.env.TELECLOUD_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = String(saved.secretAccessKey || process.env.TELECLOUD_SECRET_ACCESS_KEY || '').trim();
+  const keyPrefix = normalizeTeleCloudPrefix(saved.keyPrefix ?? process.env.TELECLOUD_KEY_PREFIX ?? 'senbet/');
+  const enabled = saved.enabled !== undefined
+    ? Boolean(saved.enabled)
+    : Boolean(settings.telecloud_enabled || (endpointUrl && bucketName && accessKeyId && secretAccessKey));
+  const configured = Boolean(isValidTeleCloudEndpoint(endpointUrl) && isValidTeleCloudBucketName(bucketName) && accessKeyId && secretAccessKey);
+  const providerRaw = String(saved.permanentStorageProvider || settings.permanent_storage_provider || 'TELEGRAM').toUpperCase();
+  const permanentStorageProvider = ['TELEGRAM', 'TELECLOUD', 'BOTH_REDUNDANT'].includes(providerRaw) ? providerRaw : 'TELEGRAM';
+  const source: 'admin' | 'env' | 'none' = (saved.endpointUrl || saved.bucketName || saved.accessKeyId) ? 'admin' : (process.env.TELECLOUD_ENDPOINT_URL && process.env.TELECLOUD_BUCKET ? 'env' : 'none');
+  return {
+    enabled,
+    configured,
+    endpointUrl,
+    region,
+    bucketName,
+    accessKeyId,
+    secretAccessKey,
+    keyPrefix,
+    permanentStorageProvider,
+    source,
+    updatedAt: saved.updatedAt || null,
+    updatedBy: saved.updatedBy || null,
+  };
+}
+
+function rfc3986Encode(str: string): string {
+  return encodeURIComponent(String(str)).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function encodeS3ObjectKey(key: string): string {
+  return String(key || '').split('/').map((seg) => rfc3986Encode(seg)).join('/');
+}
+
+function deriveSigV4KeyNode(secretKey: string, dateStamp: string, region: string, service = 's3'): Buffer {
+  const kDate = crypto.createHmac('sha256', 'AWS4' + secretKey).update(dateStamp).digest();
+  const kRegion = crypto.createHmac('sha256', kDate).update(region).digest();
+  const kService = crypto.createHmac('sha256', kRegion).update(service).digest();
+  return crypto.createHmac('sha256', kService).update('aws4_request').digest();
+}
+
+function buildTeleCloudTarget(cfg: { endpointUrl: string; bucketName: string }, objectKey: string) {
+  const endpoint = new URL(cfg.endpointUrl);
+  const basePath = endpoint.pathname.replace(/\/+$/, '');
+  const encodedKey = encodeS3ObjectKey(objectKey.replace(/^\/+/, ''));
+  const canonicalUri = `${basePath}/${rfc3986Encode(cfg.bucketName)}/${encodedKey}`;
+  return { origin: endpoint.origin, host: endpoint.host, canonicalUri };
+}
+
+function presignTeleCloudS3Url(cfg: ReturnType<typeof getTeleCloudConfig>, opts: { method?: string; objectKey: string; queryParams?: Record<string, string>; expiresSeconds?: number }): string {
+  const iso = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const amzDate = iso;
+  const dateStamp = iso.slice(0, 8);
+  const region = cfg.region || 'af-east-1';
+  const scope = `${dateStamp}/${region}/s3/aws4_request`;
+  const target = buildTeleCloudTarget(cfg, opts.objectKey);
+  const allParams = new Map<string, string>();
+  for (const [k, v] of Object.entries(opts.queryParams || {})) {
+    if (v !== undefined && v !== null && v !== '') allParams.set(String(k), String(v));
+  }
+  allParams.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256');
+  allParams.set('X-Amz-Credential', `${cfg.accessKeyId}/${scope}`);
+  allParams.set('X-Amz-Date', amzDate);
+  allParams.set('X-Amz-Expires', String(Math.min(604800, Math.max(30, Number(opts.expiresSeconds || 900)))));
+  allParams.set('X-Amz-SignedHeaders', 'host');
+  const canonicalQuery = [...allParams.entries()]
+    .map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('&');
+  const canonicalHeaders = `host:${target.host}\n`;
+  const canonicalRequest = `${String(opts.method || 'GET').toUpperCase()}\n${target.canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
+  const reqHash = crypto.createHash('sha256').update(canonicalRequest).digest('hex');
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${reqHash}`;
+  const signingKey = deriveSigV4KeyNode(cfg.secretAccessKey, dateStamp, region, 's3');
+  const signature = crypto.createHmac('sha256', signingKey).update(stringToSign).digest('hex');
+  return `${target.origin}${target.canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+async function teleCloudSignedFetch(cfg: ReturnType<typeof getTeleCloudConfig>, opts: { method?: string; objectKey: string; queryParams?: Record<string, string>; bodyBytes?: Uint8Array | Buffer | null; contentType?: string }) {
+  const iso = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const amzDate = iso;
+  const dateStamp = iso.slice(0, 8);
+  const region = cfg.region || 'af-east-1';
+  const scope = `${dateStamp}/${region}/s3/aws4_request`;
+  const target = buildTeleCloudTarget(cfg, opts.objectKey);
+  const method = String(opts.method || 'GET').toUpperCase();
+  const payloadHash = crypto.createHash('sha256').update(opts.bodyBytes ? Buffer.from(opts.bodyBytes) : Buffer.alloc(0)).digest('hex');
+  const canonicalQuery = Object.entries(opts.queryParams || {})
+    .filter(([, v]) => v !== undefined)
+    .map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v == null ? '' : String(v))])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)))
+    .map(([k, v]) => `${k}=${v}`)
+    .join('&');
+  const canonicalHeaders = `host:${target.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+  const canonicalRequest = `${method}\n${target.canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+  const reqHash = crypto.createHash('sha256').update(canonicalRequest).digest('hex');
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${reqHash}`;
+  const signingKey = deriveSigV4KeyNode(cfg.secretAccessKey, dateStamp, region, 's3');
+  const signature = crypto.createHmac('sha256', signingKey).update(stringToSign).digest('hex');
+  const headers: Record<string, string> = {
+    'x-amz-date': amzDate,
+    'x-amz-content-sha256': payloadHash,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  if (opts.contentType) headers['content-type'] = opts.contentType;
+  const fullUrl = `${target.origin}${target.canonicalUri}${canonicalQuery ? '?' + canonicalQuery : ''}`;
+  return fetch(fullUrl, {
+    method,
+    headers,
+    ...(opts.bodyBytes != null && !['GET', 'HEAD'].includes(method) ? { body: Buffer.from(opts.bodyBytes) } : {}),
+    signal: AbortSignal.timeout(30_000),
+  });
+}
+
+async function probeTeleCloudConnection(cfg: ReturnType<typeof getTeleCloudConfig>) {
+  if (!cfg || !cfg.configured) {
+    return { ok: false, status: 'NOT_CONFIGURED', latencyMs: 0, error: 'የTeleCloud Endpoint URL፣ Bucket፣ Access Key እና Secret Key አልተሟሉም።' };
+  }
+  const t0 = Date.now();
+  const probeKey = `${cfg.keyPrefix}__senbet_probe_${crypto.randomUUID()}.txt`;
+  try {
+    const putRes = await teleCloudSignedFetch(cfg, {
+      method: 'PUT',
+      objectKey: probeKey,
+      bodyBytes: Buffer.from('senbet-telecloud-health-probe', 'utf8'),
+      contentType: 'text/plain; charset=utf-8',
+    });
+    if (!putRes.ok) {
+      const txt = await putRes.text().catch(() => '');
+      return {
+        ok: false,
+        status: putRes.status === 403 || putRes.status === 401 ? 'AUTH_ERROR' : 'ERROR',
+        latencyMs: Date.now() - t0,
+        error: `TeleCloud PUT probe HTTP ${putRes.status}: ${txt.slice(0, 180) || putRes.statusText}`,
+      };
+    }
+    const headRes = await teleCloudSignedFetch(cfg, { method: 'HEAD', objectKey: probeKey });
+    const delRes = await teleCloudSignedFetch(cfg, { method: 'DELETE', objectKey: probeKey }).catch(() => null);
+    const latencyMs = Date.now() - t0;
+    if (!headRes.ok) {
+      return { ok: false, status: 'DEGRADED', latencyMs, error: `TeleCloud PUT ሰርቷል ግን HEAD probe HTTP ${headRes.status} መልሷል።` };
+    }
+    if (!delRes || !delRes.ok) {
+      return { ok: true, status: 'DEGRADED', latencyMs, error: 'PUT/HEAD ተሳክቷል፤ የሙከራ ፋይል DELETE ማረጋገጫ ማስጠንቀቂያ አለው።' };
+    }
+    return { ok: true, status: 'HEALTHY', latencyMs, error: null };
+  } catch (e: any) {
+    return { ok: false, status: 'UNREACHABLE', latencyMs: Date.now() - t0, error: String(e?.message || e) };
+  }
+}
+
+async function deleteTeleCloudObjectServer(row: any) {
+  if (!row || !row.telecloudObjectKey) return;
+  const cfg = getTeleCloudConfig();
+  if (!cfg.configured) return;
+  const targetCfg = row.telecloudBucket && row.telecloudBucket !== cfg.bucketName ? { ...cfg, bucketName: row.telecloudBucket } : cfg;
+  await teleCloudSignedFetch(targetCfg, { method: 'DELETE', objectKey: row.telecloudObjectKey }).catch(() => null);
 }
 
 function extractDriveFileIdFromRecord(row: any): string {
@@ -894,6 +1150,7 @@ async function trashGoogleDriveFiles(fileIds: Array<string | null | undefined>) 
 
 function isRecordExpired(row: any, nowMs = Date.now()): boolean {
   if (!row) return false;
+  if (typeof row.telecloudObjectKey === 'string' && row.telecloudObjectKey.trim()) return false;
   if (Number.isFinite(Number(row.expiresAt)) && Number(row.expiresAt) > 0) {
     return nowMs > Number(row.expiresAt);
   }
@@ -1095,6 +1352,13 @@ interface UploadStage {
   telegramFileIds: Map<number, string | null>;
   telegramMessageId?: number | null;
   telegramBackedUpAt?: string | null;
+  telecloudBucket?: string | null;
+  telecloudObjectKey?: string | null;
+  telecloudEtag?: string | null;
+  telecloudSizeBytes?: number | null;
+  s3UploadId?: string | null;
+  partSize?: number;
+  totalParts?: number;
   backupStatus?: string;
   telegramParts?: TelegramPartRecord[];
   telegramPartBuffers?: Map<number, Buffer>;
@@ -1131,6 +1395,12 @@ function defaultSystemSettings() {
     telegram_bridge_notifications: false,
     registration_approval_queue: true,
     universal_exports: true,
+    student_can_message_head: false,
+    student_can_message_members: false,
+    restrict_order_to_leadership: false,
+    message_rate_limit_per_min: 20,
+    permanent_storage_provider: 'TELEGRAM',
+    telecloud_enabled: false,
     updatedAt: now(),
     updatedBy: 'system',
   };
@@ -1168,6 +1438,8 @@ const store = {
   directives: new Map<number, any>(),
   materials: new Map<number, any>(),
   messages: new Map<number, any>(),
+  directMessages: new Map<string, any>(),
+  msgRateLimits: new Map<number, { minute: number; count: number }>(),
   uploads: new Map<string, UploadStage>(),
   storedFiles: new Map<
     string,
@@ -1180,6 +1452,10 @@ const store = {
       telegramFileIds: Array<string | null>;
       telegramMessageId?: number | null;
       telegramBackedUpAt?: string | null;
+      telecloudBucket?: string | null;
+      telecloudObjectKey?: string | null;
+      telecloudEtag?: string | null;
+      telecloudSizeBytes?: number | null;
       backupStatus?: string;
       telegramParts?: TelegramPartRecord[];
       telegramPartBuffers?: Map<number, Buffer>;
@@ -1205,6 +1481,18 @@ const store = {
     autoRelayOnDriveUpload: true,
     telegramBackupEnabled: true,
     botUsername: null as string | null,
+    updatedAt: null as string | null,
+    updatedBy: null as string | null,
+  },
+  telecloudConfig: {
+    enabled: false,
+    endpointUrl: '',
+    region: 'af-east-1',
+    bucketName: '',
+    accessKeyId: '',
+    secretAccessKey: '',
+    keyPrefix: 'senbet/',
+    permanentStorageProvider: 'TELEGRAM',
     updatedAt: null as string | null,
     updatedBy: null as string | null,
   },
@@ -1349,12 +1637,18 @@ function publicFileRecord(row: any, kind: 'resource' | 'material' | 'report') {
   );
   const resolvedTgId = rowTelegramFileId(row);
   const hasTelegram = Boolean(resolvedTgId);
+  const hasTeleCloud = Boolean(typeof row?.telecloudObjectKey === 'string' && row.telecloudObjectKey.trim());
   const backupMeta = {
     driveBackedUp: hasDrive,
     telegramBackedUp: hasTelegram,
     telegramMessageId: row.telegramMessageId != null ? Number(row.telegramMessageId) : null,
     telegramBackedUpAt: row.telegramBackedUpAt || null,
-    backupStatus: row.backupStatus || computeBackupStatus(row, getTelegramConfig()),
+    telecloudBackedUp: hasTeleCloud,
+    telecloudBucket: row.telecloudBucket || null,
+    telecloudObjectKey: row.telecloudObjectKey || null,
+    telecloudEtag: row.telecloudEtag || null,
+    telecloudSizeBytes: row.telecloudSizeBytes != null ? Number(row.telecloudSizeBytes) : null,
+    backupStatus: computeBackupStatus(row, getTelegramConfig()),
     restoreUrl: hasTelegram ? `/api/files/telegram-restore?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}` : null,
   };
   if (kind === 'report') return { ...safe, ...backupMeta, pdfUrl: row.pdfName ? download : null };
@@ -1984,6 +2278,10 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
       telegramFileIds: existing.telegramFileIds,
       telegramMessageId: existing.telegramMessageId ?? null,
       telegramBackedUpAt: existing.telegramBackedUpAt ?? null,
+      telecloudBucket: existing.telecloudBucket ?? null,
+      telecloudObjectKey: existing.telecloudObjectKey ?? null,
+      telecloudEtag: existing.telecloudEtag ?? null,
+      telecloudSizeBytes: existing.telecloudSizeBytes ?? null,
       backupStatus: existing.backupStatus,
       telegramParts: existing.telegramParts,
     };
@@ -2008,7 +2306,7 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
     }
   }
   const buffer = ordered.length === stage.totalChunks ? Buffer.concat(ordered) : null;
-  if (!buffer && googleDriveFileIds.length === 0 && telegramFileIds.length === 0) {
+  if (!buffer && googleDriveFileIds.length === 0 && telegramFileIds.length === 0 && !stage.telecloudObjectKey) {
     return null;
   }
   const fileKey = `file_${crypto.randomUUID()}`;
@@ -2019,6 +2317,7 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
     computeBackupStatus({
       googleDriveFileIds,
       telegramFileIds,
+      telecloudObjectKey: stage.telecloudObjectKey ?? null,
     }, getTelegramConfig());
   stage.storageKey = fileKey;
   store.storedFiles.set(fileKey, {
@@ -2030,6 +2329,10 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
     telegramFileIds,
     telegramMessageId: stage.telegramMessageId ?? null,
     telegramBackedUpAt: stage.telegramBackedUpAt ?? (telegramFileIds.length > 0 ? now() : null),
+    telecloudBucket: stage.telecloudBucket ?? null,
+    telecloudObjectKey: stage.telecloudObjectKey ?? null,
+    telecloudEtag: stage.telecloudEtag ?? null,
+    telecloudSizeBytes: stage.telecloudSizeBytes ?? null,
     backupStatus,
     telegramParts: stage.telegramParts ? stage.telegramParts.slice() : undefined,
     telegramPartBuffers: stage.telegramPartBuffers ? new Map(stage.telegramPartBuffers) : undefined,
@@ -2044,6 +2347,10 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
     telegramFileIds,
     telegramMessageId: stage.telegramMessageId ?? null,
     telegramBackedUpAt: stage.telegramBackedUpAt ?? (telegramFileIds.length > 0 ? now() : null),
+    telecloudBucket: stage.telecloudBucket ?? null,
+    telecloudObjectKey: stage.telecloudObjectKey ?? null,
+    telecloudEtag: stage.telecloudEtag ?? null,
+    telecloudSizeBytes: stage.telecloudSizeBytes ?? null,
     backupStatus,
     telegramParts: stage.telegramParts ? stage.telegramParts.slice() : undefined,
   };
@@ -2218,15 +2525,6 @@ app.get('/favicon.png', (_req, res) => {
     res.sendFile(favPath);
   } else {
     res.status(404).send('Favicon not found.');
-  }
-});
-
-app.get('/og-image.png', (_req, res) => {
-  const ogPath = path.join(__dirname, 'src', 'assets', 'images', 'senbet-og-image.png');
-  if (fs.existsSync(ogPath)) {
-    res.sendFile(ogPath);
-  } else {
-    res.status(404).send('Open Graph image not found.');
   }
 });
 
@@ -2563,6 +2861,12 @@ function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
     return;
   }
   const body = req.body || {};
+  const providerRaw = body.permanent_storage_provider !== undefined
+    ? String(body.permanent_storage_provider).toUpperCase()
+    : store.systemSettings.permanent_storage_provider;
+  const permanent_storage_provider = ['TELEGRAM', 'TELECLOUD', 'BOTH_REDUNDANT'].includes(providerRaw) ? providerRaw : 'TELEGRAM';
+  const rateRaw = body.message_rate_limit_per_min !== undefined ? Number(body.message_rate_limit_per_min) : Number(store.systemSettings.message_rate_limit_per_min || 20);
+  const message_rate_limit_per_min = Number.isFinite(rateRaw) ? Math.max(1, Math.min(120, Math.round(rateRaw))) : 20;
   store.systemSettings = {
     ...store.systemSettings,
     ...(body.ethiopian_calendar !== undefined ? { ethiopian_calendar: Boolean(body.ethiopian_calendar) } : {}),
@@ -2570,9 +2874,22 @@ function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
     ...(body.telegram_bridge_notifications !== undefined ? { telegram_bridge_notifications: Boolean(body.telegram_bridge_notifications) } : {}),
     ...(body.registration_approval_queue !== undefined ? { registration_approval_queue: Boolean(body.registration_approval_queue) } : {}),
     ...(body.universal_exports !== undefined ? { universal_exports: Boolean(body.universal_exports) } : {}),
+    ...(body.student_can_message_head !== undefined ? { student_can_message_head: Boolean(body.student_can_message_head) } : {}),
+    ...(body.student_can_message_members !== undefined ? { student_can_message_members: Boolean(body.student_can_message_members) } : {}),
+    ...(body.restrict_order_to_leadership !== undefined ? { restrict_order_to_leadership: Boolean(body.restrict_order_to_leadership) } : {}),
+    ...(body.telecloud_enabled !== undefined ? { telecloud_enabled: Boolean(body.telecloud_enabled) } : {}),
+    permanent_storage_provider,
+    message_rate_limit_per_min,
     updatedAt: now(),
     updatedBy: req.actor.fullName,
   };
+  if (body.telecloud_enabled !== undefined || body.permanent_storage_provider !== undefined) {
+    store.telecloudConfig = {
+      ...store.telecloudConfig,
+      enabled: store.systemSettings.telecloud_enabled,
+      permanentStorageProvider: permanent_storage_provider,
+    };
+  }
   recordAuditLog(req.actor, 'SYSTEM_SETTINGS_UPDATE', 'system_settings', 'global', store.systemSettings);
   res.json({ settings: store.systemSettings });
 }
@@ -2644,7 +2961,9 @@ function getAllDriveAccountEntries() {
     const ownHmac = String(d?.hmacSecret || '').trim();
     byId.set(driveId, {
       driveId,
+      accountIndex: Number(d?.accountIndex) || Number(driveId.replace(/^D/i, '')) || 1,
       label: String(d?.label || `Drive #${driveId.slice(1) || '1'}`).trim(),
+      ownerEmail: String(d?.ownerEmail || '').trim(),
       scriptUrl: url,
       folderId: String(d?.folderId || '').trim(),
       hmacSecret: ownHmac || globalHmac,
@@ -2659,7 +2978,9 @@ function getAllDriveAccountEntries() {
   if (tgCfg.driveScriptUrl && getValidatedDriveScriptUrl(tgCfg.driveScriptUrl) && !byId.has('D1')) {
     byId.set('D1', {
       driveId: 'D1',
+      accountIndex: 1,
       label: 'Drive #1',
+      ownerEmail: '',
       scriptUrl: tgCfg.driveScriptUrl,
       folderId: tgCfg.folderId || '',
       hmacSecret: globalHmac,
@@ -2794,9 +3115,13 @@ async function collectInfrastructureSnapshot(runProbe = false, traceId?: string)
 
     shardResults.push({
       shardId: s.shardId,
+      shardIndex: s.shardIndex || shardNumericOrder(s),
+      label: s.label || `TiDB Shard #${s.shardIndex || 1}`,
+      orgEmailOrNote: s.orgEmailOrNote || '',
       orgIndex: s.orgIndex,
       starterIndex: s.starterIndex,
       host: s.host,
+      port: s.port || 4000,
       username: s.username,
       database: s.database,
       usedBytes,
@@ -2861,7 +3186,9 @@ async function collectInfrastructureSnapshot(runProbe = false, traceId?: string)
 
     driveResults.push({
       driveId: d.driveId,
+      accountIndex: Number(d.accountIndex) || Number(String(d.driveId).replace(/^D/i, '')) || 1,
       label: d.label,
+      ownerEmail: d.ownerEmail || '',
       scriptUrl: d.scriptUrl,
       folderId: d.folderId || '',
       enabled: d.enabled !== false,
@@ -2875,6 +3202,7 @@ async function collectInfrastructureSnapshot(runProbe = false, traceId?: string)
       pendingReservedUntil,
       mailRemainingQuota,
       status,
+      lastCheckedAt: q?.updatedAt ? new Date(q.updatedAt).toISOString() : null,
       updatedAt: d.updatedAt || null,
       error: errorMsg,
     });
@@ -2887,16 +3215,18 @@ async function collectInfrastructureSnapshot(runProbe = false, traceId?: string)
 
   const pool = {
     tidb: {
+      unlimited: true,
       configuredCount: shardResults.length,
       activeCount: enabledShards.length,
-      maxShards: 50,
+      maxShards: null,
       physicalCapacityBytes: enabledShards.length * 5 * 1024 * 1024 * 1024,
-      maxPossibleBytes: 50 * 5 * 1024 * 1024 * 1024,
+      maxPossibleBytes: null,
       softCapTotalBytes: enabledShards.reduce((sum, s) => sum + s.maxBytes, 0),
       totalUsedBytes: enabledShards.reduce((sum, s) => sum + s.usedBytes, 0),
       activeWriteShardId: activeWriteShard?.shardId || null,
     },
     drive: {
+      unlimited: true,
       configuredCount: driveResults.length,
       activeCount: enabledDrives.length,
       totalLimitBytes: enabledDrives.reduce((sum, d) => sum + d.limitBytes, 0),
@@ -2926,8 +3256,15 @@ app.post('/api/admin/tidb-shards/test', requireAuth, asyncHandler(async (req: Au
     return;
   }
   const body = req.body || {};
-  const slot = normalizeShardSlot(body);
-  let password = typeof body.password === 'string' ? body.password : '';
+  if (body.connectionUrl) {
+    const p: any = parseTiDbConnectionUrl(body.connectionUrl);
+    if (p?.error) {
+      res.status(400).json({ error: p.error });
+      return;
+    }
+  }
+  const slot = normalizeShardSlot(body, getAllConfiguredTiDbShards().length);
+  let password = slot.password || (typeof body.password === 'string' ? body.password : '');
   if (!password) {
     const existing = getAllConfiguredTiDbShards().find((s) => s.shardId === slot.shardId);
     password = existing?.password || '';
@@ -2966,19 +3303,54 @@ app.post('/api/admin/tidb-shards/rebalance', requireAuth, asyncHandler(async (re
   res.json({ ok: true, reclaimedRecords: 0, ...snap, checkedAt: now() });
 }));
 
+app.patch('/api/admin/tidb-shards/reorder', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const rawIds = Array.isArray(req.body?.shardIds) ? req.body.shardIds : Array.isArray(req.body?.orderedIds) ? req.body.orderedIds : [];
+  const orderedIds = rawIds.map((x: any) => String(x || '').trim().toLowerCase()).filter(Boolean);
+  if (!orderedIds.length) {
+    res.status(400).json({ error: 'የShard ቅደም ተከተል ዝርዝር (orderedIds) ያስፈልጋል።' });
+    return;
+  }
+  const rankMap = new Map(orderedIds.map((id: string, idx: number) => [id, idx + 1]));
+  let nextIdx = orderedIds.length + 1;
+  for (const s of getAllConfiguredTiDbShards()) {
+    const newIndex = rankMap.get(s.shardId) ?? nextIdx++;
+    store.tidbShards.set(s.shardId, { ...s, shardIndex: newIndex, updatedAt: now(), updatedBy: req.actor.fullName });
+  }
+  recordAuditLog(req.actor, 'TIDB_SHARD_REORDER', 'tidb_pool', orderedIds.join(','), 'Reordered TiDB shards');
+  const snap = await collectInfrastructureSnapshot(false);
+  res.json({ ok: true, ...snap });
+}));
+
 app.post('/api/admin/tidb-shards', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   if (req.actor.role !== 'head') {
     res.status(403).json({ error: 'የTiDB Shard ማከል ወይም መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።' });
     return;
   }
   const body = req.body || {};
+  if (body.connectionUrl) {
+    const p: any = parseTiDbConnectionUrl(body.connectionUrl);
+    if (p?.error) {
+      res.status(400).json({ error: p.error });
+      return;
+    }
+  }
   const existingAll = getAllConfiguredTiDbShards();
-  const slot = normalizeShardSlot(body);
+  let shardIdInput = String(body.shardId || '').trim().toLowerCase();
+  if (!shardIdInput) {
+    let idx = existingAll.length + 1;
+    while (existingAll.some((s) => s.shardId === `shard_${String(idx).padStart(2, '0')}`)) idx++;
+    shardIdInput = `shard_${String(idx).padStart(2, '0')}`;
+  }
+  const slot = normalizeShardSlot({ ...body, shardId: shardIdInput }, existingAll.length);
   const existingShard = existingAll.find((s) => s.shardId === slot.shardId);
-  const password = (typeof body.password === 'string' && body.password.trim()) ? body.password.trim() : (existingShard?.password || '');
+  const password = slot.password || (typeof body.password === 'string' && body.password.trim() ? body.password.trim() : (existingShard?.password || ''));
 
-  if (!Number.isInteger(slot.orgIndex) || slot.orgIndex < 1 || slot.orgIndex > 10 || !Number.isInteger(slot.starterIndex) || slot.starterIndex < 1 || slot.starterIndex > 5) {
-    res.status(400).json({ error: 'Org ቁጥር (1-10) እና Starter ቁጥር (1-5) ትክክል አይደሉም።' });
+  if (!isValidShardId(slot.shardId)) {
+    res.status(400).json({ error: 'የShard ID ቅርጸት ትክክል አይደለም።' });
     return;
   }
   if (!isValidTiDbHost(slot.host)) {
@@ -2987,10 +3359,6 @@ app.post('/api/admin/tidb-shards', requireAuth, asyncHandler(async (req: AuthedR
   }
   if (!slot.username || !password || !slot.database) {
     res.status(400).json({ error: 'Username፣ Password እና Database Name መሙላት አለባቸው።' });
-    return;
-  }
-  if (!existingShard && existingAll.length >= 50) {
-    res.status(400).json({ error: 'ከፍተኛው ገደብ 50 TiDB Shards (250 GiB) ደርሷል።' });
     return;
   }
 
@@ -3040,13 +3408,44 @@ app.delete('/api/admin/tidb-shards/:shardId', requireAuth, asyncHandler(async (r
     return;
   }
   const shardId = String(req.params.shardId || '').trim().toLowerCase();
-  if (!/^org\d{2}_s[1-5]$/.test(shardId)) {
+  if (!isValidShardId(shardId)) {
     res.status(400).json({ error: 'የShard ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+  if (shardId === 'org01_s1') {
+    res.status(409).json({ error: 'ዋናውን Primary Catalog Shard (org01_s1) መሰረዝ አይቻልም።' });
+    return;
+  }
+  const hasLocated = Array.from(store.directMessages.values()).some((m: any) => String(m?.shardId || '') === shardId);
+  if (hasLocated) {
+    res.status(409).json({ error: `በ${shardId} ውስጥ የተቀመጡ መረጃዎች ስላሉ ዳታውን ሳያዛውሩ መሰረዝ አይቻልም። በመጀመሪያ Disable ያድርጉት።` });
     return;
   }
   store.tidbShards.delete(shardId);
   store.tidbShardStatus.delete(shardId);
   recordAuditLog(req.actor, 'TIDB_SHARD_DELETE', 'tidb_shard', shardId, `Removed TiDB shard ${shardId}`);
+  const snap = await collectInfrastructureSnapshot(false);
+  res.json({ ok: true, ...snap });
+}));
+
+app.patch('/api/admin/drive-accounts/reorder', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const rawIds = Array.isArray(req.body?.orderedDriveIds) ? req.body.orderedDriveIds : Array.isArray(req.body?.orderedIds) ? req.body.orderedIds : [];
+  const orderedIds = rawIds.map((x: any) => String(x || '').trim().toUpperCase()).filter(Boolean);
+  if (!orderedIds.length) {
+    res.status(400).json({ error: 'የDrive ቅደም ተከተል ዝርዝር (orderedIds) ያስፈልጋል።' });
+    return;
+  }
+  const rankMap = new Map(orderedIds.map((id: string, idx: number) => [id, idx + 1]));
+  let nextIdx = orderedIds.length + 1;
+  for (const d of getAllDriveAccountEntries()) {
+    const newIndex = rankMap.get(d.driveId) ?? nextIdx++;
+    store.driveAccounts.set(d.driveId, { ...d, accountIndex: newIndex, hmacSecret: d.hasOwnHmacSecret ? d.hmacSecret : '', updatedAt: now(), updatedBy: req.actor.fullName });
+  }
+  recordAuditLog(req.actor, 'DRIVE_ACCOUNT_REORDER', 'drive_pool', orderedIds.join(','), 'Reordered Drive accounts');
   const snap = await collectInfrastructureSnapshot(false);
   res.json({ ok: true, ...snap });
 }));
@@ -3093,7 +3492,7 @@ app.post('/api/admin/drive-accounts', requireAuth, asyncHandler(async (req: Auth
     while (currentEntries.some((d) => d.driveId === `D${idx}`)) idx++;
     driveId = `D${idx}`;
   }
-  if (!/^D([1-9]\d{0,1})$/.test(driveId)) {
+  if (!/^D([1-9]\d{0,3})$/.test(driveId)) {
     res.status(400).json({ error: 'የDrive መለያ ቅርጸት ትክክል አይደለም (D1, D2, D3, ...)።' });
     return;
   }
@@ -3111,7 +3510,9 @@ app.post('/api/admin/drive-accounts', requireAuth, asyncHandler(async (req: Auth
   const hmacSecret = (typeof body.hmacSecret === 'string' && body.hmacSecret.trim())
     ? body.hmacSecret.trim()
     : (existingEntry?.hasOwnHmacSecret ? existingEntry.hmacSecret : '');
+  const accountIndex = Number(body.accountIndex) > 0 ? Number(body.accountIndex) : (existingEntry?.accountIndex || Number(driveId.slice(1)) || currentEntries.length + 1);
   const label = String(body.label || existingEntry?.label || `Drive #${driveId.slice(1)}`).trim().slice(0, 64);
+  const ownerEmail = String(body.ownerEmail ?? existingEntry?.ownerEmail ?? '').trim().slice(0, 255);
   const enabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
 
   let quotaRes: any = null;
@@ -3132,7 +3533,9 @@ app.post('/api/admin/drive-accounts', requireAuth, asyncHandler(async (req: Auth
     if (curD1 && curD1.source === 'admin') {
       store.driveAccounts.set('D1', {
         driveId: 'D1',
+        accountIndex: curD1.accountIndex || 1,
         label: curD1.label,
+        ownerEmail: curD1.ownerEmail || '',
         scriptUrl: curD1.scriptUrl,
         folderId: curD1.folderId || '',
         hmacSecret: curD1.hasOwnHmacSecret ? curD1.hmacSecret : '',
@@ -3145,7 +3548,9 @@ app.post('/api/admin/drive-accounts', requireAuth, asyncHandler(async (req: Auth
 
   store.driveAccounts.set(driveId, {
     driveId,
+    accountIndex,
     label,
+    ownerEmail,
     scriptUrl,
     folderId,
     hmacSecret,
@@ -3191,8 +3596,17 @@ app.delete('/api/admin/drive-accounts/:driveId', requireAuth, asyncHandler(async
     return;
   }
   const driveId = String(req.params.driveId || '').trim().toUpperCase();
-  if (!/^D([1-9]\d{0,1})$/.test(driveId)) {
+  if (!/^D([1-9]\d{0,3})$/.test(driveId)) {
     res.status(400).json({ error: 'የDrive ID ቅርጸት ትክክል አይደለም።' });
+    return;
+  }
+  const hasActiveFiles = [
+    ...Array.from(store.resources.values()),
+    ...Array.from(store.materials.values()),
+    ...Array.from(store.reports.values()),
+  ].some((r: any) => String(r?.driveId || '').toUpperCase() === driveId);
+  if (hasActiveFiles) {
+    res.status(409).json({ error: `በ${driveId} ውስጥ የተመዘገቡ ንቁ ፋይሎች ስላሉ በቀጥታ መሰረዝ አይቻልም። በመጀመሪያ Disable ያድርጉት።` });
     return;
   }
   store.driveAccounts.delete(driveId);
@@ -3249,9 +3663,33 @@ async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
   const trackedRows = [
     ...Array.from(store.resources.values()),
     ...Array.from(store.materials.values()),
-    ...Array.from(store.reports.values()).filter((r) => Boolean(r.pdfName || extractDriveFileIdFromRecord(r) || rowTelegramFileId(r))),
+    ...Array.from(store.reports.values()).filter((r) => Boolean(r.pdfName || extractDriveFileIdFromRecord(r) || rowTelegramFileId(r) || r.telecloudObjectKey)),
   ];
   const telegramBackedUpCount = trackedRows.filter((r) => Boolean(rowTelegramFileId(r))).length;
+  const telecloudBackedUpCount = trackedRows.filter((r) => Boolean(r.telecloudObjectKey)).length;
+
+  const tcCfg = getTeleCloudConfig();
+  const telecloud: any = {
+    enabled: tcCfg.enabled,
+    configured: tcCfg.configured,
+    ok: false,
+    status: tcCfg.configured ? (tcCfg.enabled ? 'CONFIGURED' : 'DISABLED') : 'NOT_CONFIGURED',
+    endpointUrl: tcCfg.endpointUrl || null,
+    region: tcCfg.region,
+    bucketName: tcCfg.bucketName || null,
+    permanentStorageProvider: tcCfg.permanentStorageProvider,
+    backedUpCount: telecloudBackedUpCount,
+    latencyMs: 0,
+    error: null,
+    source: tcCfg.source,
+  };
+  if (runProbe && tcCfg.configured) {
+    const probe = await probeTeleCloudConnection(tcCfg);
+    telecloud.ok = probe.ok;
+    telecloud.status = probe.status;
+    telecloud.latencyMs = probe.latencyMs;
+    telecloud.error = probe.error;
+  }
 
   const otpCfg = getOtpEmailConfig();
   res.json({
@@ -3263,6 +3701,7 @@ async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
       backedUpCount: telegramBackedUpCount,
       pendingCount: Math.max(0, trackedRows.length - telegramBackedUpCount),
     },
+    telecloud,
     resendConfigured: Boolean(otpCfg.resendApiKey),
     gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || driveConfigs.length > 0),
     tidbConfigured: getAllConfiguredTiDbShards().some((s) => s.enabled),
@@ -3273,6 +3712,164 @@ async function handleAdminDiagnostics(req: AuthedRequest, res: Response) {
 }
 app.get('/api/admin/diagnostics', requireAuth, asyncHandler(handleAdminDiagnostics));
 app.post('/api/admin/diagnostics', requireAuth, asyncHandler(handleAdminDiagnostics));
+
+function serializeTeleCloudConfigResponse() {
+  const cfg = getTeleCloudConfig();
+  return {
+    enabled: cfg.enabled,
+    configured: cfg.configured,
+    endpointUrl: cfg.endpointUrl,
+    region: cfg.region,
+    bucketName: cfg.bucketName,
+    accessKeyId: cfg.accessKeyId,
+    accessKeyIdMask: maskBotToken(cfg.accessKeyId),
+    secretAccessKeyConfigured: Boolean(cfg.secretAccessKey),
+    secretAccessKeyMask: maskBotToken(cfg.secretAccessKey),
+    keyPrefix: cfg.keyPrefix,
+    permanentStorageProvider: cfg.permanentStorageProvider,
+    source: cfg.source,
+    updatedAt: cfg.updatedAt,
+    updatedBy: cfg.updatedBy,
+  };
+}
+
+app.get('/api/admin/telecloud-config', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የTeleCloud ማስተካከያዎችን ማየት የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  res.json({ config: serializeTeleCloudConfigResponse() });
+});
+
+async function handleSaveTeleCloudConfig(req: AuthedRequest, res: Response) {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'የTeleCloud ማስተካከያዎችን ማስቀመጥ የሚችለው ዋና ሀላፊ ብቻ ነው።' });
+    return;
+  }
+  const body = req.body || {};
+  const existing = getTeleCloudConfig();
+  const enabled = body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled;
+  const endpointUrl = typeof body.endpointUrl === 'string' ? body.endpointUrl.trim().replace(/\/+$/, '') : existing.endpointUrl;
+  const region = typeof body.region === 'string' && body.region.trim() ? body.region.trim() : existing.region;
+  const bucketName = typeof body.bucketName === 'string' ? body.bucketName.trim() : existing.bucketName;
+  const rawAk = typeof body.accessKeyId === 'string' ? body.accessKeyId.trim() : '';
+  const accessKeyId = rawAk || existing.accessKeyId;
+  const rawSk = typeof body.secretAccessKey === 'string' ? body.secretAccessKey.trim() : '';
+  const secretAccessKey = rawSk || existing.secretAccessKey;
+  const keyPrefix = normalizeTeleCloudPrefix(body.keyPrefix !== undefined ? body.keyPrefix : existing.keyPrefix);
+  const providerRaw = String(body.permanentStorageProvider || existing.permanentStorageProvider || 'TELEGRAM').toUpperCase();
+  const permanentStorageProvider = ['TELEGRAM', 'TELECLOUD', 'BOTH_REDUNDANT'].includes(providerRaw) ? providerRaw : 'TELEGRAM';
+
+  if (endpointUrl && !isValidTeleCloudEndpoint(endpointUrl)) {
+    res.status(400).json({ error: 'ትክክለኛ HTTPS TeleCloud S3 Endpoint URL ያስገቡ (ለምሳሌ https://obs.ethiotelecom.et)።' });
+    return;
+  }
+  if (bucketName && !isValidTeleCloudBucketName(bucketName)) {
+    res.status(400).json({ error: 'ትክክለኛ የS3 Bucket ስም ያስገቡ (3-63 ንዑስ ፊደላትና ቁጥሮች)።' });
+    return;
+  }
+  if (enabled && (!endpointUrl || !bucketName || !accessKeyId || !secretAccessKey)) {
+    res.status(400).json({ error: 'TeleCloudን ለማንቃት Endpoint URL፣ Bucket Name፣ Access Key ID እና Secret Access Key መሙላት አለባቸው።' });
+    return;
+  }
+
+  store.telecloudConfig = {
+    enabled,
+    endpointUrl,
+    region,
+    bucketName,
+    accessKeyId,
+    secretAccessKey,
+    keyPrefix,
+    permanentStorageProvider,
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  store.systemSettings = {
+    ...store.systemSettings,
+    telecloud_enabled: enabled,
+    permanent_storage_provider: permanentStorageProvider,
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  recordAuditLog(req.actor, 'TELECLOUD_CONFIG_UPDATE', 'telecloud_config', bucketName || 'telecloud', `Updated TeleCloud config (enabled=${enabled}, provider=${permanentStorageProvider})`);
+  res.json({ ok: true, config: serializeTeleCloudConfigResponse(), settings: store.systemSettings });
+}
+app.post('/api/admin/telecloud-config', requireAuth, asyncHandler(handleSaveTeleCloudConfig));
+app.put('/api/admin/telecloud-config', requireAuth, asyncHandler(handleSaveTeleCloudConfig));
+
+app.delete('/api/admin/telecloud-config', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  store.telecloudConfig = {
+    enabled: false,
+    endpointUrl: '',
+    region: 'af-east-1',
+    bucketName: '',
+    accessKeyId: '',
+    secretAccessKey: '',
+    keyPrefix: 'senbet/',
+    permanentStorageProvider: 'TELEGRAM',
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  store.systemSettings = {
+    ...store.systemSettings,
+    telecloud_enabled: false,
+    permanent_storage_provider: 'TELEGRAM',
+    updatedAt: now(),
+    updatedBy: req.actor.fullName,
+  };
+  recordAuditLog(req.actor, 'TELECLOUD_CONFIG_CLEAR', 'telecloud_config', 'global', 'Cleared TeleCloud config');
+  res.json({ ok: true, config: serializeTeleCloudConfigResponse() });
+});
+
+app.post('/api/admin/telecloud-config/test', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  if (req.actor.role !== 'head') {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const traceId = makeTraceId();
+  const body = req.body || {};
+  const existing = getTeleCloudConfig();
+  const endpointUrl = typeof body.endpointUrl === 'string' && body.endpointUrl.trim() ? body.endpointUrl.trim().replace(/\/+$/, '') : existing.endpointUrl;
+  const region = typeof body.region === 'string' && body.region.trim() ? body.region.trim() : existing.region;
+  const bucketName = typeof body.bucketName === 'string' && body.bucketName.trim() ? body.bucketName.trim() : existing.bucketName;
+  const accessKeyId = typeof body.accessKeyId === 'string' && body.accessKeyId.trim() ? body.accessKeyId.trim() : existing.accessKeyId;
+  const secretAccessKey = typeof body.secretAccessKey === 'string' && body.secretAccessKey.trim() ? body.secretAccessKey.trim() : existing.secretAccessKey;
+  const keyPrefix = normalizeTeleCloudPrefix(body.keyPrefix !== undefined ? body.keyPrefix : existing.keyPrefix);
+  if (!isValidTeleCloudEndpoint(endpointUrl)) {
+    res.status(400).json({ error: 'ትክክለኛ HTTPS TeleCloud S3 Endpoint URL ያስገቡ።' });
+    return;
+  }
+  if (!isValidTeleCloudBucketName(bucketName)) {
+    res.status(400).json({ error: 'ትክክለኛ የS3 Bucket ስም ያስገቡ።' });
+    return;
+  }
+  if (!accessKeyId || !secretAccessKey) {
+    res.status(400).json({ error: 'Access Key ID እና Secret Access Key ያስፈልጋሉ።' });
+    return;
+  }
+  const probe = await probeTeleCloudConnection({
+    ...existing,
+    enabled: true,
+    configured: true,
+    endpointUrl,
+    region,
+    bucketName,
+    accessKeyId,
+    secretAccessKey,
+    keyPrefix,
+  });
+  if (!probe.ok) {
+    logHealthEvent({ traceId, stage: 'TELECLOUD_API', targetNode: 'telecloud', message: 'የTeleCloud ግንኙነት ሙከራ አልተሳካም', details: probe.error || probe.status, statusCode: 502 });
+    res.status(502).json({ ...probe, ok: false, error: probe.error || 'የTeleCloud ሙከራ አልተሳካም።' });
+    return;
+  }
+  res.json({ ...probe, ok: true });
+}));
 
 function serializeTelegramConfigResponse() {
   const cfg = getTelegramConfig();
@@ -3692,6 +4289,7 @@ app.get('/api/admin/backup-queue', requireAuth, (req: AuthedRequest, res) => {
   const items: any[] = [];
   let driveBackedUpCount = 0;
   let telegramBackedUpCount = 0;
+  let telecloudBackedUpCount = 0;
   for (const [kind, collection] of [
     ['resource', store.resources] as const,
     ['material', store.materials] as const,
@@ -3699,11 +4297,12 @@ app.get('/api/admin/backup-queue', requireAuth, (req: AuthedRequest, res) => {
   ]) {
     for (const r of collection.values()) {
       const fileName = preserveFileName(r.partFilename || r.fileName || r.pdfName || r.title || `${kind}-${r.id}`);
-      if (kind === 'report' && !r.pdfName && !extractDriveFileIdFromRecord(r) && !rowTelegramFileId(r)) continue;
+      if (kind === 'report' && !r.pdfName && !extractDriveFileIdFromRecord(r) && !rowTelegramFileId(r) && !r.telecloudObjectKey) continue;
       const pub = publicFileRecord(r, kind);
       const backupStatus = computeBackupStatus(r, tgCfg);
       if (pub.driveBackedUp) driveBackedUpCount++;
       if (pub.telegramBackedUp) telegramBackedUpCount++;
+      if (pub.telecloudBackedUp) telecloudBackedUpCount++;
       items.push({
         kind,
         id: r.id,
@@ -3723,6 +4322,7 @@ app.get('/api/admin/backup-queue', requireAuth, (req: AuthedRequest, res) => {
       driveBackedUpCount,
       telegramBackedUpCount,
       telegramPendingCount: Math.max(0, items.length - telegramBackedUpCount),
+      telecloudBackedUpCount,
     },
     items,
   });
@@ -3844,6 +4444,29 @@ async function serveStoredFile(req: Request, res: Response, mode: 'inline' | 'at
     row = store.reports.get(Number(id)) || null;
     storageKey = row?.storageKey || null;
     fallbackName = row?.pdfName || 'report.pdf';
+  } else if (kind === 'message') {
+    const authHdr = String(req.headers.authorization || '');
+    const token = authHdr.startsWith('Bearer ') ? authHdr.slice(7).trim() : '';
+    const sess = token ? store.sessions.get(token) : null;
+    const actor = sess ? store.users.get(sess.userId) : null;
+    if (!actor || actor.status === 'PENDING' || actor.status === 'DISABLED') {
+      res.status(401).json({ error: 'እባክዎ መጀመሪያ ወደ ስርዓቱ ይግቡ።' });
+      return;
+    }
+    const msg = store.directMessages.get(String(id));
+    if (!msg || !msg.attachment) {
+      res.status(404).json({ error: 'ፋይሉ አልተገኘም።' });
+      return;
+    }
+    const isSender = String(msg.senderId) === String(actor.id);
+    const isRecip = (msg.recipients || []).some((r: any) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
+    if (!isSender && !isRecip && !ADMIN_STAFF_ROLES.includes(actor.role)) {
+      res.status(403).json({ error: 'ይህን አባሪ ለማየት ፈቃድ የለዎትም።' });
+      return;
+    }
+    row = msg.attachment;
+    storageKey = row?.storageKey || null;
+    fallbackName = row?.fileName || 'attachment';
   } else {
     res.status(400).json({ error: 'የፋይል አይነቱ ትክክል አይደለም።' });
     return;
@@ -3888,9 +4511,44 @@ async function serveStoredFile(req: Request, res: Response, mode: 'inline' | 'at
     ? storedFile.telegramFileIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
     : [];
 
-  if (!row && !storedFile && driveIds.length === 0 && tgIds.length === 0) {
+  const tcObjectKey = String(row?.telecloudObjectKey || storedFile?.telecloudObjectKey || '').trim();
+  const tcBucket = String(row?.telecloudBucket || storedFile?.telecloudBucket || '').trim();
+  if (!row && !storedFile && driveIds.length === 0 && tgIds.length === 0 && !tcObjectKey) {
     res.status(404).json({ error: 'ፋይሉ አልተገኘም።' });
     return;
+  }
+
+  if (tgPartIdx === null && tcObjectKey && (req.query.source === 'telecloud' || driveIds.length === 0)) {
+    const tcCfg = getTeleCloudConfig();
+    if (tcCfg.configured) {
+      try {
+        const effCfg = tcBucket && tcBucket !== tcCfg.bucketName ? { ...tcCfg, bucketName: tcBucket } : tcCfg;
+        const presigned = presignTeleCloudS3Url(effCfg, { method: 'GET', objectKey: tcObjectKey, expiresSeconds: 300 });
+        const upHeaders: Record<string, string> = {};
+        if (req.headers.range) upHeaders['Range'] = String(req.headers.range);
+        const tcRes = await fetch(presigned, { headers: upHeaders, signal: AbortSignal.timeout(120_000) });
+        if ((tcRes.ok || tcRes.status === 206) && tcRes.body) {
+          res.status(tcRes.status);
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Content-Disposition', disposition(mode, fileName));
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Accept-Ranges', tcRes.headers.get('accept-ranges') || 'bytes');
+          const cr = tcRes.headers.get('content-range');
+          if (cr) res.setHeader('Content-Range', cr);
+          const cl = tcRes.headers.get('content-length');
+          if (cl) res.setHeader('Content-Length', cl);
+          const reader = tcRes.body.getReader();
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.length > 0) res.write(Buffer.from(value));
+          }
+          res.end();
+          return;
+        }
+      } catch {}
+    }
   }
 
   // 0. Optional <14.5 MB Telegram segmented download (?tgPart=N)
@@ -4117,29 +4775,213 @@ function formatServerTimeLabel(seconds: number): string {
 
 // File upload endpoints
 app.get('/api/files/upload-config', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
-    res.json({ enabled: false, directUpload: false, telegramEnabled: false, serverMediaSplit: false, driveCount: 0, scriptUrl: null });
+  const allowedCaller = UPLOADER_ROLES.includes(req.actor.role) || (req.actor.status === 'ACTIVE' && req.query.purpose === 'message');
+  if (!allowedCaller) {
+    res.json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, permanentStorageProvider: 'TELEGRAM', telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, driveCount: 0, scriptUrl: null });
     return;
   }
-  const hasDrive = Boolean(getValidatedDriveScriptUrl());
+  const driveConfigs = resolveDriveConfigs();
+  const hasDrive = driveConfigs.length > 0;
+  const tcCfg = getTeleCloudConfig();
+  const telecloudEnabled = Boolean(tcCfg.enabled && tcCfg.configured);
+  const permanentStorageProvider = store.systemSettings.permanent_storage_provider || tcCfg.permanentStorageProvider || 'TELEGRAM';
   const serverMediaSplit = await checkFfmpegAvailable();
   res.json({
-    enabled: hasDrive,
+    enabled: hasDrive || telecloudEnabled,
     directUpload: hasDrive,
+    driveEnabled: hasDrive,
     telegramEnabled: isTelegramConfigured(),
+    telecloudEnabled,
+    permanentStorageProvider,
+    telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
     serverMediaSplit,
-    driveCount: hasDrive ? 1 : 0,
+    driveCount: driveConfigs.length,
     scriptUrl: null,
+  });
+}));
+
+app.post('/api/files/telecloud/upload-init', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && body.forMessage)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const tcCfg = getTeleCloudConfig();
+  if (!tcCfg.enabled || !tcCfg.configured) {
+    res.status(503).json({ error: 'የEthio telecom TeleCloud ማከማቻ አልነቃም ወይም አልተዋቀረም።' });
+    return;
+  }
+  const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) {
+    res.status(400).json({ error: 'የመጫኛ መለያ ትክክል አይደለም።' });
+    return;
+  }
+  const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName);
+  const mimeType = String(body.mimeType || mimeFor(originalName) || 'application/octet-stream').trim();
+  const fileSize = Number(body.fileSize);
+  if (!originalName || !Number.isSafeInteger(fileSize) || fileSize <= 0) {
+    res.status(400).json({ error: 'የፋይል መረጃው ትክክል አይደለም።' });
+    return;
+  }
+  const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTelecloud: true });
+  if (validation.error) {
+    res.status(413).json({ error: validation.error });
+    return;
+  }
+  const targetDeptId = String(body.deptId || (req.actor.role === 'dept_head' ? req.actor.department : '') || '').trim();
+  if (targetDeptId) {
+    const perms = getDeptPermission(targetDeptId);
+    const cat = filePermissionCategory(originalName, mimeType);
+    const allowed = cat === 'pdf' ? perms.allowPdf : cat === 'excel' ? perms.allowExcel : cat === 'ppt' ? perms.allowPpt : cat === 'audio' ? perms.allowAudio : cat === 'video' ? perms.allowVideo : perms.allowDoc;
+    if (!allowed) {
+      res.status(403).json({ error: `ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።` });
+      return;
+    }
+  }
+  const safeFilePart = originalName.replace(/[^A-Za-z0-9._-]/g, '_').slice(-100) || 'file';
+  const ym = new Date().toISOString().slice(0, 7);
+  const objectKey = `${tcCfg.keyPrefix}${ym}/${uploadId}_${safeFilePart}`;
+  const MULTIPART_THRESHOLD = 256 * 1024 * 1024;
+  const PART_SIZE = 64 * 1024 * 1024;
+  const stage: UploadStage = {
+    uploadId,
+    userId: req.actor.id,
+    originalName,
+    mimeType,
+    fileSize,
+    totalChunks: 1,
+    chunks: new Map(),
+    googleDriveFileIds: new Map(),
+    telegramFileIds: new Map(),
+    telecloudBucket: tcCfg.bucketName,
+    telecloudObjectKey: objectKey,
+    finalized: false,
+    createdAt: Date.now(),
+  };
+
+  if (fileSize <= MULTIPART_THRESHOLD) {
+    const presignedUrl = presignTeleCloudS3Url(tcCfg, { method: 'PUT', objectKey, expiresSeconds: 3600 });
+    store.uploads.set(uploadId, stage);
+    res.json({ ok: true, mode: 'single', uploadId, bucketName: tcCfg.bucketName, objectKey, presignedUrl, contentType: mimeType, expiresIn: 3600 });
+    return;
+  }
+
+  const initRes = await teleCloudSignedFetch(tcCfg, { method: 'POST', objectKey, queryParams: { uploads: '' }, contentType: mimeType });
+  if (!initRes.ok) {
+    res.status(502).json({ error: `የTeleCloud Multipart Upload ማስጀመር አልተቻለም (HTTP ${initRes.status})።` });
+    return;
+  }
+  const xml = await initRes.text().catch(() => '');
+  const uidMatch = xml.match(/<UploadId>([^<]+)<\/UploadId>/i);
+  if (!uidMatch || !uidMatch[1]) {
+    res.status(502).json({ error: 'TeleCloud UploadId አልመለሰም።' });
+    return;
+  }
+  stage.s3UploadId = uidMatch[1].trim();
+  stage.partSize = PART_SIZE;
+  stage.totalParts = Math.ceil(fileSize / PART_SIZE);
+  store.uploads.set(uploadId, stage);
+  res.json({ ok: true, mode: 'multipart', uploadId, s3UploadId: stage.s3UploadId, bucketName: tcCfg.bucketName, objectKey, partSize: PART_SIZE, totalParts: stage.totalParts, contentType: mimeType });
+}));
+
+app.post('/api/files/telecloud/sign-part', requireAuth, (req: AuthedRequest, res) => {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && body.forMessage)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const uploadId = String(body.uploadId || '').trim();
+  const partNumber = Number(body.partNumber);
+  if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+    res.status(400).json({ error: 'የክፍል መረጃ ትክክል አይደለም።' });
+    return;
+  }
+  const stage = store.uploads.get(uploadId);
+  if (!stage || stage.userId !== req.actor.id || !stage.s3UploadId || !stage.telecloudObjectKey) {
+    res.status(404).json({ error: 'የMultipart መጫኛ ክፍለ ጊዜ አልተገኘም።' });
+    return;
+  }
+  const tcCfg = getTeleCloudConfig();
+  if (!tcCfg.enabled || !tcCfg.configured) {
+    res.status(503).json({ error: 'TeleCloud አልተዋቀረም።' });
+    return;
+  }
+  const presignedUrl = presignTeleCloudS3Url(tcCfg, { method: 'PUT', objectKey: stage.telecloudObjectKey, queryParams: { partNumber: String(partNumber), uploadId: stage.s3UploadId }, expiresSeconds: 3600 });
+  res.json({ ok: true, uploadId, partNumber, presignedUrl });
+});
+
+app.post('/api/files/telecloud/complete', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && body.forMessage)) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const uploadId = String(body.uploadId || '').trim();
+  const stage = store.uploads.get(uploadId);
+  if (!stage || stage.userId !== req.actor.id || !stage.telecloudObjectKey) {
+    res.status(404).json({ error: 'የTeleCloud መጫኛ ክፍለ ጊዜ አልተገኘም።' });
+    return;
+  }
+  const tcCfg = getTeleCloudConfig();
+  if (!tcCfg.configured) {
+    res.status(503).json({ error: 'TeleCloud አልተዋቀረም።' });
+    return;
+  }
+  let etag = body.etag ? String(body.etag).replace(/^"+|"+$/g, '').trim() : null;
+  if (stage.s3UploadId) {
+    const rawParts = Array.isArray(body.parts) ? body.parts : [];
+    const sortedParts = rawParts
+      .map((p: any) => ({ partNumber: Number(p.partNumber), etag: String(p.etag || '').replace(/^"+|"+$/g, '').trim() }))
+      .filter((p: any) => Number.isInteger(p.partNumber) && p.partNumber >= 1 && p.etag)
+      .sort((a: any, b: any) => a.partNumber - b.partNumber);
+    if (!sortedParts.length) {
+      res.status(400).json({ error: 'የMultipart ክፍሎች ETag ዝርዝር አልተሰጠም።' });
+      return;
+    }
+    const xmlBody = `<CompleteMultipartUpload>${sortedParts.map((p: any) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${p.etag.replace(/[<>&"]/g, '')}"</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
+    const compRes = await teleCloudSignedFetch(tcCfg, { method: 'POST', objectKey: stage.telecloudObjectKey, queryParams: { uploadId: stage.s3UploadId }, bodyBytes: Buffer.from(xmlBody, 'utf8'), contentType: 'application/xml' });
+    if (!compRes.ok) {
+      res.status(502).json({ error: `የTeleCloud Multipart ማጠናቀቅ አልተቻለም (HTTP ${compRes.status})።` });
+      return;
+    }
+    const compXml = await compRes.text().catch(() => '');
+    const m = compXml.match(/<ETag>([^<]+)<\/ETag>/i);
+    if (m && m[1]) etag = m[1].replace(/^"+|"+$/g, '').trim();
+  }
+  const headRes = await teleCloudSignedFetch(tcCfg, { method: 'HEAD', objectKey: stage.telecloudObjectKey }).catch(() => null);
+  if (!headRes || !headRes.ok) {
+    res.status(502).json({ error: 'ፋይሉ በTeleCloud Bucket ውስጥ መኖሩን ማረጋገጥ አልተቻለም።' });
+    return;
+  }
+  const headEtag = headRes.headers.get('etag');
+  if (headEtag) etag = headEtag.replace(/^"+|"+$/g, '').trim();
+  const headLen = Number(headRes.headers.get('content-length') || stage.fileSize || 0);
+  stage.telecloudBucket = tcCfg.bucketName;
+  stage.telecloudEtag = etag;
+  stage.telecloudSizeBytes = headLen > 0 ? headLen : stage.fileSize;
+  stage.finalized = true;
+  stage.backupStatus = computeBackupStatus({ telecloudObjectKey: stage.telecloudObjectKey });
+  res.status(201).json({
+    ok: true,
+    uploadId,
+    originalFileName: stage.originalName,
+    mimeType: stage.mimeType,
+    fileSize: stage.telecloudSizeBytes,
+    telecloudBucket: stage.telecloudBucket,
+    telecloudObjectKey: stage.telecloudObjectKey,
+    telecloudEtag: stage.telecloudEtag,
+    telecloudSizeBytes: stage.telecloudSizeBytes,
+    backupStatus: stage.backupStatus,
   });
 }));
 
 async function handleCreateUploadSession(req: AuthedRequest, res: Response) {
   const traceId = makeTraceId();
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && body.forMessage)) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  const body = req.body || {};
   const fileName = preserveFileName(body.fileName || body.originalFileName || body.originalName);
   const mimeType = String(body.mimeType || mimeFor(fileName) || 'application/octet-stream').trim();
   const fileSize = Number(body.fileSize);
@@ -4236,11 +5078,11 @@ app.post('/api/files/upload-session', requireAuth, asyncHandler(async (req: Auth
 }));
 
 app.post('/api/files/register-drive-upload', requireAuth, (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && body.forMessage)) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  const body = req.body || {};
   const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
   const googleDriveFileId = String(body.googleDriveFileId || '').trim();
   const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName);
@@ -4302,11 +5144,11 @@ app.post('/api/files/register-drive-upload', requireAuth, (req: AuthedRequest, r
 });
 
 app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && body.forMessage)) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  const body = req.body || {};
   const uploadId = String(body.uploadId || '').trim();
   if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) {
     res.status(400).json({ error: 'የመጫኛ መለያ ትክክል አይደለም።' });
@@ -4332,6 +5174,13 @@ app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest
     }
     if (googleDriveFileId) {
       return await fetchFromGoogleDrive(googleDriveFileId, isPdfMimeOrName(safeName, stage.mimeType));
+    }
+    if (stage.telecloudObjectKey) {
+      const tcCfg = getTeleCloudConfig();
+      if (tcCfg.configured) {
+        const tcRes = await teleCloudSignedFetch(tcCfg, { method: 'GET', objectKey: stage.telecloudObjectKey });
+        if (tcRes.ok) return Buffer.from(await tcRes.arrayBuffer());
+      }
     }
     return null;
   };
@@ -4407,7 +5256,7 @@ app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest
           }
         }
       } else {
-        telegramWarning = 'Drive upload succeeded, but Telegram relay did not return a file ID.';
+        telegramWarning = 'Source upload succeeded, but Telegram relay did not return a file ID.';
       }
     } catch (err: any) {
       telegramWarning = String(err?.message || err);
@@ -4417,6 +5266,7 @@ app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest
   const backupStatus = computeBackupStatus({
     googleDriveFileIds: Array.from(stage.googleDriveFileIds.values()).filter(Boolean),
     telegramFileIds: telegramFileId ? [telegramFileId] : Array.from(stage.telegramFileIds.values()).filter(Boolean),
+    telecloudObjectKey: stage.telecloudObjectKey ?? null,
   }, tgCfg);
   stage.backupStatus = backupStatus;
 
@@ -4445,11 +5295,11 @@ app.post('/api/files/relay', requireAuth, asyncHandler(async (req: AuthedRequest
 }));
 
 app.post('/api/files/upload-telegram-part', requireAuth, uploadMiddleware.single('file'), asyncHandler(async (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && (body.forMessage || req.query.forMessage === '1'))) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  const body = req.body || {};
   const file = req.file;
   const uploadId = String(body.uploadId || '').trim();
   const partIndex = Number(body.partIndex);
@@ -4821,11 +5671,11 @@ app.post('/api/files/prepare-telegram-parts', requireAuth, asyncHandler(async (r
 }));
 
 app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file'), (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && (body.forMessage || req.query.forMessage === '1'))) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  const body = req.body || {};
   const file = req.file;
   const uploadId = String(body.uploadId || '').trim();
   const chunkIndex = Number(body.chunkIndex);
@@ -4897,7 +5747,7 @@ app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file')
 });
 
 app.post('/api/files/finalize', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && (req.body?.forMessage || req.query.forMessage === '1'))) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
@@ -4995,11 +5845,11 @@ app.post('/api/files/finalize', requireAuth, asyncHandler(async (req: AuthedRequ
 }));
 
 app.post('/api/files/upload', requireAuth, uploadMiddleware.single('file'), asyncHandler(async (req: AuthedRequest, res) => {
-  if (!UPLOADER_ROLES.includes(req.actor.role)) {
+  const body = req.body || {};
+  if (!UPLOADER_ROLES.includes(req.actor.role) && !(req.actor.status === 'ACTIVE' && (body.forMessage || req.query.forMessage === '1'))) {
     res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
     return;
   }
-  const body = req.body || {};
   let buffer: Buffer | null = req.file?.buffer || null;
   if (!buffer && typeof body.base64 === 'string') {
     buffer = Buffer.from(body.base64, 'base64');
@@ -5762,6 +6612,10 @@ app.post('/api/resources', requireAuth, (req: AuthedRequest, res) => {
     telegramFileIds: stored.telegramFileIds,
     telegramMessageId: stored.telegramMessageId ?? null,
     telegramBackedUpAt: stored.telegramBackedUpAt ?? null,
+    telecloudBucket: stored.telecloudBucket ?? null,
+    telecloudObjectKey: stored.telecloudObjectKey ?? null,
+    telecloudEtag: stored.telecloudEtag ?? null,
+    telecloudSizeBytes: stored.telecloudSizeBytes ?? null,
     backupStatus: stored.backupStatus || computeBackupStatus(stored, getTelegramConfig()),
     telegramParts: stored.telegramParts,
     targetGrade: grade,
@@ -6075,6 +6929,10 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
   let telegramFileIds: Array<string | null> = [];
   let telegramMessageId: number | null = null;
   let telegramBackedUpAt: string | null = null;
+  let telecloudBucket: string | null = null;
+  let telecloudObjectKey: string | null = null;
+  let telecloudEtag: string | null = null;
+  let telecloudSizeBytes: number | null = null;
   let backupStatus: string = 'pending';
   if (body.uploadId) {
     const stored = finalizeToStoredFile(String(body.uploadId).trim(), actor.id);
@@ -6090,6 +6948,10 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     telegramFileIds = stored.telegramFileIds;
     telegramMessageId = stored.telegramMessageId ?? null;
     telegramBackedUpAt = stored.telegramBackedUpAt ?? null;
+    telecloudBucket = stored.telecloudBucket ?? null;
+    telecloudObjectKey = stored.telecloudObjectKey ?? null;
+    telecloudEtag = stored.telecloudEtag ?? null;
+    telecloudSizeBytes = stored.telecloudSizeBytes ?? null;
     backupStatus = stored.backupStatus || computeBackupStatus(stored, getTelegramConfig());
   }
 
@@ -6109,6 +6971,10 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     telegramFileIds,
     telegramMessageId,
     telegramBackedUpAt,
+    telecloudBucket,
+    telecloudObjectKey,
+    telecloudEtag,
+    telecloudSizeBytes,
     backupStatus,
     expiresAt: storageKey ? Date.now() + FILE_TTL_MS : null,
     status: 'pending',
@@ -6308,6 +7174,10 @@ app.post('/api/dept-materials', requireAuth, (req: AuthedRequest, res) => {
     telegramFileIds: stored.telegramFileIds,
     telegramMessageId: stored.telegramMessageId ?? null,
     telegramBackedUpAt: stored.telegramBackedUpAt ?? null,
+    telecloudBucket: stored.telecloudBucket ?? null,
+    telecloudObjectKey: stored.telecloudObjectKey ?? null,
+    telecloudEtag: stored.telecloudEtag ?? null,
+    telecloudSizeBytes: stored.telecloudSizeBytes ?? null,
     backupStatus: stored.backupStatus || computeBackupStatus(stored, getTelegramConfig()),
     telegramParts: stored.telegramParts,
     uploadedBy: actor.id,
@@ -6341,6 +7211,7 @@ function handleDeleteMaterial(req: AuthedRequest, res: Response) {
     }
   }
   if (Array.isArray(m.googleDriveFileIds)) void trashGoogleDriveFiles(m.googleDriveFileIds);
+  if (m.telecloudObjectKey) void deleteTeleCloudObjectServer(m);
   if (m.storageKey) store.storedFiles.delete(m.storageKey);
   store.materials.delete(id);
   res.json({ ok: true });
@@ -6349,66 +7220,345 @@ function handleDeleteMaterial(req: AuthedRequest, res: Response) {
 app.delete('/api/dept-materials/:id', requireAuth, handleDeleteMaterial);
 app.delete('/api/departments/materials/:id', requireAuth, handleDeleteMaterial);
 
-// Targeted messages
-app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
-  const actor = req.actor;
-  let rows = Array.from(store.messages.values())
-    .map((m) => {
-      const u = store.users.get(m.senderId);
-      return { ...m, senderName: u?.fullName || '', senderRole: u?.role || '', senderDepartment: u?.department || null };
-    })
-    .sort(sortNewest);
+// Unified Named-Recipient Messaging & Orders
+function canMessageTargetServer(actor: any, recipientRows: any[], settings: any, msgKind = 'MESSAGE', targetMode = 'DIRECT_USERS') {
+  if (!actor || actor.status === 'PENDING' || actor.status === 'DISABLED') {
+    return { ok: false, status: 403, error: 'ንቁ (ACTIVE) መለያ ያላቸው ተጠቃሚዎች ብቻ መልእክት መላክ ይችላሉ።' };
+  }
+  if (msgKind === 'ORDER' && settings?.restrict_order_to_leadership) {
+    if (!['head', 'deputy', 'secretary', 'dept_head'].includes(actor.role)) {
+      return { ok: false, status: 403, error: 'ትእዛዝ (ORDER) መላክ የተፈቀደው ለአመራሮችና ለክፍል ሀላፊዎች ብቻ ነው።' };
+    }
+  }
+  if (actor.role === 'student') {
+    if (targetMode !== 'DIRECT_USERS') {
+      return { ok: false, status: 403, error: 'ተማሪዎች ለቡድን ወይም ለሁሉም መልእክት መላክ አይችሉም።' };
+    }
+    for (const r of recipientRows) {
+      if (!r || r.status === 'PENDING' || r.status === 'DISABLED') {
+        return { ok: false, status: 403, error: 'ንቁ (ACTIVE) ያልሆነ ተቀባይ መምረጥ አይቻልም።' };
+      }
+      if (r.role === 'student') {
+        return { ok: false, status: 403, error: 'ተማሪ ለተማሪ መልእክት መላክ በጥብቅ የተከለከለ ነው (403 Forbidden)።' };
+      }
+      if (r.role === 'head' && !settings?.student_can_message_head) {
+        return { ok: false, status: 403, error: 'ተማሪዎች ለዋና ሀላፊ መልእክት መላክ አሁን በSystem Settings ተዘግቷል።' };
+      }
+      if (['deputy', 'secretary', 'dept_member', 'accountant'].includes(r.role) && !settings?.student_can_message_members) {
+        return { ok: false, status: 403, error: 'ተማሪዎች ለመምህራን እና ለየትኛውም የስራ ክፍል ሀላፊ ብቻ መላክ ይችላሉ።' };
+      }
+    }
+    return { ok: true };
+  }
+  if (['dept_member', 'accountant'].includes(actor.role) && !['DIRECT_USERS', 'DEPARTMENT'].includes(targetMode)) {
+    return { ok: false, status: 403, error: 'በስም ተቀባይ መርጠው ብቻ መላክ ይችላሉ።' };
+  }
+  if (actor.role === 'teacher' && !['DIRECT_USERS', 'GRADE', 'DIVISION'].includes(targetMode)) {
+    return { ok: false, status: 403, error: 'ለተመረጡ ሰዎች ወይም ለክፍል ብቻ መላክ ይችላሉ።' };
+  }
+  if (actor.role === 'dept_head' && !['DIRECT_USERS', 'DEPARTMENT', 'GRADE', 'DIVISION'].includes(targetMode)) {
+    return { ok: false, status: 403, error: 'ይህን የቡድን መላኪያ ዘዴ ለመጠቀም ፈቃድ የለዎትም።' };
+  }
+  return { ok: true };
+}
 
-  const can = ADMIN_STAFF_ROLES.includes(actor.role) || (['dept_head', 'dept_member'].includes(actor.role) && actor.department === 'member_admin');
-  if (!can) {
-    rows = rows.filter((m) => {
-      if (m.targetType === 'all') return true;
-      if (actor.role === 'student' && actor.assignedGrade) {
-        if (m.targetType === 'grade' && Number(m.targetValue) === actor.assignedGrade) return true;
-        if (m.targetType === 'division' && m.targetValue === division(actor.assignedGrade)) return true;
-      }
-      if (actor.role === 'teacher') {
-        if (m.targetType === 'teachers') return true;
-        if (actor.assignedGrade && m.targetType === 'grade' && Number(m.targetValue) === actor.assignedGrade) return true;
-        if (actor.assignedGrade && m.targetType === 'division' && m.targetValue === division(actor.assignedGrade)) return true;
-      }
-      if (['dept_head', 'dept_member'].includes(actor.role) && actor.department && m.targetType === 'department' && m.targetValue === actor.department) {
-        return true;
-      }
-      return false;
+function serializeAttachmentSummaryServer(msgId: string, att: any) {
+  if (!att || !att.fileName) return null;
+  return {
+    fileName: att.fileName,
+    resourceType: att.resourceType || 'doc',
+    downloadUrl: `/api/files/download?kind=message&id=${encodeURIComponent(msgId)}`,
+    previewUrl: `/api/files/preview?kind=message&id=${encodeURIComponent(msgId)}`,
+    backupStatus: att.backupStatus || computeBackupStatus(att, getTelegramConfig()),
+    driveBackedUp: Boolean(Array.isArray(att.googleDriveFileIds) && att.googleDriveFileIds.some(Boolean)),
+    telegramBackedUp: Boolean((Array.isArray(att.telegramFileIds) && att.telegramFileIds.some(Boolean)) || (Array.isArray(att.telegramParts) && att.telegramParts.some((p: any) => Boolean(p?.telegramFileId)))),
+    telecloudBackedUp: Boolean(att.telecloudObjectKey),
+  };
+}
+
+app.get('/api/messaging/recipients', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  if (actor.status === 'PENDING') {
+    res.status(403).json({ error: 'መለያዎ ገና አልጸደቀም።' });
+    return;
+  }
+  const settings = store.systemSettings;
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const activeUsers = Array.from(store.users.values()).filter((u) => u && u.status !== 'PENDING' && u.status !== 'DISABLED' && String(u.id) !== String(actor.id));
+  const slim = (u: any) => ({ id: String(u.id), fullName: String(u.fullName || ''), role: u.role, department: u.department || null, assignedGrade: u.assignedGrade ?? null });
+
+  if (actor.role === 'student') {
+    const allowedRoles = new Set(['teacher', 'dept_head']);
+    if (settings.student_can_message_head) allowedRoles.add('head');
+    if (settings.student_can_message_members) {
+      allowedRoles.add('dept_member');
+      allowedRoles.add('accountant');
+      allowedRoles.add('deputy');
+      allowedRoles.add('secretary');
+    }
+    let list = activeUsers.filter((u) => allowedRoles.has(u.role)).map(slim);
+    if (q) list = list.filter((u) => u.fullName.toLowerCase().includes(q));
+    list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+    res.json({ recipients: list, restrictedToStaff: true, canMessageHead: Boolean(settings.student_can_message_head), canMessageMembers: Boolean(settings.student_can_message_members) });
+    return;
+  }
+
+  let list = activeUsers.map(slim);
+  if (q) list = list.filter((u) => u.fullName.toLowerCase().includes(q));
+  list.sort((a, b) => a.fullName.localeCompare(b.fullName));
+  res.json({ recipients: list, restrictedToStaff: false });
+});
+
+function buildServerInboxResponse(actor: any, kindFilter = '') {
+  const items: any[] = [];
+  for (const m of store.directMessages.values()) {
+    if (kindFilter && kindFilter !== 'ALL' && m.msgKind !== kindFilter) continue;
+    const rec = (m.recipients || []).find((r: any) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
+    if (!rec) continue;
+    const sender = store.users.get(Number(m.senderId));
+    items.push({
+      id: m.id,
+      shardId: m.shardId || 'org01_s1',
+      msgKind: m.msgKind,
+      targetMode: m.targetMode,
+      targetValue: m.targetValue,
+      senderId: String(m.senderId),
+      senderName: sender?.fullName || m.senderName || '',
+      senderRole: sender?.role || m.senderRole || '',
+      senderDepartment: sender?.department || null,
+      title: m.title,
+      body: m.body,
+      attachmentMaterialId: m.attachmentMaterialId ?? null,
+      attachment: serializeAttachmentSummaryServer(m.id, m.attachment),
+      deliveryStatus: rec.deliveryStatus || 'UNREAD',
+      readAt: rec.readAt || null,
+      acknowledgedAt: rec.acknowledgedAt || null,
+      createdAt: m.createdAt,
     });
   }
-  res.json({ messages: rows });
+  items.sort(sortNewest);
+  return { messages: items, unreadCount: items.filter((x) => x.deliveryStatus === 'UNREAD').length, total: items.length };
+}
+
+app.get('/api/messages/inbox', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.status === 'PENDING') { res.status(403).json({ error: 'መለያዎ ገና አልጸደቀም።' }); return; }
+  const kindFilter = String(req.query.kind || '').toUpperCase();
+  res.json(buildServerInboxResponse(req.actor, kindFilter));
+});
+
+app.get('/api/messages/sent', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.status === 'PENDING') { res.status(403).json({ error: 'መለያዎ ገና አልጸደቀም።' }); return; }
+  const sent: any[] = [];
+  for (const m of store.directMessages.values()) {
+    if (m.senderDeletedAt || String(m.senderId) !== String(req.actor.id)) continue;
+    const recipients = (m.recipients || []).map((r: any) => ({
+      recipientId: String(r.recipientId),
+      recipientName: store.users.get(Number(r.recipientId))?.fullName || r.recipientName || '',
+      recipientRoleSnapshot: r.recipientRoleSnapshot || '',
+      deliveryStatus: r.deliveryStatus || 'UNREAD',
+      readAt: r.readAt || null,
+      acknowledgedAt: r.acknowledgedAt || null,
+    }));
+    sent.push({
+      id: m.id,
+      shardId: m.shardId || 'org01_s1',
+      msgKind: m.msgKind,
+      targetMode: m.targetMode,
+      targetValue: m.targetValue,
+      senderId: String(m.senderId),
+      senderName: req.actor.fullName,
+      senderRole: req.actor.role,
+      senderDepartment: req.actor.department || null,
+      title: m.title,
+      body: m.body,
+      attachmentMaterialId: m.attachmentMaterialId ?? null,
+      attachment: serializeAttachmentSummaryServer(m.id, m.attachment),
+      createdAt: m.createdAt,
+      recipients,
+      recipientCount: recipients.length,
+      readCount: recipients.filter((x: any) => x.deliveryStatus === 'READ' || x.deliveryStatus === 'ACKNOWLEDGED').length,
+      acknowledgedCount: recipients.filter((x: any) => x.deliveryStatus === 'ACKNOWLEDGED').length,
+    });
+  }
+  sent.sort(sortNewest);
+  res.json({ messages: sent, total: sent.length });
+});
+
+app.get('/api/messages', requireAuth, (req: AuthedRequest, res) => {
+  if (req.actor.status === 'PENDING') { res.status(403).json({ error: 'መለያዎ ገና አልጸደቀም።' }); return; }
+  res.json(buildServerInboxResponse(req.actor));
 });
 
 app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
   const actor = req.actor;
+  if (actor.status === 'PENDING' || actor.status === 'DISABLED') {
+    res.status(403).json({ error: 'ንቁ (ACTIVE) መለያ ያላቸው ተጠቃሚዎች ብቻ መልእክት መላክ ይችላሉ።' });
+    return;
+  }
+  const settings = store.systemSettings;
+  const rateLimit = Math.max(1, Math.min(120, Number(settings.message_rate_limit_per_min || 20)));
+  const curMinute = Math.floor(Date.now() / 60000);
+  const rl = store.msgRateLimits.get(actor.id);
+  if (rl && rl.minute === curMinute && rl.count >= rateLimit) {
+    res.status(429).json({ error: 'በደቂቃ ከተፈቀደው የመልእክት መላኪያ ገደብ በላይ ደርሰዋል።' });
+    return;
+  }
   const body = req.body || {};
-  const can = ADMIN_STAFF_ROLES.includes(actor.role) || (['dept_head', 'dept_member'].includes(actor.role) && actor.department === 'member_admin');
-  if (!can) {
-    res.status(403).json({
-      error: 'መልእክት ለሁሉም ክፍላት ማስተላለፍ የሚችሉት የሰንበት ትምህርት ቤት ሀላፊ፣ የአባላት አስተዳደር ሀላፊ እና የአባላት አስተዳደር ክፍል አባላት ብቻ ናቸው።',
-    });
+  const msgKind = String(body.msgKind || 'MESSAGE').toUpperCase() === 'ORDER' ? 'ORDER' : 'MESSAGE';
+  let targetMode = String(body.targetMode || '').toUpperCase();
+  let targetValue: string | null = body.targetValue != null ? String(body.targetValue).trim() : null;
+  if (!targetMode && body.targetType) {
+    const legacyMap: Record<string, string> = { all: 'ALL', division: 'DIVISION', grade: 'GRADE', department: 'DEPARTMENT', teachers: 'TEACHERS', direct: 'DIRECT_USERS' };
+    targetMode = legacyMap[String(body.targetType).toLowerCase()] || 'DIRECT_USERS';
+  }
+  if (!['DIRECT_USERS', 'ALL', 'DIVISION', 'GRADE', 'DEPARTMENT', 'TEACHERS'].includes(targetMode)) {
+    targetMode = Array.isArray(body.recipientIds) && body.recipientIds.length > 0 ? 'DIRECT_USERS' : 'ALL';
+  }
+  const title = String(body.title || '').trim();
+  const msgBody = String(body.body || '').trim();
+  if (!title || !msgBody) {
+    res.status(400).json({ error: 'እባክዎ የመልእክቱን ርዕስ እና ዝርዝር ይዘት ያስገቡ።' });
     return;
   }
-  if (!body.targetType || !body.targetValue || !body.title || !body.body) {
-    res.status(400).json({ error: 'እባክዎ ተቀባይ ክፍል፣ ርዕስ እና መልእክት ያስገቡ።' });
-    return;
+  const allUsers = Array.from(store.users.values());
+  const activeUsers = allUsers.filter((u) => u && u.status !== 'PENDING' && u.status !== 'DISABLED');
+  let resolvedRecipients: any[] = [];
+  if (targetMode === 'DIRECT_USERS') {
+    const ids = [...new Set((Array.isArray(body.recipientIds) ? body.recipientIds : []).map((x: any) => String(x).trim()).filter(Boolean))];
+    if (!ids.length) { res.status(400).json({ error: 'እባክዎ ቢያንስ አንድ ተቀባይ ይምረጡ።' }); return; }
+    for (const rid of ids) {
+      if (rid === String(actor.id)) continue;
+      const u = allUsers.find((x) => String(x.id) === rid);
+      if (!u) { res.status(404).json({ error: 'ከተመረጡት ተቀባዮች መካከል ያልተገኘ ተጠቃሚ አለ።' }); return; }
+      if (u.status === 'PENDING' || u.status === 'DISABLED') { res.status(403).json({ error: 'ንቁ (ACTIVE) ያልሆነ ተቀባይ መምረጥ አይቻልም።' }); return; }
+      resolvedRecipients.push(u);
+    }
+    if (!resolvedRecipients.length) { res.status(400).json({ error: 'እባክዎ ቢያንስ አንድ ሌላ ተቀባይ ይምረጡ።' }); return; }
+    targetValue = resolvedRecipients.map((u) => u.fullName).slice(0, 3).join('፣ ') + (resolvedRecipients.length > 3 ? ` (+${resolvedRecipients.length - 3})` : '');
+  } else if (targetMode === 'ALL') {
+    resolvedRecipients = activeUsers.filter((u) => String(u.id) !== String(actor.id));
+    targetValue = targetValue || 'all';
+  } else if (targetMode === 'TEACHERS') {
+    resolvedRecipients = activeUsers.filter((u) => u.role === 'teacher' && String(u.id) !== String(actor.id));
+    targetValue = targetValue || 'teachers';
+  } else if (targetMode === 'DIVISION') {
+    resolvedRecipients = activeUsers.filter((u) => u.assignedGrade && division(u.assignedGrade) === targetValue && String(u.id) !== String(actor.id));
+  } else if (targetMode === 'GRADE') {
+    resolvedRecipients = activeUsers.filter((u) => Number(u.assignedGrade) === Number(targetValue) && String(u.id) !== String(actor.id));
+  } else if (targetMode === 'DEPARTMENT') {
+    resolvedRecipients = activeUsers.filter((u) => u.department === targetValue && String(u.id) !== String(actor.id));
   }
-  const id = nextId('messages');
-  const m = {
-    id,
-    senderId: actor.id,
-    targetType: String(body.targetType),
-    targetValue: String(body.targetValue),
-    title: String(body.title).trim(),
-    body: String(body.body).trim(),
-    createdAt: now(),
+  const rbac = canMessageTargetServer(actor, resolvedRecipients, settings, msgKind, targetMode);
+  if (!rbac.ok) { res.status(rbac.status || 403).json({ error: rbac.error }); return; }
+
+  let attachmentMaterialId = body.attachmentMaterialId ? Number(body.attachmentMaterialId) : null;
+  let attachment: any = null;
+  if (body.uploadId) {
+    const stored = finalizeToStoredFile(String(body.uploadId).trim(), actor.id);
+    if (stored) {
+      attachment = {
+        fileName: stored.fileName,
+        resourceType: resourceType(stored.fileName, stored.mimeType) || 'doc',
+        storageKey: stored.fileKey,
+        googleDriveFileIds: stored.googleDriveFileIds,
+        telegramFileIds: stored.telegramFileIds,
+        telegramParts: stored.telegramParts,
+        telecloudBucket: stored.telecloudBucket,
+        telecloudObjectKey: stored.telecloudObjectKey,
+        telecloudEtag: stored.telecloudEtag,
+        telecloudSizeBytes: stored.telecloudSizeBytes,
+        backupStatus: stored.backupStatus,
+      };
+    }
+  } else if (attachmentMaterialId) {
+    const mat = store.materials.get(attachmentMaterialId) || store.resources.get(attachmentMaterialId);
+    if (mat) attachment = mat;
+  }
+
+  const messageId = 'msg_' + crypto.randomUUID().replace(/-/g, '').slice(0, 18);
+  const createdAt = now();
+  const msgObj = {
+    id: messageId,
+    shardId: 'org01_s1',
+    msgKind,
+    targetMode,
+    targetValue,
+    senderId: String(actor.id),
+    senderName: actor.fullName,
+    senderRole: actor.role,
+    title,
+    body: msgBody,
+    attachmentMaterialId,
+    attachment,
+    senderDeletedAt: null as string | null,
+    createdAt,
+    recipients: resolvedRecipients.map((r) => ({
+      recipientId: String(r.id),
+      recipientName: r.fullName,
+      recipientRoleSnapshot: r.role,
+      deliveryStatus: 'UNREAD',
+      readAt: null as string | null,
+      acknowledgedAt: null as string | null,
+      recipientDeletedAt: null as string | null,
+    })),
   };
-  store.messages.set(id, m);
+  store.directMessages.set(messageId, msgObj);
+  store.msgRateLimits.set(actor.id, { minute: curMinute, count: (rl && rl.minute === curMinute ? rl.count : 0) + 1 });
+  if (msgKind === 'ORDER') {
+    recordAuditLog(actor, 'ORDER_SEND', 'message', messageId, `${title} -> ${resolvedRecipients.length} recipients`);
+  }
   res.status(201).json({
-    message: { ...m, senderName: actor.fullName, senderRole: actor.role, senderDepartment: actor.department || null },
+    message: {
+      id: messageId,
+      shardId: 'org01_s1',
+      msgKind,
+      targetMode,
+      targetValue,
+      senderId: String(actor.id),
+      senderName: actor.fullName,
+      senderRole: actor.role,
+      senderDepartment: actor.department || null,
+      title,
+      body: msgBody,
+      attachmentMaterialId,
+      attachment: serializeAttachmentSummaryServer(messageId, attachment),
+      recipientCount: resolvedRecipients.length,
+      createdAt,
+    },
   });
+});
+
+app.patch('/api/messages/:id/ack', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const msgId = String(req.params.id || '');
+  const m = store.directMessages.get(msgId);
+  if (!m) { res.status(404).json({ error: 'መልእክቱ አልተገኘም።' }); return; }
+  const rec = (m.recipients || []).find((r: any) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
+  if (!rec) { res.status(403).json({ error: 'የዚህ መልእክት ተቀባይ ስላልሆኑ ሁኔታውን መቀየር አይችሉም።' }); return; }
+  const action = String(req.body?.action || 'ACKNOWLEDGED').toUpperCase() === 'READ' ? 'READ' : 'ACKNOWLEDGED';
+  const nextStatus = action === 'READ' && rec.deliveryStatus === 'ACKNOWLEDGED' ? 'ACKNOWLEDGED' : action;
+  const ts = now();
+  rec.deliveryStatus = nextStatus;
+  if (!rec.readAt) rec.readAt = ts;
+  if (nextStatus === 'ACKNOWLEDGED' && !rec.acknowledgedAt) rec.acknowledgedAt = ts;
+  if (m.msgKind === 'ORDER' && nextStatus === 'ACKNOWLEDGED') {
+    recordAuditLog(actor, 'ORDER_ACKNOWLEDGE', 'message', msgId, `Acknowledged order: ${m.title}`);
+  }
+  res.json({ ok: true, messageId: msgId, deliveryStatus: nextStatus });
+});
+
+app.delete('/api/messages/:id', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const msgId = String(req.params.id || '');
+  const m = store.directMessages.get(msgId);
+  if (!m) { res.status(404).json({ error: 'መልእክቱ አልተገኘም።' }); return; }
+  const ts = now();
+  let updated = false;
+  if (String(m.senderId) === String(actor.id)) { m.senderDeletedAt = m.senderDeletedAt || ts; updated = true; }
+  const rec = (m.recipients || []).find((r: any) => String(r.recipientId) === String(actor.id));
+  if (rec) { rec.recipientDeletedAt = rec.recipientDeletedAt || ts; updated = true; }
+  if (!updated) { res.status(403).json({ error: 'መልእክቱን ለማጥፋት ፈቃድ የለዎትም።' }); return; }
+  res.json({ ok: true, softDeleted: true });
 });
 
 // Finance Double-Entry & Immutable Ledger

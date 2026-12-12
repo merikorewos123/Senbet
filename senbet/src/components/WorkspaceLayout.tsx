@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { apiFetch } from '../utils/api';
+import { apiFetch, fetchMessageInbox } from '../utils/api';
 import {
   formatEthiopianDate,
   getDepartmentLabel,
@@ -67,7 +67,7 @@ function getNavItems(user: UserRecord): NavItem[] {
       { id: 'exams', label: 'ውጤትና አቴንዳንስ', shortLabel: 'ውጤት', group: 'main', icon: ClipboardCheck },
       { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: BookOpen },
       { id: 'departments', label: 'የስራ ክፍሎች (ሪፖርት/ትዕዛዝ)', shortLabel: 'ክፍሎች', group: 'workspace', icon: Briefcase },
-      { id: 'messages', label: 'የክፍላት መልእክቶች', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
       { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User }
     );
     return items;
@@ -76,6 +76,7 @@ function getNavItems(user: UserRecord): NavItem[] {
   if (user.role === 'accountant') {
     return [
       { id: 'finance', label: 'ሂሳብ (የገቢና ወጪ አስተዳደር)', shortLabel: 'ሂሳብ', group: 'main', icon: Banknote },
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
       { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User },
     ];
   }
@@ -85,7 +86,7 @@ function getNavItems(user: UserRecord): NavItem[] {
       { id: 'exams', label: 'ውጤትና አቴንዳንስ', shortLabel: 'ውጤት', group: 'main', icon: ClipboardCheck },
       { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: BookOpen },
       { id: 'accounts', label: 'የክፍሌ ተማሪዎች', shortLabel: 'ተማሪዎች', group: 'main', icon: Users },
-      { id: 'messages', label: 'መልእክቶች', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
       { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User },
     ];
   }
@@ -94,7 +95,7 @@ function getNavItems(user: UserRecord): NavItem[] {
     return [
       { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: BookOpen },
       { id: 'exams', label: 'ውጤቴ እና አቴንዳንስ', shortLabel: 'ውጤት', group: 'main', icon: ClipboardCheck },
-      { id: 'messages', label: 'መልእክቶች', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
       { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User },
     ];
   }
@@ -109,7 +110,7 @@ function getNavItems(user: UserRecord): NavItem[] {
         group: 'main',
         icon: Users,
       },
-      { id: 'messages', label: 'መልእክቶች', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
     ];
     if (user.department === 'education') {
       items.push({ id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'workspace', icon: BookOpen });
@@ -121,7 +122,7 @@ function getNavItems(user: UserRecord): NavItem[] {
   // dept_member
   return [
     { id: 'departments', label: 'ትዕዛዞችና ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: Briefcase },
-    { id: 'messages', label: 'መልእክቶች', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+    { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
     { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User },
   ];
 }
@@ -149,12 +150,33 @@ export function WorkspaceLayout({
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [hoveredRailId, setHoveredRailId] = useState<WorkspaceTabId | null>(null);
   const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
+  const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
 
   useEffect(() => {
     if (!navItems.some((i) => i.id === activeTab)) {
       setActiveTab(navItems[0].id);
     }
   }, [currentUser.role, activeTab, navItems]);
+
+  useEffect(() => {
+    let active = true;
+    async function loadUnread() {
+      if (currentUser.status === 'PENDING' || !navItems.some((n) => n.id === 'messages')) return;
+      try {
+        const res = await fetchMessageInbox({ limit: 1, peek: true });
+        if (active) setUnreadMessagesCount(Number(res.unreadCount || 0));
+      } catch {
+        // Ignore silent badge refresh failures
+      }
+    }
+    loadUnread();
+    const onMsgUpdated = () => loadUnread();
+    window.addEventListener('senbet:messages-updated', onMsgUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('senbet:messages-updated', onMsgUpdated);
+    };
+  }, [currentUser.id, currentUser.role, currentUser.status]);
 
   useEffect(() => {
     let active = true;
@@ -507,13 +529,18 @@ export function WorkspaceLayout({
                 whileHover={shouldReduceMotion ? undefined : { scale: 1.06 }}
                 whileTap={shouldReduceMotion ? undefined : { scale: 0.94 }}
                 onClick={() => setActiveTab('messages')}
-                title="መልእክቶች"
-                aria-label="መልእክቶች"
-                className={`glass-dock inline-flex h-10 w-10 items-center justify-center rounded-full transition-colors ${
+                title="መልእክት እና ትእዛዝ"
+                aria-label="መልእክት እና ትእዛዝ"
+                className={`glass-dock relative inline-flex h-10 w-10 items-center justify-center rounded-full transition-colors ${
                   activeTab === 'messages' ? 'bg-white text-zinc-950' : 'text-white hover:bg-white/20'
                 }`}
               >
                 <MessageSquare className="h-4 w-4" />
+                {unreadMessagesCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-400 px-1 font-mono text-[10px] font-bold text-zinc-950 shadow">
+                    {unreadMessagesCount > 99 ? '99+' : unreadMessagesCount}
+                  </span>
+                )}
               </motion.button>
             )}
 
@@ -666,7 +693,9 @@ export function WorkspaceLayout({
                   />
                 )}
                 {activeTab === 'departments' && <DepartmentsView currentUser={currentUser} />}
-                {activeTab === 'messages' && <MessagesView currentUser={currentUser} />}
+                {activeTab === 'messages' && (
+                  <MessagesView currentUser={currentUser} systemSettings={systemSettings} />
+                )}
                 {activeTab === 'profile' && (
                   <ProfileView
                     currentUser={currentUser}

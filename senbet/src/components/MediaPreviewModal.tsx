@@ -19,7 +19,7 @@ interface MediaPreviewModalProps {
   fileUrl: string;
   fileName: string;
   entityKind?: FileEntityKind;
-  entityId?: number;
+  entityId?: number | string;
   parts?: MediaPreviewPart[];
   telegramParts?: TelegramPartInfo[];
   onSelectPart?: (partId: number) => void;
@@ -179,6 +179,7 @@ export function MediaPreviewModal({
                 key={previewSrc}
                 src={previewSrc}
                 title={title}
+                sandbox="allow-same-origin"
                 className="h-[60vh] w-full"
               />
             </div>

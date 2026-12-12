@@ -13,7 +13,7 @@ import {
   Video,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
-import { apiFetch, downloadAuthenticatedFile, getEntityDownloadUrl, uploadOriginalAndTelegramSegments, validateUploadFile } from '../../utils/api';
+import { apiFetch, downloadAuthenticatedFile, getEntityDownloadUrl, getUploadConfig, uploadOriginalAndTelegramSegments, validateUploadFile, type UploadServerConfig } from '../../utils/api';
 import {
   DIVISIONS,
   getDivisionLabel,
@@ -81,7 +81,16 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
   const [uploadedBytes, setUploadedBytes] = useState(0);
   const [totalUploadBytes, setTotalUploadBytes] = useState(0);
   const [restoringId, setRestoringId] = useState<number | null>(null);
+  const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
   const [error, setError] = useState('');
+
+  const isTeleCloudActive = Boolean(
+    uploadCfg?.telecloudEnabled &&
+      (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
+        uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
+        !uploadCfg.driveEnabled)
+  );
+  const isTeleCloudOnly = Boolean(uploadCfg?.telecloudEnabled && uploadCfg?.permanentStorageProvider === 'TELECLOUD');
 
   // Preview modal
   const [previewState, setPreviewState] = useState<{
@@ -110,6 +119,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
 
   useEffect(() => {
     loadResources();
+    getUploadConfig().then(setUploadCfg).catch(() => {});
   }, []);
 
   async function handleUpload(e: React.FormEvent) {
@@ -120,7 +130,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
       return;
     }
 
-    const validationError = validateUploadFile(file);
+    const validationError = validateUploadFile(file, { allowLargeTelecloud: isTeleCloudActive });
     if (validationError) {
       setError(validationError);
       return;
@@ -130,7 +140,11 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
     setUploadProgress(0);
     setUploadedBytes(0);
     setTotalUploadBytes(file.size);
-    setUploadStatus('ሙሉ ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...');
+    setUploadStatus(
+      isTeleCloudActive
+        ? 'ሙሉ ፋይሉን በቀጥታ ወደ Ethio telecom TeleCloud በመጫን ላይ...'
+        : 'ሙሉ ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...'
+    );
 
     try {
       const { splitWarning, telegramPartCount: _telegramPartCount, ...uploadedFile } = await uploadOriginalAndTelegramSegments(
@@ -273,10 +287,16 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
           <div className="border-b border-white/15 pb-3">
             <h3 className="text-sm font-bold text-white">አዲስ የትምህርት ግብአት መጫኛ</h3>
             <p className="text-xs text-white/65">
-              PDF፣ Word/Excel/PPT/ምስሎች (እስከ 70 MB) ወይም Audio / Video (እስከ 250 MB) ፋይል ይምረጡ
+              {isTeleCloudActive
+                ? 'PDF፣ Office ሰነዶች፣ ምስሎች፣ Audio ወይም Video (እስከ 2 GB ሙሉ ፋይል በቀጥታ) ይምረጡ'
+                : 'PDF፣ Word/Excel/PPT/ምስሎች (እስከ 70 MB) ወይም Audio / Video (እስከ 250 MB) ፋይል ይምረጡ'}
             </p>
             <p className="mt-1 text-[11px] text-amber-200/80">
-              ዋናው ፋይል በGoogle Drive ቋሚ ይቀመጣል። ከ20 MiB በላይ PDF በገጽ፣ Audio/Video በጊዜ ይከፈላሉ፤ ሌሎች ትልቅ ቅርጸቶች Drive-only ይሆናሉ።
+              {isTeleCloudOnly
+                ? 'ሙሉ ፋይሉ ሳይቆራረጥ በአንድ ላይ በEthio telecom TeleCloud Bucket ውስጥ ቋሚ ይቀመጣል።'
+                : isTeleCloudActive
+                ? 'ሙሉ ፋይሉ በEthio telecom TeleCloud ቋሚ ይቀመጣል፤ ለተጨማሪ ጥበቃ Telegram ድልድይም ይሰራል።'
+                : 'ዋናው ፋይል በGoogle Drive ቋሚ ይቀመጣል። ከ20 MiB በላይ PDF በገጽ፣ Audio/Video በጊዜ ይከፈላሉ፤ ሌሎች ትልቅ ቅርጸቶች Drive-only ይሆናሉ።'}
             </p>
           </div>
 
@@ -304,7 +324,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                 onChange={(e) => {
                   const selected = e.target.files?.[0] || null;
                   setFile(selected);
-                  setError(selected ? validateUploadFile(selected) || '' : '');
+                  setError(selected ? validateUploadFile(selected, { allowLargeTelecloud: isTeleCloudActive }) || '' : '');
                   setUploadProgress(null);
                   setUploadedBytes(0);
                   setTotalUploadBytes(selected?.size || 0);
@@ -510,6 +530,11 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
 
                   {!isReceiver && (
                     <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      {(item.telecloudBackedUp || item.telecloudObjectKey) && (
+                        <span className="rounded-md border border-teal-400/40 bg-teal-500/15 px-2 py-0.5 text-[10px] font-semibold text-teal-200">
+                          TeleCloud ✓
+                        </span>
+                      )}
                       <span
                         className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
                           item.driveBackedUp

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { ROLE_LABELS } from '../utils/school';
 import type { UserRecord } from '../types';
@@ -8,29 +8,68 @@ interface LoginWelcomeOverlayProps {
   onComplete: () => void;
 }
 
-const FADE_OUT_START_MS = 3500;
-const AUTO_DISMISS_MS = 4000;
+const DEFAULT_DURATION_SEC = 10;
+const SAFETY_FALLBACK_MS = 12500;
+const FADE_OUT_MS = 350;
 
 export function LoginWelcomeOverlay({ user, onComplete }: LoginWelcomeOverlayProps) {
   const shouldReduceMotion = useReducedMotion();
   const [isFadingOut, setIsFadingOut] = useState(false);
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false
+  );
+  const [videoDurationSec, setVideoDurationSec] = useState(DEFAULT_DURATION_SEC);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
+  const completedRef = useRef(false);
+  const safetyTimerRef = useRef<number | null>(null);
+  const finishTimerRef = useRef<number | null>(null);
+
+  const triggerDismiss = useCallback(() => {
+    if (completedRef.current) return;
+    completedRef.current = true;
+    if (safetyTimerRef.current !== null) {
+      window.clearTimeout(safetyTimerRef.current);
+      safetyTimerRef.current = null;
+    }
+    setIsFadingOut(true);
+    finishTimerRef.current = window.setTimeout(() => {
+      onCompleteRef.current();
+    }, FADE_OUT_MS);
+  }, []);
 
   useEffect(() => {
-    const fadeTimer = window.setTimeout(() => {
-      setIsFadingOut(true);
-    }, FADE_OUT_START_MS);
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const handleChange = (event: MediaQueryListEvent) => setIsMobileViewport(event.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
 
-    const completeTimer = window.setTimeout(() => {
-      onCompleteRef.current();
-    }, AUTO_DISMISS_MS);
+  useEffect(() => {
+    safetyTimerRef.current = window.setTimeout(() => {
+      triggerDismiss();
+    }, SAFETY_FALLBACK_MS);
+
+    const el = videoRef.current;
+    if (el) {
+      el.play().catch(() => {
+        // Fallback safety timer handles dismissal if autoplay is blocked.
+      });
+    }
 
     return () => {
-      window.clearTimeout(fadeTimer);
-      window.clearTimeout(completeTimer);
+      if (safetyTimerRef.current !== null) window.clearTimeout(safetyTimerRef.current);
+      if (finishTimerRef.current !== null) window.clearTimeout(finishTimerRef.current);
     };
-  }, []);
+  }, [triggerDismiss]);
+
+  const videoSrc = isMobileViewport
+    ? '/assets/login-welcome-portrait.mp4'
+    : '/assets/login-welcome-landscape.mp4';
 
   const roleLabel = ROLE_LABELS[user.role] || user.role;
 
@@ -41,52 +80,50 @@ export function LoginWelcomeOverlay({ user, onComplete }: LoginWelcomeOverlayPro
       aria-label="እንኳን ደህና መጡ"
       initial={{ opacity: shouldReduceMotion ? 1 : 0 }}
       animate={{ opacity: isFadingOut ? 0 : 1 }}
-      transition={{ duration: shouldReduceMotion ? 0.15 : isFadingOut ? 0.5 : 0.45, ease: [0.22, 1, 0.36, 1] }}
-      className="fixed inset-0 z-[100] select-none overflow-hidden bg-gradient-to-b from-amber-950/80 via-slate-950 to-slate-950"
+      transition={{ duration: shouldReduceMotion ? 0.15 : isFadingOut ? 0.35 : 0.4, ease: [0.22, 1, 0.36, 1] }}
+      className="fixed inset-0 z-[100] select-none overflow-hidden bg-slate-950"
     >
-      {/* Full-bleed responsive sacred artwork with slow reverent zoom */}
-      <motion.div
-        initial={shouldReduceMotion ? { scale: 1 } : { scale: 1 }}
-        animate={shouldReduceMotion ? { scale: 1 } : { scale: 1.06 }}
-        transition={{ duration: 4, ease: 'easeOut' }}
-        className="absolute inset-0 will-change-transform"
-      >
-        <picture className="block h-full w-full">
-          <source media="(max-width: 767px)" srcSet="/assets/login-welcome-portrait.gif" />
-          <img
-            src="/assets/login-welcome-landscape.gif"
-            alt="ደብረ ገነት ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ ሰንበት ትምህርት ቤት"
-            className="h-full w-full object-cover object-center"
-            decoding="async"
-          />
-        </picture>
-      </motion.div>
-
-      {/* Warm golden halo / sky-ray pulse overlay */}
-      <motion.div
-        aria-hidden="true"
-        initial={shouldReduceMotion ? { opacity: 0.35 } : { opacity: 0.2, scale: 0.96 }}
-        animate={
-          shouldReduceMotion
-            ? { opacity: 0.35 }
-            : { opacity: [0.22, 0.48, 0.28], scale: [0.97, 1.04, 1] }
-        }
-        transition={shouldReduceMotion ? { duration: 0.2 } : { duration: 3.6, repeat: Infinity, ease: 'easeInOut' }}
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_58%_58%,rgba(251,191,36,0.34)_0%,rgba(245,158,11,0.14)_28%,transparent_62%)]"
-      />
+      {/* Full-bleed responsive welcome video (plays natural duration without looping) */}
+      <div className="absolute inset-0">
+        <video
+          ref={videoRef}
+          key={videoSrc}
+          src={videoSrc}
+          autoPlay
+          muted
+          playsInline
+          preload="auto"
+          aria-label="ደብረ ገነት ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ ሰንበት ትምህርት ቤት"
+          className="h-full w-full object-cover object-center"
+          onLoadedMetadata={(e) => {
+            const dur = e.currentTarget.duration;
+            if (Number.isFinite(dur) && dur > 0) {
+              setVideoDurationSec(dur);
+              if (safetyTimerRef.current !== null) {
+                window.clearTimeout(safetyTimerRef.current);
+              }
+              safetyTimerRef.current = window.setTimeout(() => {
+                triggerDismiss();
+              }, Math.ceil(dur * 1000) + 1500);
+            }
+          }}
+          onEnded={triggerDismiss}
+          onError={triggerDismiss}
+        />
+      </div>
 
       {/* Subtle top vignette for visual framing */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-slate-950/60 to-transparent"
+        className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-slate-950/55 to-transparent"
       />
 
       {/* Bottom measured dark scrim + bilingual greeting, name & role badge */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/95 via-slate-950/75 to-transparent px-6 pb-8 pt-24 sm:px-10 sm:pb-10">
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/95 via-slate-950/70 to-transparent px-6 pb-8 pt-24 sm:px-10 sm:pb-10">
         <motion.div
           initial={shouldReduceMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 18 }}
           animate={isFadingOut ? { opacity: 0, y: shouldReduceMotion ? 0 : -6 } : { opacity: 1, y: 0 }}
-          transition={{ duration: 0.55, delay: shouldReduceMotion ? 0 : 0.12, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.5, delay: shouldReduceMotion ? 0 : 0.1, ease: [0.22, 1, 0.36, 1] }}
           className="mx-auto flex max-w-2xl flex-col items-center text-center"
         >
           <p className="text-[11px] font-semibold uppercase tracking-[0.26em] text-amber-300/90 sm:text-xs">
@@ -106,12 +143,12 @@ export function LoginWelcomeOverlay({ user, onComplete }: LoginWelcomeOverlayPro
             </span>
           </div>
 
-          {/* Subtle golden 4-second progress accent bar */}
+          {/* Subtle golden progress bar matching the natural video duration */}
           <div className="mt-5 h-0.5 w-40 overflow-hidden rounded-full bg-white/15">
             <motion.div
               initial={{ scaleX: 0 }}
               animate={{ scaleX: 1 }}
-              transition={{ duration: 3.95, ease: 'linear' }}
+              transition={{ duration: videoDurationSec, ease: 'linear' }}
               className="h-full w-full origin-left bg-gradient-to-r from-amber-400 via-amber-200 to-amber-400"
             />
           </div>

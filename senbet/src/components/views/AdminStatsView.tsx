@@ -1,20 +1,26 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   ArrowUpRight,
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
+  Cloud,
   CloudUpload,
+  Copy,
   Database,
   Download,
   FileClock,
+  FileCode2,
   FolderSync,
   HardDrive,
   KeyRound,
   Link2,
   Mail,
   MessageCircle,
+  MessageSquare,
   Pencil,
   Plus,
   Power,
@@ -41,9 +47,15 @@ import {
 } from 'recharts';
 import {
   apiFetch,
+  clearTeleCloudConfig,
   downloadAuthenticatedFile,
+  fetchTeleCloudConfig,
   getSystemSettings,
   invalidateUploadConfigCache,
+  reorderDriveAccounts,
+  reorderTiDbShards,
+  saveTeleCloudConfig,
+  testTeleCloudConnection,
   updateSystemSettings,
 } from '../../utils/api';
 import { formatEthiopianDate } from '../../utils/school';
@@ -57,7 +69,9 @@ import type {
   InfrastructureDriveItem,
   InfrastructureShardItem,
   InfrastructureSnapshot,
+  PermanentStorageProvider,
   SystemSettings,
+  TeleCloudConfig,
   TelegramBridgeConfig,
   UserRecord,
 } from '../../types';
@@ -150,6 +164,69 @@ const SETTING_ITEMS: Array<{
   },
 ];
 
+const MESSAGING_SETTING_ITEMS: Array<{
+  key: keyof Pick<
+    SystemSettings,
+    | 'student_can_message_head'
+    | 'student_can_message_members'
+    | 'restrict_order_to_leadership'
+  >;
+  label: string;
+  desc: string;
+}> = [
+  {
+    key: 'student_can_message_head',
+    label: 'ተማሪ ለዋና ሀላፊ (head) መልእክት መላክ ይችላል',
+    desc: 'ሲበራ ተማሪዎች በስም ለዋና ሀላፊ መልእክት መላክ ይችላሉ (ተማሪ-ለተማሪ ሁልጊዜ የተከለከለ ነው)',
+  },
+  {
+    key: 'student_can_message_members',
+    label: 'ተማሪ ለስራ ክፍል አባላትና ሂሳብ ሹም መልእክት መላክ ይችላል',
+    desc: 'ሲበራ ተማሪዎች ለመምህራንና ክፍል ሀላፊዎች በተጨማሪ ለክፍል አባላትና ሂሳብ ሹም መላክ ይችላሉ',
+  },
+  {
+    key: 'restrict_order_to_leadership',
+    label: 'ትእዛዝ (ORDER) መላክን ለአመራሮች ብቻ ገድብ',
+    desc: 'ሲበራ የORDER አይነት መልእክቶችን መላክ የሚችሉት head፣ deputy እና dept_head ብቻ ናቸው',
+  },
+];
+
+const GAS_SETUP_GUIDE_TEMPLATE = `// SENBET Multi-Drive Google Apps Script (Code.gs) Setup Steps:
+// 1. Go to https://script.google.com on the target Google account & create a New Project.
+// 2. Copy the repository's senbet/Code.gs file into Code.gs and update UPLOAD_FOLDER_ID (optional).
+// 3. In Project Settings -> Script Properties, optionally add:
+//    - GAS_HMAC_SECRET = <strong shared secret matching Per-Drive HMAC/Token above>
+//    - OR GAS_SECRET_TOKEN = <shared static token>
+// 4. Click Deploy -> New deployment -> Web app:
+//    - Execute as: Me
+//    - Who has access: Anyone
+// 5. Copy the resulting Web App URL (https://script.google.com/macros/s/.../exec)
+//    and paste it into the "Google Apps Script Web App URL" field in SENBET.`;
+
+function parseClientMysqlUrl(rawUrl: string): {
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  database?: string;
+} | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const normalized = trimmed.replace(/^mysqls?:\/\//i, 'https://').replace(/^tidb:\/\//i, 'https://');
+    const parsed = new URL(normalized);
+    return {
+      host: parsed.hostname || undefined,
+      port: parsed.port ? Number(parsed.port) : 4000,
+      username: decodeURIComponent(parsed.username || '') || undefined,
+      password: decodeURIComponent(parsed.password || '') || undefined,
+      database: parsed.pathname.replace(/^\/+/, '').split('/')[0] || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
   const gb = bytes / (1024 * 1024 * 1024);
@@ -206,21 +283,49 @@ export function AdminStatsView({
   const [lastSyncResult, setLastSyncResult] = useState<DriveTelegramSyncResult | null>(null);
   const [backupQueue, setBackupQueue] = useState<BackupQueueResponse | null>(null);
 
-  // Dynamic Multi-TiDB (50 Shards / 250 GiB) & Multi-Drive (D1..Dn) Pool State
+  // Messaging rate limit & Permanent Storage Provider state
+  const [msgRateLimitInput, setMsgRateLimitInput] = useState(
+    systemSettings?.message_rate_limit_per_min ?? 20
+  );
+  const [savingRateLimit, setSavingRateLimit] = useState(false);
+  const [savingProvider, setSavingProvider] = useState(false);
+
+  // Ethio telecom TeleCloud Object Storage (S3) Config & Test State
+  const [tcConfig, setTcConfig] = useState<TeleCloudConfig | null>(null);
+  const [tcEnabled, setTcEnabled] = useState(false);
+  const [tcEndpointUrl, setTcEndpointUrl] = useState('https://obs.ethiotelecom.et');
+  const [tcRegion, setTcRegion] = useState('af-east-1');
+  const [tcBucketName, setTcBucketName] = useState('');
+  const [tcAccessKeyId, setTcAccessKeyId] = useState('');
+  const [tcSecretAccessKey, setTcSecretAccessKey] = useState('');
+  const [tcKeyPrefix, setTcKeyPrefix] = useState('senbet/');
+  const [savingTcConfig, setSavingTcConfig] = useState(false);
+  const [testingTc, setTestingTc] = useState(false);
+  const [tcTestResult, setTcTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  // Dynamic Unlimited Multi-TiDB & Multi-Drive (D1..Dn) Pool State
   const [infra, setInfra] = useState<InfrastructureSnapshot | null>(null);
   const [showShardForm, setShowShardForm] = useState(false);
   const [editingShardId, setEditingShardId] = useState<string | null>(null);
+  const [shardIdInput, setShardIdInput] = useState('org01_s1');
+  const [shardIndexInput, setShardIndexInput] = useState(1);
+  const [shardLabelInput, setShardLabelInput] = useState('');
+  const [shardOrgEmailInput, setShardOrgEmailInput] = useState('');
+  const [shardConnectionUrlInput, setShardConnectionUrlInput] = useState('');
   const [shardOrgIndex, setShardOrgIndex] = useState(1);
   const [shardStarterIndex, setShardStarterIndex] = useState(1);
   const [shardHost, setShardHost] = useState('');
+  const [shardPortInput, setShardPortInput] = useState(4000);
   const [shardUsername, setShardUsername] = useState('');
   const [shardPassword, setShardPassword] = useState('');
   const [shardPasswordMask, setShardPasswordMask] = useState('');
   const [shardDatabase, setShardDatabase] = useState('');
+  const [shardMaxGbInput, setShardMaxGbInput] = useState(4.5);
   const [shardEnabled, setShardEnabled] = useState(true);
   const [testingShard, setTestingShard] = useState(false);
   const [savingShard, setSavingShard] = useState(false);
   const [rebalancingShards, setRebalancingShards] = useState(false);
+  const [reorderingShards, setReorderingShards] = useState(false);
   const [shardTestResult, setShardTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -231,7 +336,9 @@ export function AdminStatsView({
   const [showDriveForm, setShowDriveForm] = useState(false);
   const [editingDriveId, setEditingDriveId] = useState<string | null>(null);
   const [driveIdInput, setDriveIdInput] = useState('D1');
+  const [driveAccountIndexInput, setDriveAccountIndexInput] = useState(1);
   const [driveLabelInput, setDriveLabelInput] = useState('');
+  const [driveOwnerEmailInput, setDriveOwnerEmailInput] = useState('');
   const [driveScriptUrlInput, setDriveScriptUrlInput] = useState('');
   const [driveFolderIdInput, setDriveFolderIdInput] = useState('');
   const [driveHmacSecretInput, setDriveHmacSecretInput] = useState('');
@@ -240,6 +347,9 @@ export function AdminStatsView({
   const [testingDrive, setTestingDrive] = useState(false);
   const [savingDrive, setSavingDrive] = useState(false);
   const [probingDrives, setProbingDrives] = useState(false);
+  const [reorderingDrives, setReorderingDrives] = useState(false);
+  const [showGasTemplateModal, setShowGasTemplateModal] = useState(false);
+  const [copiedGasTemplate, setCopiedGasTemplate] = useState(false);
   const [driveTestResult, setDriveTestResult] = useState<{
     ok: boolean;
     message: string;
@@ -251,7 +361,12 @@ export function AdminStatsView({
   const allowUniversalExport = (localSettings || systemSettings)?.universal_exports !== false;
 
   useEffect(() => {
-    if (systemSettings) setLocalSettings(systemSettings);
+    if (systemSettings) {
+      setLocalSettings(systemSettings);
+      if (systemSettings.message_rate_limit_per_min !== undefined) {
+        setMsgRateLimitInput(Number(systemSettings.message_rate_limit_per_min) || 20);
+      }
+    }
   }, [systemSettings]);
 
   function applyBridgeConfigToInputs(cfg: TelegramBridgeConfig) {
@@ -262,6 +377,15 @@ export function AdminStatsView({
     setTgAutoRelay(cfg.telegramBackupEnabled ?? cfg.autoRelayOnDriveUpload !== false);
     setResendFromEmailInput(cfg.resendFromEmail || '');
     setGasOtpUrlInput(cfg.gasOtpUrl || '');
+  }
+
+  function applyTeleCloudConfigToInputs(cfg: TeleCloudConfig) {
+    setTcConfig(cfg);
+    setTcEnabled(Boolean(cfg.enabled));
+    setTcEndpointUrl(cfg.endpointUrl || 'https://obs.ethiotelecom.et');
+    setTcRegion(cfg.region || 'af-east-1');
+    setTcBucketName(cfg.bucketName || '');
+    setTcKeyPrefix(cfg.keyPrefix || 'senbet/');
   }
 
   function applyInfrastructureSnapshot(snap: InfrastructureSnapshot | null) {
@@ -283,14 +407,16 @@ export function AdminStatsView({
 
   async function refreshBackupStatus() {
     if (!isSupremeHead) return;
-    const [queueRes, diagRes, infraRes] = await Promise.all([
+    const [queueRes, diagRes, infraRes, tcRes] = await Promise.all([
       apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
       apiFetch<DiagnosticsReport>('/api/admin/diagnostics').catch(() => null),
       apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
+      fetchTeleCloudConfig().catch(() => null),
     ]);
     if (queueRes) setBackupQueue(queueRes);
     if (diagRes) setDiagnostics(diagRes);
     if (infraRes) applyInfrastructureSnapshot(infraRes);
+    if (tcRes) applyTeleCloudConfigToInputs(tcRes);
   }
 
   async function loadStats() {
@@ -304,17 +430,22 @@ export function AdminStatsView({
       setData(statsRes);
       if (settingsRes) {
         setLocalSettings(settingsRes);
+        if (settingsRes.message_rate_limit_per_min !== undefined) {
+          setMsgRateLimitInput(Number(settingsRes.message_rate_limit_per_min) || 20);
+        }
         onSettingsUpdated?.(settingsRes);
       }
       if (isSupremeHead) {
-        const [diagRes, tgRes, queueRes, infraRes] = await Promise.all([
+        const [diagRes, tgRes, tcRes, queueRes, infraRes] = await Promise.all([
           apiFetch<DiagnosticsReport>('/api/admin/diagnostics').catch(() => null),
           apiFetch<{ config: TelegramBridgeConfig }>('/api/admin/telegram-config').catch(() => null),
+          fetchTeleCloudConfig().catch(() => null),
           apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
           apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
         ]);
         if (diagRes) setDiagnostics(diagRes);
         if (tgRes?.config) applyBridgeConfigToInputs(tgRes.config);
+        if (tcRes) applyTeleCloudConfigToInputs(tcRes);
         if (queueRes) setBackupQueue(queueRes);
         if (infraRes) applyInfrastructureSnapshot(infraRes);
       }
@@ -350,6 +481,141 @@ export function AdminStatsView({
     }
   }
 
+  async function handleSaveMessageRateLimit() {
+    if (!isSupremeHead) return;
+    const val = Math.max(1, Math.min(200, Math.round(Number(msgRateLimitInput) || 20)));
+    setSavingRateLimit(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      const nextSettings = await updateSystemSettings({ message_rate_limit_per_min: val });
+      setLocalSettings(nextSettings);
+      setMsgRateLimitInput(Number(nextSettings.message_rate_limit_per_min ?? val));
+      onSettingsUpdated?.(nextSettings);
+      setStatusMsg(`የመልእክት መላኪያ ገደብ (${val}/ደቂቃ) ተቀምጧል።`);
+    } catch (err: any) {
+      setError(err.message || 'የፍጥነት ገደቡን ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingRateLimit(false);
+    }
+  }
+
+  async function handleSavePermanentProvider(provider: PermanentStorageProvider) {
+    if (!isSupremeHead) return;
+    setSavingProvider(true);
+    setError('');
+    setStatusMsg('');
+    try {
+      const nextSettings = await updateSystemSettings({
+        permanent_storage_provider: provider,
+        ...(provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' ? { telecloud_enabled: true } : {}),
+      });
+      setLocalSettings(nextSettings);
+      onSettingsUpdated?.(nextSettings);
+      invalidateUploadConfigCache();
+      setStatusMsg(
+        provider === 'TELECLOUD'
+          ? 'ቋሚ የፋይል ማከማቻ ወደ Ethio telecom TeleCloud (ሙሉ ፋይል እስከ 2 GiB ያለ መከፋፈል) ተቀይሯል።'
+          : provider === 'BOTH_REDUNDANT'
+          ? 'ቋሚ የፋይል ማከማቻ ወደ Dual Redundant (TeleCloud + Telegram) ተቀይሯል።'
+          : 'ቋሚ የፋይል ማከማቻ ወደ Telegram Vault + Google Drive ተቀይሯል።'
+      );
+    } catch (err: any) {
+      setError(err.message || 'የማከማቻ አቅራቢ ምርጫውን ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingProvider(false);
+    }
+  }
+
+  async function handleTestTeleCloud() {
+    if (!isSupremeHead) return;
+    setTestingTc(true);
+    setTcTestResult(null);
+    setError('');
+    try {
+      const res = await testTeleCloudConnection({
+        endpointUrl: tcEndpointUrl.trim() || undefined,
+        region: tcRegion.trim() || undefined,
+        bucketName: tcBucketName.trim() || undefined,
+        accessKeyId: tcAccessKeyId.trim() || undefined,
+        secretAccessKey: tcSecretAccessKey.trim() || undefined,
+        keyPrefix: tcKeyPrefix.trim() || undefined,
+      });
+      setTcTestResult({
+        ok: Boolean(res.ok),
+        message: res.ok
+          ? `TeleCloud S3 (${res.bucketName}) ግንኙነት ተሳክቷል (${res.latencyMs ?? 0} ms · Put/Head/Delete OK)`
+          : res.error || 'የTeleCloud S3 ግንኙነት ሙከራ አልተሳካም።',
+      });
+    } catch (err: any) {
+      setTcTestResult({
+        ok: false,
+        message: err?.message || 'የTeleCloud S3 ግንኙነት ሙከራ አልተሳካም።',
+      });
+    } finally {
+      setTestingTc(false);
+    }
+  }
+
+  async function handleSaveTeleCloudConfig(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isSupremeHead) return;
+    setSavingTcConfig(true);
+    setError('');
+    setStatusMsg('');
+    setTcTestResult(null);
+    try {
+      const res = await saveTeleCloudConfig({
+        enabled: tcEnabled,
+        endpointUrl: tcEndpointUrl.trim(),
+        region: tcRegion.trim() || 'af-east-1',
+        bucketName: tcBucketName.trim(),
+        accessKeyId: tcAccessKeyId.trim() || undefined,
+        secretAccessKey: tcSecretAccessKey.trim() || undefined,
+        keyPrefix: tcKeyPrefix.trim() || 'senbet/',
+      });
+      applyTeleCloudConfigToInputs(res.config);
+      if (res.settings) {
+        setLocalSettings(res.settings);
+        onSettingsUpdated?.(res.settings);
+      }
+      setTcAccessKeyId('');
+      setTcSecretAccessKey('');
+      await refreshBackupStatus();
+      setStatusMsg(
+        `የEthio telecom TeleCloud ውቅር (${res.config.bucketName}) ተቀምጧል (${res.config.enabled ? 'ENABLED' : 'PAUSED'})።`
+      );
+    } catch (err: any) {
+      setError(err?.message || 'የTeleCloud ውቅር ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingTcConfig(false);
+    }
+  }
+
+  async function handleClearTeleCloudConfig() {
+    if (!isSupremeHead) return;
+    setSavingTcConfig(true);
+    setError('');
+    setStatusMsg('');
+    setTcTestResult(null);
+    try {
+      const res = await clearTeleCloudConfig();
+      applyTeleCloudConfigToInputs(res.config);
+      if (res.settings) {
+        setLocalSettings(res.settings);
+        onSettingsUpdated?.(res.settings);
+      }
+      setTcAccessKeyId('');
+      setTcSecretAccessKey('');
+      await refreshBackupStatus();
+      setStatusMsg('የTeleCloud S3 ውቅር ተሰርዟል።');
+    } catch (err: any) {
+      setError(err?.message || 'የTeleCloud ውቅር ማጥፋት አልተቻለም።');
+    } finally {
+      setSavingTcConfig(false);
+    }
+  }
+
   async function handleRunHealthProbe() {
     if (!isSupremeHead) return;
     setProbing(true);
@@ -368,7 +634,7 @@ export function AdminStatsView({
           checkedAt: res.checkedAt,
         });
       }
-      setStatusMsg('የTiDB Shards፣ Google Drive، Telegram እና Resend የጤና ምርመራ ተጠናቋል።');
+      setStatusMsg('የTiDB Shards፣ Google Drive، Telegram፣ TeleCloud እና Resend የጤና ምርመራ ተጠናቋል።');
     } catch (err: any) {
       setError(err.message || 'የጤና ምርመራው አልተሳካም።');
     } finally {
@@ -376,28 +642,47 @@ export function AdminStatsView({
     }
   }
 
+  function handleShardConnectionUrlChange(val: string) {
+    setShardConnectionUrlInput(val);
+    const parsed = parseClientMysqlUrl(val);
+    if (parsed) {
+      if (parsed.host) setShardHost(parsed.host);
+      if (parsed.port) setShardPortInput(parsed.port);
+      if (parsed.username) setShardUsername(parsed.username);
+      if (parsed.password) setShardPassword(parsed.password);
+      if (parsed.database) setShardDatabase(parsed.database);
+    }
+  }
+
   function openNewShardForm() {
     const existingIds = new Set((infra?.shards || []).map((s) => s.shardId.toLowerCase()));
-    let nextOrg = 1;
-    let nextStarter = 1;
-    outer: for (let o = 1; o <= 10; o++) {
-      for (let st = 1; st <= 5; st++) {
-        const id = `org${String(o).padStart(2, '0')}_s${st}`;
-        if (!existingIds.has(id)) {
-          nextOrg = o;
-          nextStarter = st;
-          break outer;
-        }
+    const maxIndex = (infra?.shards || []).reduce((m, s, idx) => Math.max(m, Number(s.shardIndex || idx + 1)), 0);
+    let nextNum = maxIndex + 1;
+    let suggestedId = `shard_${String(nextNum).padStart(2, '0')}`;
+    if (!existingIds.has('org01_s1')) {
+      suggestedId = 'org01_s1';
+      nextNum = 1;
+    } else {
+      while (existingIds.has(suggestedId)) {
+        nextNum += 1;
+        suggestedId = `shard_${String(nextNum).padStart(2, '0')}`;
       }
     }
     setEditingShardId(null);
-    setShardOrgIndex(nextOrg);
-    setShardStarterIndex(nextStarter);
+    setShardIdInput(suggestedId);
+    setShardIndexInput(nextNum);
+    setShardLabelInput(`TiDB Shard #${nextNum}`);
+    setShardOrgEmailInput('');
+    setShardConnectionUrlInput('');
+    setShardOrgIndex(Math.max(1, Math.ceil(nextNum / 5)));
+    setShardStarterIndex(((nextNum - 1) % 5) + 1);
     setShardHost('');
+    setShardPortInput(4000);
     setShardUsername('');
     setShardPassword('');
     setShardPasswordMask('');
     setShardDatabase('');
+    setShardMaxGbInput(4.5);
     setShardEnabled(true);
     setShardTestResult(null);
     setShowShardForm(true);
@@ -405,13 +690,22 @@ export function AdminStatsView({
 
   function openEditShardForm(shard: InfrastructureShardItem) {
     setEditingShardId(shard.shardId);
-    setShardOrgIndex(shard.orgIndex);
-    setShardStarterIndex(shard.starterIndex);
+    setShardIdInput(shard.shardId);
+    setShardIndexInput(Number(shard.shardIndex || 1));
+    setShardLabelInput(shard.label || shard.shardId);
+    setShardOrgEmailInput(shard.orgEmailOrNote || '');
+    setShardConnectionUrlInput('');
+    setShardOrgIndex(shard.orgIndex || 1);
+    setShardStarterIndex(shard.starterIndex || 1);
     setShardHost(shard.host || '');
+    setShardPortInput(Number(shard.port || 4000));
     setShardUsername(shard.username || '');
     setShardPassword('');
     setShardPasswordMask(shard.passwordMask || '');
     setShardDatabase(shard.database || '');
+    setShardMaxGbInput(
+      shard.maxBytes > 0 ? Number((shard.maxBytes / (1024 * 1024 * 1024)).toFixed(2)) : 4.5
+    );
     setShardEnabled(shard.enabled !== false);
     setShardTestResult(null);
     setShowShardForm(true);
@@ -423,7 +717,7 @@ export function AdminStatsView({
     setShardTestResult(null);
     setError('');
     try {
-      const shardId = `org${String(shardOrgIndex).padStart(2, '0')}_s${shardStarterIndex}`;
+      const shardId = (editingShardId || shardIdInput.trim() || `shard_${shardIndexInput}`).toLowerCase();
       const res = await apiFetch<{
         ok: boolean;
         shardId: string;
@@ -435,12 +729,18 @@ export function AdminStatsView({
         method: 'POST',
         body: JSON.stringify({
           shardId,
+          shardIndex: shardIndexInput,
+          label: shardLabelInput.trim() || undefined,
+          orgEmailOrNote: shardOrgEmailInput.trim() || undefined,
+          connectionUrl: shardConnectionUrlInput.trim() || undefined,
           orgIndex: shardOrgIndex,
           starterIndex: shardStarterIndex,
-          host: shardHost.trim(),
-          username: shardUsername.trim(),
+          host: shardHost.trim() || undefined,
+          port: shardPortInput || 4000,
+          username: shardUsername.trim() || undefined,
           password: shardPassword.trim() || undefined,
-          database: shardDatabase.trim(),
+          database: shardDatabase.trim() || undefined,
+          maxBytes: Math.round((Number(shardMaxGbInput) || 4.5) * 1024 * 1024 * 1024),
         }),
       });
       setShardTestResult({
@@ -465,19 +765,25 @@ export function AdminStatsView({
     setStatusMsg('');
     setShardTestResult(null);
     try {
-      const shardId = `org${String(shardOrgIndex).padStart(2, '0')}_s${shardStarterIndex}`;
+      const shardId = (editingShardId || shardIdInput.trim() || `shard_${shardIndexInput}`).toLowerCase();
       const res = await apiFetch<InfrastructureSnapshot & { ok: boolean; shardId: string; latencyMs: number }>(
         '/api/admin/tidb-shards',
         {
           method: 'POST',
           body: JSON.stringify({
             shardId,
+            shardIndex: shardIndexInput,
+            label: shardLabelInput.trim() || undefined,
+            orgEmailOrNote: shardOrgEmailInput.trim() || undefined,
+            connectionUrl: shardConnectionUrlInput.trim() || undefined,
             orgIndex: shardOrgIndex,
             starterIndex: shardStarterIndex,
-            host: shardHost.trim(),
-            username: shardUsername.trim(),
+            host: shardHost.trim() || undefined,
+            port: shardPortInput || 4000,
+            username: shardUsername.trim() || undefined,
             password: shardPassword.trim() || undefined,
-            database: shardDatabase.trim(),
+            database: shardDatabase.trim() || undefined,
+            maxBytes: Math.round((Number(shardMaxGbInput) || 4.5) * 1024 * 1024 * 1024),
             enabled: shardEnabled,
           }),
         }
@@ -485,6 +791,7 @@ export function AdminStatsView({
       applyInfrastructureSnapshot(res);
       setShowShardForm(false);
       setShardPassword('');
+      setShardConnectionUrlInput('');
       setStatusMsg(`${res.shardId} ተረጋግጦ Schema ተዘጋጅቷል (${res.latencyMs} ms)።`);
     } catch (err: any) {
       setError(err.message || 'የTiDB Shard ማስቀመጥ አልተቻለም።');
@@ -504,11 +811,16 @@ export function AdminStatsView({
         method: 'POST',
         body: JSON.stringify({
           shardId: shard.shardId,
+          shardIndex: shard.shardIndex,
+          label: shard.label,
+          orgEmailOrNote: shard.orgEmailOrNote,
           orgIndex: shard.orgIndex,
           starterIndex: shard.starterIndex,
           host: shard.host,
+          port: shard.port || 4000,
           username: shard.username,
           database: shard.database,
+          maxBytes: shard.maxBytes,
           enabled: nextEnabled,
         }),
       });
@@ -518,6 +830,27 @@ export function AdminStatsView({
       setError(err.message || 'የShard ሁኔታ መቀየር አልተቻለም።');
     } finally {
       setBusyShardId(null);
+    }
+  }
+
+  async function handleMoveTiDbShard(shardId: string, direction: -1 | 1) {
+    if (!isSupremeHead || !infra?.shards?.length) return;
+    const ids = infra.shards.map((s) => s.shardId);
+    const idx = ids.indexOf(shardId);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return;
+    const nextIds = [...ids];
+    [nextIds[idx], nextIds[targetIdx]] = [nextIds[targetIdx], nextIds[idx]];
+    setReorderingShards(true);
+    setError('');
+    try {
+      const res = await reorderTiDbShards(nextIds);
+      applyInfrastructureSnapshot(res);
+      setStatusMsg('የTiDB Shards ቅድሚያ ቅደም ተከተል ተዘምኗል።');
+    } catch (err: any) {
+      setError(err?.message || 'ቅደም ተከተሉን መቀየር አልተቻለም።');
+    } finally {
+      setReorderingShards(false);
     }
   }
 
@@ -535,6 +868,7 @@ export function AdminStatsView({
       setConfirmDeleteShardId(null);
       setStatusMsg(`${shardId} ከስርዓቱ ተወግዷል።`);
     } catch (err: any) {
+      setConfirmDeleteShardId(null);
       setError(err.message || 'Shard ማጥፋት አልተቻለም።');
     } finally {
       setBusyShardId(null);
@@ -564,11 +898,14 @@ export function AdminStatsView({
 
   function openNewDriveForm() {
     const existingIds = new Set((infra?.drives || []).map((d) => d.driveId.toUpperCase()));
+    const maxOrder = (infra?.drives || []).reduce((m, d, idx) => Math.max(m, Number(d.accountIndex || idx + 1)), 0);
     let nextIdx = 1;
     while (existingIds.has(`D${nextIdx}`)) nextIdx++;
     setEditingDriveId(null);
     setDriveIdInput(`D${nextIdx}`);
+    setDriveAccountIndexInput(maxOrder + 1);
     setDriveLabelInput(`Drive #${nextIdx}`);
+    setDriveOwnerEmailInput('');
     setDriveScriptUrlInput('');
     setDriveFolderIdInput('');
     setDriveHmacSecretInput('');
@@ -581,7 +918,9 @@ export function AdminStatsView({
   function openEditDriveForm(drive: InfrastructureDriveItem) {
     setEditingDriveId(drive.driveId);
     setDriveIdInput(drive.driveId);
+    setDriveAccountIndexInput(Number(drive.accountIndex || 1));
     setDriveLabelInput(drive.label || `Drive #${drive.driveId.slice(1)}`);
+    setDriveOwnerEmailInput(drive.ownerEmail || '');
     setDriveScriptUrlInput(drive.scriptUrl || '');
     setDriveFolderIdInput(drive.folderId || '');
     setDriveHmacSecretInput('');
@@ -609,6 +948,7 @@ export function AdminStatsView({
         body: JSON.stringify({
           driveId: driveIdInput.trim().toUpperCase(),
           scriptUrl: driveScriptUrlInput.trim(),
+          folderId: driveFolderIdInput.trim() || undefined,
           hmacSecret: driveHmacSecretInput.trim() || undefined,
         }),
       });
@@ -640,7 +980,9 @@ export function AdminStatsView({
           method: 'POST',
           body: JSON.stringify({
             driveId: driveIdInput.trim().toUpperCase(),
+            accountIndex: driveAccountIndexInput,
             label: driveLabelInput.trim(),
+            ownerEmail: driveOwnerEmailInput.trim() || undefined,
             scriptUrl: driveScriptUrlInput.trim(),
             folderId: driveFolderIdInput.trim(),
             hmacSecret: driveHmacSecretInput.trim() || undefined,
@@ -677,7 +1019,9 @@ export function AdminStatsView({
         method: 'POST',
         body: JSON.stringify({
           driveId: drive.driveId,
+          accountIndex: drive.accountIndex,
           label: drive.label,
+          ownerEmail: drive.ownerEmail || undefined,
           scriptUrl: drive.scriptUrl,
           folderId: drive.folderId || '',
           enabled: nextEnabled,
@@ -690,6 +1034,27 @@ export function AdminStatsView({
       setError(err.message || 'የDrive ሁኔታ መቀየር አልተቻለም።');
     } finally {
       setBusyDriveId(null);
+    }
+  }
+
+  async function handleMoveDriveAccount(driveId: string, direction: -1 | 1) {
+    if (!isSupremeHead || !infra?.drives?.length) return;
+    const ids = infra.drives.map((d) => d.driveId);
+    const idx = ids.indexOf(driveId);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return;
+    const nextIds = [...ids];
+    [nextIds[idx], nextIds[targetIdx]] = [nextIds[targetIdx], nextIds[idx]];
+    setReorderingDrives(true);
+    setError('');
+    try {
+      const res = await reorderDriveAccounts(nextIds);
+      applyInfrastructureSnapshot(res);
+      setStatusMsg('የGoogle Drive ቅድሚያ ቅደም ተከተል ተዘምኗል።');
+    } catch (err: any) {
+      setError(err?.message || 'የDrive ቅደም ተከተል መቀየር አልተቻለም።');
+    } finally {
+      setReorderingDrives(false);
     }
   }
 
@@ -712,6 +1077,7 @@ export function AdminStatsView({
       }
       setStatusMsg(`${driveId} ከDrive ቋት ተወግዷል።`);
     } catch (err: any) {
+      setConfirmDeleteDriveId(null);
       setError(err.message || 'Drive አካውንቱን ማጥፋት አልተቻለም።');
     } finally {
       setBusyDriveId(null);
@@ -731,6 +1097,16 @@ export function AdminStatsView({
       setError(err.message || 'የDrive ኮታ ማደስ አልተቻለም።');
     } finally {
       setProbingDrives(false);
+    }
+  }
+
+  async function handleCopyGasTemplate() {
+    try {
+      await navigator.clipboard.writeText(GAS_SETUP_GUIDE_TEMPLATE);
+      setCopiedGasTemplate(true);
+      setTimeout(() => setCopiedGasTemplate(false), 2500);
+    } catch {
+      setError('Clipboard ላይ መቅዳት አልተቻለም፤ ጽሑፉን በእጅ ይቅዱ።');
     }
   }
 
@@ -950,7 +1326,7 @@ export function AdminStatsView({
         <div>
           <h2 className="text-lg font-bold text-white">የአስተዳደር አጠቃላይ እይታ፣ ማስተካከያ እና የስርዓት ጤና</h2>
           <p className="mt-0.5 text-xs text-white/70">
-            በየክፍሉ (1ኛ–12ኛ) ያሉ ተማሪዎች ብዛት፣ የስርዓት ማስተካከያዎች እና የ50 Shards / Drive / Telegram መመርመሪያ
+            በየክፍሉ (1ኛ–12ኛ) ያሉ ተማሪዎች ብዛት፣ የስርዓት ማስተካከያዎች እና Unlimited TiDB Shards / Drive / Telegram / TeleCloud መመርመሪያ
           </p>
         </div>
 
@@ -1012,7 +1388,7 @@ export function AdminStatsView({
           }`}
         >
           <Settings2 className="h-3.5 w-3.5" />
-          <span>የስርዓት ማስተካከያዎች (5)</span>
+          <span>የስርዓት ማስተካከያዎች</span>
         </button>
         {isSupremeHead && (
           <button
@@ -1279,52 +1655,185 @@ export function AdminStatsView({
         </div>
       )}
 
-      {/* SECTION 2: 5 GLOBAL SYSTEM SETTINGS */}
+      {/* SECTION 2: GLOBAL SYSTEM SETTINGS, MESSAGING RBAC & STORAGE PROVIDER */}
       {section === 'settings' && (
-        <div className="glass-card rounded-2xl p-6 space-y-4">
-          <div className="border-b border-white/15 pb-3">
-            <h3 className="text-base font-bold text-white">የመድረኩ 5 ዓለም አቀፍ መቆጣጠሪያዎች (Feature Toggles)</h3>
-            <p className="mt-0.5 text-xs text-white/70">
-              {isSupremeHead
-                ? 'እነዚህን ማስተካከያዎች ማብራትና ማጥፋት የሚችለው የሰንበት ትምህርት ቤቱ ዋና ሀላፊ (head) ብቻ ነው።'
-                : 'የስርዓቱን አሁናዊ ማስተካከያ ሁኔታ ይመልከቱ (ለዋና ሀላፊ ብቻ የሚቀየሩ ናቸው)።'}
-            </p>
+        <div className="space-y-6">
+          <div className="glass-card rounded-2xl p-6 space-y-4">
+            <div className="border-b border-white/15 pb-3">
+              <h3 className="text-base font-bold text-white">የመድረኩ 5 ዓለም አቀፍ መቆጣጠሪያዎች (Feature Toggles)</h3>
+              <p className="mt-0.5 text-xs text-white/70">
+                {isSupremeHead
+                  ? 'እነዚህን ማስተካከያዎች ማብራትና ማጥፋት የሚችለው የሰንበት ትምህርት ቤቱ ዋና ሀላፊ (head) ብቻ ነው።'
+                  : 'የስርዓቱን አሁናዊ ማስተካከያ ሁኔታ ይመልከቱ (ለዋና ሀላፊ ብቻ የሚቀየሩ ናቸው)።'}
+              </p>
+            </div>
+
+            <div className="divide-y divide-white/10">
+              {SETTING_ITEMS.map((item) => {
+                const checked = Boolean((localSettings || {})[item.key]);
+                const isBusy = savingSettingKey === item.key;
+                return (
+                  <div key={item.key} className="flex flex-wrap items-center justify-between gap-4 py-4">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-white">{item.label}</p>
+                      <p className="mt-0.5 text-xs text-white/65">{item.desc}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      disabled={!isSupremeHead || isBusy}
+                      onClick={() => handleToggleSetting(item.key, !checked)}
+                      className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-bold transition-colors disabled:opacity-60 ${
+                        checked
+                          ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+                          : 'border-white/20 bg-white/10 text-white/70'
+                      }`}
+                    >
+                      <span>{isBusy ? 'በማስቀመጥ ላይ...' : checked ? 'ነቅቷል (ON)' : 'ጠፍቷል (OFF)'}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            {localSettings?.updatedBy && (
+              <p className="text-[11px] text-white/55">
+                መጨረሻ የተሻሻለው በ {localSettings.updatedBy} ·{' '}
+                {formatEthiopianDate(localSettings.updatedAt, useEthiopian)}
+              </p>
+            )}
           </div>
 
-          <div className="divide-y divide-white/10">
-            {SETTING_ITEMS.map((item) => {
-              const checked = Boolean((localSettings || {})[item.key]);
-              const isBusy = savingSettingKey === item.key;
-              return (
-                <div key={item.key} className="flex flex-wrap items-center justify-between gap-4 py-4">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-white">{item.label}</p>
-                    <p className="mt-0.5 text-xs text-white/65">{item.desc}</p>
+          {/* Messaging & Orders RBAC Settings */}
+          <div className="glass-card rounded-2xl p-6 space-y-4">
+            <div className="border-b border-white/15 pb-3">
+              <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
+                <MessageSquare className="h-4 w-4 text-amber-300" />
+                <span>የመልእክት እና ትእዛዝ ፈቃዶች (Messaging & Orders RBAC)</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-white/70">
+                ተማሪ-ለተማሪ መልእክት በሰርቨር ደረጃ ሁልጊዜ የተከለከለ ነው (HTTP 403)፤ እነዚህ ማብሪያዎች ተጨማሪ የስልጣን ደንቦችን ይወስናሉ።
+              </p>
+            </div>
+
+            <div className="divide-y divide-white/10">
+              {MESSAGING_SETTING_ITEMS.map((item) => {
+                const checked = Boolean((localSettings || {})[item.key]);
+                const isBusy = savingSettingKey === item.key;
+                return (
+                  <div key={item.key} className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-white">{item.label}</p>
+                      <p className="mt-0.5 text-xs text-white/65">{item.desc}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      disabled={!isSupremeHead || isBusy}
+                      onClick={() => handleToggleSetting(item.key, !checked)}
+                      className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-bold transition-colors disabled:opacity-60 ${
+                        checked
+                          ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+                          : 'border-white/20 bg-white/10 text-white/70'
+                      }`}
+                    >
+                      <span>{isBusy ? 'በማስቀመጥ ላይ...' : checked ? 'ነቅቷል (ON)' : 'ጠፍቷል (OFF)'}</span>
+                    </button>
                   </div>
+                );
+              })}
+
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-4">
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-white">በደቂቃ የሚፈቀድ የመልእክት ብዛት (Rate Limit)</p>
+                  <p className="mt-0.5 text-xs text-white/65">
+                    እያንዳንዱ ተጠቃሚ በ1 ደቂቃ ውስጥ መላክ የሚችለው ከፍተኛ የመልእክት ብዛት (1–200)
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    disabled={!isSupremeHead || savingRateLimit}
+                    value={msgRateLimitInput}
+                    onChange={(e) => setMsgRateLimitInput(Number(e.target.value))}
+                    className="glass-input w-24 px-3 py-1.5 text-xs font-mono text-center"
+                  />
+                  {isSupremeHead && (
+                    <button
+                      type="button"
+                      disabled={savingRateLimit}
+                      onClick={handleSaveMessageRateLimit}
+                      className="glass-btn-secondary px-3 py-1.5 text-xs"
+                    >
+                      {savingRateLimit ? '...' : 'አስቀምጥ'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Permanent Storage Provider Selector */}
+          <div className="glass-card rounded-2xl p-6 space-y-4">
+            <div className="border-b border-white/15 pb-3">
+              <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
+                <Cloud className="h-4 w-4 text-sky-300" />
+                <span>ቋሚ የፋይል ማከማቻ ምርጫ (Permanent Storage Provider)</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-white/70">
+                TeleCloud ሲመረጥ ሙሉው ፋይል እስከ 2 GiB ድረስ ወደ ≤18 MB ሳይከፋፈል በቀጥታ ይቀመጣል (ከታች የTeleCloud ውቅር ይሙሉ)።
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {([
+                {
+                  id: 'TELEGRAM' as PermanentStorageProvider,
+                  title: 'Telegram + Google Drive',
+                  desc: 'ነባሪ፡ ፋይል በDrive ይቀመጣል፤ ከ20 MB በላይ PDF/ሚዲያ በ≤18 MB ተከፍሎ ወደ Telegram ይላካል።',
+                },
+                {
+                  id: 'TELECLOUD' as PermanentStorageProvider,
+                  title: 'Ethio telecom TeleCloud (Full-File)',
+                  desc: 'ሙሉ ፋይል እስከ 2 GiB ያለ መከፋፈል በቀጥታ S3 Bucket ውስጥ ይቀመጣል (Unsplit Object Storage)።',
+                },
+                {
+                  id: 'BOTH_REDUNDANT' as PermanentStorageProvider,
+                  title: 'Dual Redundant (TeleCloud + Telegram)',
+                  desc: 'ሙሉ ፋይሉ በTeleCloud S3 ይቀመጣል፤ በተጨማሪም ለድጋፍ ወደ Telegram ይመሳሰላል።',
+                },
+              ]).map((opt) => {
+                const currentProvider = localSettings?.permanent_storage_provider || 'TELEGRAM';
+                const active = currentProvider === opt.id;
+                return (
                   <button
+                    key={opt.id}
                     type="button"
-                    role="switch"
-                    aria-checked={checked}
-                    disabled={!isSupremeHead || isBusy}
-                    onClick={() => handleToggleSetting(item.key, !checked)}
-                    className={`inline-flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-bold transition-colors disabled:opacity-60 ${
-                      checked
-                        ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
-                        : 'border-white/20 bg-white/10 text-white/70'
+                    disabled={!isSupremeHead || savingProvider}
+                    onClick={() => handleSavePermanentProvider(opt.id)}
+                    className={`rounded-xl border p-4 text-left transition-colors disabled:opacity-60 ${
+                      active
+                        ? 'border-sky-400/60 bg-sky-500/20 text-white'
+                        : 'border-white/15 bg-white/[0.04] text-white/80 hover:bg-white/[0.08]'
                     }`}
                   >
-                    <span>{isBusy ? 'በማስቀመጥ ላይ...' : checked ? 'ነቅቷል (ON)' : 'ጠፍቷል (OFF)'}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold">{opt.title}</span>
+                      {active && (
+                        <span className="rounded-full bg-sky-400/25 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                          ንቁ
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-white/65">{opt.desc}</p>
                   </button>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
-          {localSettings?.updatedBy && (
-            <p className="text-[11px] text-white/55">
-              መጨረሻ የተሻሻለው በ {localSettings.updatedBy} ·{' '}
-              {formatEthiopianDate(localSettings.updatedAt, useEthiopian)}
-            </p>
-          )}
         </div>
       )}
 
@@ -1611,22 +2120,192 @@ export function AdminStatsView({
             </div>
           )}
 
+          {/* Backup Target 2: Ethio telecom TeleCloud (S3 Full-File Object Storage) */}
+          <form onSubmit={handleSaveTeleCloudConfig} className="rounded-xl border border-emerald-400/25 bg-emerald-950/15 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-2.5">
+              <div>
+                <h4 className="inline-flex items-center gap-2 text-xs font-bold text-white">
+                  <Cloud className="h-4 w-4 text-emerald-300" />
+                  <span>2. Ethio telecom TeleCloud (Permanent Full-File Object Storage · Up to 2 GB Unsplit)</span>
+                </h4>
+                <p className="mt-0.5 text-[11px] text-white/65">
+                  ፋይሎችን እስከ 2 GiB ያለ ≤18 MB መከፋፈል በቀጥታ ከBrowser ወደ TeleCloud S3 Bucket በPre-Signed URL ይጭናል።
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
+                    tcConfig?.configured && tcConfig?.enabled
+                      ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                      : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                  }`}
+                >
+                  {tcConfig?.configured ? (tcConfig.enabled ? `ACTIVE (${tcConfig.bucketName})` : 'PAUSED') : 'NOT CONFIGURED'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={tcEnabled}
+                  onClick={() => setTcEnabled((v) => !v)}
+                  className={`rounded-full border px-3.5 py-1 text-[11px] font-bold transition-colors ${
+                    tcEnabled
+                      ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+                      : 'border-white/20 bg-white/10 text-white/70'
+                  }`}
+                >
+                  {tcEnabled ? 'TeleCloud ON' : 'TeleCloud OFF'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="space-y-1.5 md:col-span-2">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <Link2 className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>S3 Endpoint URL</span>
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={tcEndpointUrl}
+                  onChange={(e) => setTcEndpointUrl(e.target.value)}
+                  placeholder="https://obs.ethiotelecom.et"
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-white/85">Region</label>
+                <input
+                  type="text"
+                  required
+                  value={tcRegion}
+                  onChange={(e) => setTcRegion(e.target.value)}
+                  placeholder="af-east-1"
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-white/85">Bucket Name</label>
+                <input
+                  type="text"
+                  required
+                  value={tcBucketName}
+                  onChange={(e) => setTcBucketName(e.target.value)}
+                  placeholder="kidus-merikorewos-vault"
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-white/85">Object Key Prefix</label>
+                <input
+                  type="text"
+                  value={tcKeyPrefix}
+                  onChange={(e) => setTcKeyPrefix(e.target.value)}
+                  placeholder="senbet/"
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <KeyRound className="h-3.5 w-3.5 text-amber-300" />
+                  <span>Access Key ID</span>
+                </label>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={tcAccessKeyId}
+                  onChange={(e) => setTcAccessKeyId(e.target.value)}
+                  placeholder={
+                    tcConfig?.accessKeyIdMask
+                      ? `ተቀምጧል (${tcConfig.accessKeyIdMask}) — ለመቀየር ያስገቡ`
+                      : 'AKIA...'
+                  }
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <KeyRound className="h-3.5 w-3.5 text-rose-300" />
+                  <span>Secret Access Key</span>
+                </label>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={tcSecretAccessKey}
+                  onChange={(e) => setTcSecretAccessKey(e.target.value)}
+                  placeholder={
+                    tcConfig?.secretAccessKeyConfigured
+                      ? `ተቀምጧል (${tcConfig.secretAccessKeyMask}) — ባዶ ከተዉት ይቀጥላል`
+                      : 'TeleCloud S3 Secret Key'
+                  }
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            {tcTestResult && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  tcTestResult.ok
+                    ? 'border-emerald-400/35 bg-emerald-950/60 text-emerald-100'
+                    : 'border-rose-400/35 bg-rose-950/60 text-rose-100'
+                }`}
+              >
+                {tcTestResult.message}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={testingTc || savingTcConfig}
+                onClick={handleTestTeleCloud}
+                className="glass-btn-secondary"
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>{testingTc ? 'በመሞከር ላይ...' : 'TeleCloud ግንኙነት ሞክር (Test TeleCloud)'}</span>
+              </button>
+              <button
+                type="submit"
+                disabled={savingTcConfig || testingTc}
+                className="glass-btn-primary"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>{savingTcConfig ? 'በማስቀመጥ ላይ...' : 'TeleCloud አስቀምጥ'}</span>
+              </button>
+              {tcConfig?.configured && (
+                <button
+                  type="button"
+                  disabled={savingTcConfig}
+                  onClick={handleClearTeleCloudConfig}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-100 hover:bg-rose-500/25 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>አጥፋ</span>
+                </button>
+              )}
+            </div>
+          </form>
+
         </div>
       )}
 
       {/* MULTI-TIDB CLOUD SHARDS & MULTI-GOOGLE-DRIVE POOL MANAGER */}
       {(section === 'settings' || section === 'diagnostics') && isSupremeHead && (
         <div className="space-y-6">
-          {/* 1. TiDB Cloud Multi-Shard Pool (Up to 50 Shards / 250 GiB) */}
+          {/* 1. Unlimited TiDB Cloud Multi-Shard Pool */}
           <div className="glass-card rounded-2xl p-6 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/15 pb-3">
               <div>
                 <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
                   <Database className="h-4 w-4 text-sky-300" />
-                  <span>TiDB Cloud Multi-Shard Pool (Up to 50 Starter Shards · 250 GiB)</span>
+                  <span>TiDB Cloud Multi-Shard Pool (Unlimited · N × 5 GiB Starter Shards)</span>
                 </h3>
                 <p className="mt-1 text-xs text-white/70">
-                  እያንዳንዱ TiDB Starter 4.5 GiB (90% Soft Cap) ሲሞላ በራስ-ሰር ወደ ቀጣዩ Shard ይሸጋገራል — ምንም .env ሳያስፈልግ እዚህ ያክሉ።
+                  እያንዳንዱ TiDB Starter Soft Cap ሲሞላ በራስ-ሰር ወደ ቀጣዩ Shard ይሸጋገራል — ምንም ገደብ የሌለው (Unlimited) ዳታቤዝ እዚህ ያክሉ።
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1641,7 +2320,6 @@ export function AdminStatsView({
                 </button>
                 <button
                   type="button"
-                  disabled={(infra?.shards.length || 0) >= 50}
                   onClick={openNewShardForm}
                   className="glass-btn-primary px-3 py-1.5 text-xs"
                 >
@@ -1655,8 +2333,9 @@ export function AdminStatsView({
               <div className="rounded-xl border border-white/15 bg-white/5 p-4 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-white">
-                    ንቁ Shards: <span className="font-mono text-sky-200">{infra.pool.tidb.activeCount} / 50</span> · ጠቅላላ አቅም:{' '}
-                    <span className="font-mono text-emerald-200">{formatBytes(infra.pool.tidb.physicalCapacityBytes)}</span> / 250 GiB
+                    ንቁ Shards: <span className="font-mono text-sky-200">{infra.pool.tidb.activeCount} / {infra.pool.tidb.configuredCount}</span>{' '}
+                    (Unlimited) · ጠቅላላ አቅም:{' '}
+                    <span className="font-mono text-emerald-200">{formatBytes(infra.pool.tidb.physicalCapacityBytes)}</span>
                   </span>
                   <span className="font-mono text-white/80">
                     Active Write Target:{' '}
@@ -1690,7 +2369,7 @@ export function AdminStatsView({
               <form onSubmit={handleSaveTiDbShard} className="rounded-xl border border-sky-400/30 bg-sky-950/25 p-4 space-y-4">
                 <div className="flex items-center justify-between border-b border-white/10 pb-2">
                   <h4 className="text-xs font-bold text-white">
-                    {editingShardId ? `TiDB Shard ማስተካከያ (${editingShardId})` : 'አዲስ TiDB Cloud Starter Shard መመዝገቢያ'}
+                    {editingShardId ? `TiDB Shard ማስተካከያ (${editingShardId})` : 'አዲስ TiDB Cloud Starter Shard መመዝገቢያ (Unlimited)'}
                   </h4>
                   <button
                     type="button"
@@ -1702,62 +2381,74 @@ export function AdminStatsView({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-white/80">Org ቁጥር (1–10)</label>
-                    <select
-                      disabled={Boolean(editingShardId)}
-                      value={shardOrgIndex}
-                      onChange={(e) => setShardOrgIndex(Number(e.target.value))}
-                      className="glass-input w-full px-3 py-2 text-xs font-mono"
-                    >
-                      {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
-                        <option key={n} value={n} className="bg-slate-900 text-white">
-                          Org {String(n).padStart(2, '0')}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-white/80">Starter ቁጥር (1–5)</label>
-                    <select
-                      disabled={Boolean(editingShardId)}
-                      value={shardStarterIndex}
-                      onChange={(e) => setShardStarterIndex(Number(e.target.value))}
-                      className="glass-input w-full px-3 py-2 text-xs font-mono"
-                    >
-                      {[1, 2, 3, 4, 5].map((n) => (
-                        <option key={n} value={n} className="bg-slate-900 text-white">
-                          Starter #{n}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-white/80">የሚሰጠው Shard Slot</label>
-                    <div className="glass-input flex items-center justify-between px-3 py-2 text-xs font-mono font-bold text-amber-200">
-                      <span>{`org${String(shardOrgIndex).padStart(2, '0')}_s${shardStarterIndex}`}</span>
-                      <button
-                        type="button"
-                        onClick={() => setShardEnabled((v) => !v)}
-                        className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
-                          shardEnabled
-                            ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
-                            : 'border-white/20 bg-white/10 text-white/60'
-                        }`}
-                      >
-                        {shardEnabled ? 'ENABLED' : 'DISABLED'}
-                      </button>
-                    </div>
-                  </div>
+                {/* Connection String Helper */}
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-amber-200">
+                    Connection String (አማራጭ — mysql://user:pass@host:4000/db ከለጠፉ ከታች ያሉትን በራስ-ሰር ይሞላል)
+                  </label>
+                  <input
+                    type="text"
+                    value={shardConnectionUrlInput}
+                    onChange={(e) => handleShardConnectionUrlChange(e.target.value)}
+                    placeholder="mysql://3xxxx.root:password@gateway01.us-west-2.prod.aws.tidbcloud.com:4000/senbet_db"
+                    className="glass-input w-full px-3 py-2 text-xs font-mono"
+                  />
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                   <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-white/80">TiDB Hostname</label>
+                    <label className="text-[11px] font-semibold text-white/80">Shard ID</label>
                     <input
                       type="text"
                       required
+                      disabled={Boolean(editingShardId)}
+                      value={shardIdInput}
+                      onChange={(e) => setShardIdInput(e.target.value.toLowerCase())}
+                      placeholder="org01_s1 ወይም shard_06"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">ቅድሚያ ቁጥር (Index)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={shardIndexInput}
+                      onChange={(e) => setShardIndexInput(Math.max(1, Number(e.target.value) || 1))}
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">መለያ ስም (Label)</label>
+                    <input
+                      type="text"
+                      value={shardLabelInput}
+                      onChange={(e) => setShardLabelInput(e.target.value)}
+                      placeholder="TiDB Shard #6"
+                      className="glass-input w-full px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">ሁኔታ (Status)</label>
+                    <button
+                      type="button"
+                      onClick={() => setShardEnabled((v) => !v)}
+                      className={`glass-input flex w-full items-center justify-between px-3 py-2 text-xs font-bold ${
+                        shardEnabled ? 'text-emerald-200' : 'text-white/60'
+                      }`}
+                    >
+                      <span>{shardEnabled ? 'ENABLED' : 'DISABLED'}</span>
+                      <Power className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="space-y-1 md:col-span-2">
+                    <label className="text-[11px] font-semibold text-white/80">TiDB Hostname</label>
+                    <input
+                      type="text"
+                      required={!shardConnectionUrlInput.trim()}
                       value={shardHost}
                       onChange={(e) => setShardHost(e.target.value)}
                       placeholder="gateway01.us-west-2.prod.aws.tidbcloud.com"
@@ -1765,10 +2456,32 @@ export function AdminStatsView({
                     />
                   </div>
                   <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">Port / Soft Cap (GiB)</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        value={shardPortInput}
+                        onChange={(e) => setShardPortInput(Number(e.target.value) || 4000)}
+                        placeholder="4000"
+                        className="glass-input w-full px-2.5 py-2 text-xs font-mono"
+                      />
+                      <input
+                        type="number"
+                        step="0.1"
+                        min={0.5}
+                        value={shardMaxGbInput}
+                        onChange={(e) => setShardMaxGbInput(Number(e.target.value) || 4.5)}
+                        placeholder="4.5"
+                        title="Soft Cap (GiB)"
+                        className="glass-input w-full px-2.5 py-2 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
                     <label className="text-[11px] font-semibold text-white/80">Database Name</label>
                     <input
                       type="text"
-                      required
+                      required={!shardConnectionUrlInput.trim()}
                       value={shardDatabase}
                       onChange={(e) => setShardDatabase(e.target.value)}
                       placeholder="senbet_db"
@@ -1779,7 +2492,7 @@ export function AdminStatsView({
                     <label className="text-[11px] font-semibold text-white/80">Username</label>
                     <input
                       type="text"
-                      required
+                      required={!shardConnectionUrlInput.trim()}
                       value={shardUsername}
                       onChange={(e) => setShardUsername(e.target.value)}
                       placeholder="3xxxxxxxxxx.root"
@@ -1791,7 +2504,7 @@ export function AdminStatsView({
                     <input
                       type="password"
                       autoComplete="off"
-                      required={!editingShardId}
+                      required={!editingShardId && !shardConnectionUrlInput.trim()}
                       value={shardPassword}
                       onChange={(e) => setShardPassword(e.target.value)}
                       placeholder={
@@ -1800,6 +2513,16 @@ export function AdminStatsView({
                           : 'TiDB Cloud Password'
                       }
                       className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1 md:col-span-3">
+                    <label className="text-[11px] font-semibold text-white/80">Org Email ወይም ማስታወሻ (Optional Note)</label>
+                    <input
+                      type="text"
+                      value={shardOrgEmailInput}
+                      onChange={(e) => setShardOrgEmailInput(e.target.value)}
+                      placeholder="ምሳሌ፡ org-backup@gmail.com ወይም Media Archive Shard"
+                      className="glass-input w-full px-3 py-2 text-xs"
                     />
                   </div>
                 </div>
@@ -1840,11 +2563,11 @@ export function AdminStatsView({
 
             {!infra || infra.shards.length === 0 ? (
               <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-xs text-white/70">
-                ምንም TiDB Shard አልተዋቀረም — ድረ-ገጹ አሁን በCloudflare KV fallback ሁኔታ ያለ ችግር ይሰራል። ከላይ <strong className="text-white">+ አዲስ TiDB Shard ጨምር</strong> የሚለውን በመጫን እስከ 50 Starters (250 GiB) መጨመር ይችላሉ።
+                ምንም TiDB Shard አልተዋቀረም — ድረ-ገጹ አሁን በCloudflare KV fallback ሁኔታ ያለ ችግር ይሰራል። ከላይ <strong className="text-white">+ አዲስ TiDB Shard ጨምር</strong> የሚለውን በመጫን ያለ ገደብ Shards መጨመር ይችላሉ።
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {infra.shards.map((s) => {
+                {infra.shards.map((s, idx) => {
                   const pct = s.maxBytes > 0 ? Math.min(100, Math.round((s.usedBytes / s.maxBytes) * 100)) : 0;
                   const barColor = pct >= 90 || s.status === 'FULL' ? 'bg-rose-400' : pct >= 75 ? 'bg-amber-400' : 'bg-emerald-400';
                   const isBusy = busyShardId === s.shardId;
@@ -1852,8 +2575,14 @@ export function AdminStatsView({
                     <div key={s.shardId} className="rounded-xl border border-white/15 bg-white/[0.04] p-4 space-y-2.5 text-xs">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                              #{s.shardIndex || idx + 1}
+                            </span>
                             <span className="font-mono text-sm font-bold text-white">{s.shardId}</span>
+                            {s.label && s.label !== s.shardId && (
+                              <span className="truncate text-white/80 font-semibold">{s.label}</span>
+                            )}
                             <span className="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/75">
                               {s.source === 'env' ? 'ENV' : 'ADMIN'}
                             </span>
@@ -1865,6 +2594,7 @@ export function AdminStatsView({
                           </div>
                           <p className="mt-0.5 truncate font-mono text-[11px] text-white/60">
                             {s.database} · {s.host || 'configured'}
+                            {s.orgEmailOrNote ? ` · ${s.orgEmailOrNote}` : ''}
                           </p>
                         </div>
                         <span className={`font-mono font-bold ${healthStatusColor(s.status)}`}>{s.status}</span>
@@ -1882,6 +2612,24 @@ export function AdminStatsView({
                       {s.error && <p className="text-[11px] text-rose-200">{s.error}</p>}
 
                       <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                        <button
+                          type="button"
+                          disabled={reorderingShards || idx === 0}
+                          onClick={() => handleMoveTiDbShard(s.shardId, -1)}
+                          title="ቅድሚያ ወደ ላይ"
+                          className="inline-flex items-center rounded-lg border border-white/15 bg-white/5 p-1 text-white/80 hover:bg-white/10 disabled:opacity-35"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reorderingShards || idx === infra.shards.length - 1}
+                          onClick={() => handleMoveTiDbShard(s.shardId, 1)}
+                          title="ቅድሚያ ወደ ታች"
+                          className="inline-flex items-center rounded-lg border border-white/15 bg-white/5 p-1 text-white/80 hover:bg-white/10 disabled:opacity-35"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => openEditShardForm(s)}
@@ -1936,19 +2684,27 @@ export function AdminStatsView({
             )}
           </div>
 
-          {/* 2. Google Drive Multi-Account Pool (D1, D2, D3, ... · 15 GB / Account) */}
+          {/* 2. Unlimited Google Drive Multi-Account Pool (D1, D2, D3, ... Dn) */}
           <div className="glass-card rounded-2xl p-6 space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/15 pb-3">
               <div>
                 <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
                   <HardDrive className="h-4 w-4 text-amber-300" />
-                  <span>Google Drive Pool Manager (D1, D2, D3, ... · 15 GB / Account)</span>
+                  <span>Google Drive Pool Manager (Unlimited D1..Dn · 15 GB / Account)</span>
                 </h3>
                 <p className="mt-1 text-xs text-white/70">
-                  ተጨማሪ Google Drive (Code.gs) አካውንቶችን ሲያክሉ ስርዓቱ Smart First-Fit፣ Gap Backfill እና የ15 ደቂቃ Reservation Lock በራስ-ሰር ይጠቀማል።
+                  ከማንኛውም Google አካውንት ያለ ገደብ Drive (Code.gs) አካውንቶችን ያክሉ፤ ስርዓቱ Smart First-Fit እና የ15 ደቂቃ Reservation Lock ይጠቀማል።
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowGasTemplateModal(true)}
+                  className="glass-btn-secondary px-3 py-1.5 text-xs"
+                >
+                  <FileCode2 className="h-3.5 w-3.5" />
+                  <span>Code.gs Setup Guide</span>
+                </button>
                 <button
                   type="button"
                   disabled={probingDrives}
@@ -2013,17 +2769,27 @@ export function AdminStatsView({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                   <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-white/80">Drive Slot (D1, D2, ...)</label>
+                    <label className="text-[11px] font-semibold text-white/80">Drive Slot (D1..Dn)</label>
                     <input
                       type="text"
                       required
                       disabled={Boolean(editingDriveId)}
                       value={driveIdInput}
                       onChange={(e) => setDriveIdInput(e.target.value.toUpperCase())}
-                      placeholder="D2"
+                      placeholder="D5"
                       className="glass-input w-full px-3 py-2 text-xs font-mono uppercase"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">ቅድሚያ ቁጥር (Index)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={driveAccountIndexInput}
+                      onChange={(e) => setDriveAccountIndexInput(Math.max(1, Number(e.target.value) || 1))}
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
                     />
                   </div>
                   <div className="space-y-1">
@@ -2032,7 +2798,7 @@ export function AdminStatsView({
                       type="text"
                       value={driveLabelInput}
                       onChange={(e) => setDriveLabelInput(e.target.value)}
-                      placeholder="Drive #2"
+                      placeholder="Dept Media Drive"
                       className="glass-input w-full px-3 py-2 text-xs"
                     />
                   </div>
@@ -2045,7 +2811,7 @@ export function AdminStatsView({
                         driveEnabled ? 'text-emerald-200' : 'text-white/60'
                       }`}
                     >
-                      <span>{driveEnabled ? 'ENABLED (Active in Pool)' : 'DISABLED (Paused)'}</span>
+                      <span>{driveEnabled ? 'ENABLED' : 'DISABLED'}</span>
                       <Power className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -2064,6 +2830,16 @@ export function AdminStatsView({
                     />
                   </div>
                   <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/80">የባለቤት Google ኢሜይል (Optional Owner Email)</label>
+                    <input
+                      type="email"
+                      value={driveOwnerEmailInput}
+                      onChange={(e) => setDriveOwnerEmailInput(e.target.value)}
+                      placeholder="media.drive@gmail.com"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
                     <label className="text-[11px] font-semibold text-white/80">Drive Folder ID (አማራጭ)</label>
                     <input
                       type="text"
@@ -2073,8 +2849,8 @@ export function AdminStatsView({
                       className="glass-input w-full px-3 py-2 text-xs font-mono"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-semibold text-white/80">Per-Drive HMAC Secret (አማራጭ)</label>
+                  <div className="space-y-1 md:col-span-2">
+                    <label className="text-[11px] font-semibold text-white/80">Per-Drive HMAC / Secret Token (አማራጭ)</label>
                     <input
                       type="password"
                       autoComplete="off"
@@ -2126,18 +2902,21 @@ export function AdminStatsView({
 
             {!infra || infra.drives.length === 0 ? (
               <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4 text-xs text-white/70">
-                ምንም Google Drive አካውንት አልተዋቀረም — <strong className="text-white">+ አዲስ Drive አካውንት ጨምር</strong> የሚለውን በመጫን D1, D2, D3, D4... መጨመር ይችላሉ።
+                ምንም Google Drive አካውንት አልተዋቀረም — <strong className="text-white">+ አዲስ Drive አካውንት ጨምር</strong> የሚለውን በመጫን D1, D2, D3, D4, D5... መጨመር ይችላሉ።
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {infra.drives.map((d) => {
+                {infra.drives.map((d, idx) => {
                   const pct = d.limitBytes > 0 ? Math.min(100, Math.round((d.usageBytes / d.limitBytes) * 100)) : 0;
                   const isBusy = busyDriveId === d.driveId;
                   return (
                     <div key={d.driveId} className="rounded-xl border border-white/15 bg-white/[0.04] p-4 space-y-2.5 text-xs">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                              #{d.accountIndex || idx + 1}
+                            </span>
                             <span className="font-mono text-sm font-bold text-white">{d.driveId}</span>
                             <span className="font-semibold text-white/85 truncate">{d.label}</span>
                             <span className="rounded border border-white/15 bg-white/5 px-1.5 py-0.5 text-[10px] font-mono text-white/75">
@@ -2149,8 +2928,11 @@ export function AdminStatsView({
                               </span>
                             )}
                           </div>
-                          {d.folderId && (
-                            <p className="mt-0.5 truncate font-mono text-[11px] text-white/55">Folder: {d.folderId}</p>
+                          {(d.ownerEmail || d.folderId) && (
+                            <p className="mt-0.5 truncate font-mono text-[11px] text-white/55">
+                              {d.ownerEmail ? `${d.ownerEmail} ` : ''}
+                              {d.folderId ? `· Folder: ${d.folderId}` : ''}
+                            </p>
                           )}
                         </div>
                         <span className={`font-mono font-bold ${healthStatusColor(d.status)}`}>{d.status}</span>
@@ -2173,6 +2955,24 @@ export function AdminStatsView({
                       {d.error && <p className="text-[11px] text-rose-200">{d.error}</p>}
 
                       <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                        <button
+                          type="button"
+                          disabled={reorderingDrives || idx === 0}
+                          onClick={() => handleMoveDriveAccount(d.driveId, -1)}
+                          title="ቅድሚያ ወደ ላይ"
+                          className="inline-flex items-center rounded-lg border border-white/15 bg-white/5 p-1 text-white/80 hover:bg-white/10 disabled:opacity-35"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reorderingDrives || idx === infra.drives.length - 1}
+                          onClick={() => handleMoveDriveAccount(d.driveId, 1)}
+                          title="ቅድሚያ ወደ ታች"
+                          className="inline-flex items-center rounded-lg border border-white/15 bg-white/5 p-1 text-white/80 hover:bg-white/10 disabled:opacity-35"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </button>
                         <button
                           type="button"
                           onClick={() => openEditDriveForm(d)}
@@ -2253,8 +3053,8 @@ export function AdminStatsView({
 
           {diagnostics && (
             <>
-              {/* Telegram + Resend Summary */}
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Telegram + TeleCloud + Resend Summary */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                 <div className="glass-card rounded-2xl p-4 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
@@ -2287,6 +3087,48 @@ export function AdminStatsView({
                 </div>
 
                 <div className="glass-card rounded-2xl p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
+                      <Cloud className="h-4 w-4 text-emerald-300" /> Ethio telecom TeleCloud
+                    </span>
+                    <span
+                      className={`text-xs font-bold ${
+                        diagnostics.telecloud?.ok
+                          ? 'text-emerald-300'
+                          : diagnostics.telecloud?.configured
+                          ? 'text-amber-300'
+                          : 'text-white/55'
+                      }`}
+                    >
+                      {diagnostics.telecloud?.ok
+                        ? `ACTIVE (${diagnostics.telecloud.latencyMs ?? 0} ms)`
+                        : diagnostics.telecloud?.configured
+                        ? diagnostics.telecloud?.enabled
+                          ? 'CONFIGURED (Probe ያድርጉ)'
+                          : 'PAUSED'
+                        : 'NOT CONFIGURED'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-white/70">
+                    <span>
+                      Backed up: {diagnostics.telecloud?.backedUpCount ?? 0}
+                      {diagnostics.telecloud?.bucketName ? ` · ${diagnostics.telecloud.bucketName}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={testingTc}
+                      onClick={handleTestTeleCloud}
+                      className="text-[11px] font-semibold text-emerald-200 underline hover:text-emerald-100 disabled:opacity-50"
+                    >
+                      {testingTc ? '...' : 'ግንኙነት ሞክር'}
+                    </button>
+                  </div>
+                  {diagnostics.telecloud?.error && (
+                    <p className="text-[11px] text-rose-200">{diagnostics.telecloud.error}</p>
+                  )}
+                </div>
+
+                <div className="glass-card rounded-2xl p-4 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
                       <Mail className="h-4 w-4 text-amber-300" /> Email OTP (Resend / MailApp)
@@ -2311,17 +3153,17 @@ export function AdminStatsView({
                 </div>
               </div>
 
-              {/* Drive + Telegram Backup Tracking Table */}
+              {/* Drive + Telegram + TeleCloud Backup Tracking Table */}
               {backupQueue && (
                 <div className="glass-card overflow-hidden rounded-2xl">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 px-5 py-3.5">
                     <div>
                       <h4 className="inline-flex items-center gap-2 text-sm font-bold text-white">
                         <FolderSync className="h-4 w-4 text-sky-300" />
-                        <span>የፋይሎች Backup መከታተያ (Drive · Telegram)</span>
+                        <span>የፋይሎች Backup መከታተያ (Drive · Telegram · TeleCloud)</span>
                       </h4>
                       <p className="mt-0.5 text-[11px] text-white/65">
-                        ጠቅላላ: {backupQueue.summary.totalFiles} · Drive ✓: {backupQueue.summary.driveBackedUpCount} · Telegram ✓: {backupQueue.summary.telegramBackedUpCount}
+                        ጠቅላላ: {backupQueue.summary.totalFiles} · Drive ✓: {backupQueue.summary.driveBackedUpCount} · Telegram ✓: {backupQueue.summary.telegramBackedUpCount} · TeleCloud ✓: {backupQueue.summary.telecloudBackedUpCount ?? 0}
                       </p>
                     </div>
                     <button
@@ -2343,6 +3185,7 @@ export function AdminStatsView({
                             <th className="px-4 py-2.5">ፋይል</th>
                             <th className="px-4 py-2.5">Drive</th>
                             <th className="px-4 py-2.5">Telegram</th>
+                            <th className="px-4 py-2.5">TeleCloud</th>
                             <th className="px-4 py-2.5 text-right">እርምጃዎች</th>
                           </tr>
                         </thead>
@@ -2377,6 +3220,17 @@ export function AdminStatsView({
                                     }`}
                                   >
                                     {item.telegramBackedUp ? 'Telegram ✓' : 'Pending'}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2.5 whitespace-nowrap">
+                                  <span
+                                    className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                                      item.telecloudBackedUp
+                                        ? 'border-emerald-400/35 bg-emerald-500/20 text-emerald-200'
+                                        : 'border-white/15 bg-white/5 text-white/50'
+                                    }`}
+                                  >
+                                    {item.telecloudBackedUp ? 'TeleCloud ✓' : '—'}
                                   </span>
                                 </td>
                                 <td className="px-4 py-2.5 text-right whitespace-nowrap">
@@ -2559,6 +3413,51 @@ export function AdminStatsView({
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Apps Script (Code.gs) Setup Template Modal */}
+      {showGasTemplateModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Google Apps Script Setup Guide"
+        >
+          <div className="glass-window flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl">
+            <div className="flex items-center justify-between border-b border-white/15 px-5 py-3.5">
+              <div className="flex items-center gap-2 text-sm font-bold text-white">
+                <FileCode2 className="h-4 w-4 text-amber-300" />
+                <span>አዲስ Google Drive (Code.gs) ማዋቀሪያ መመሪያ</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGasTemplateModal(false)}
+                className="text-white/70 hover:text-white"
+                aria-label="ዝጋ"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs text-white/85">
+              <p>
+                ማንኛውንም ተጨማሪ 15 GB Google Drive አካውንት ወደ SENBET ለማገናኘት ከታች ያሉትን ቅደም ተከተሎች በዚያው Google አካውንት ላይ ይፈጽሙ፦
+              </p>
+              <pre className="overflow-x-auto rounded-xl border border-white/15 bg-slate-950/75 p-4 font-mono text-[11px] leading-relaxed text-emerald-200 whitespace-pre-wrap">
+                {GAS_SETUP_GUIDE_TEMPLATE}
+              </pre>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-white/15 px-5 py-3">
+              <button
+                type="button"
+                onClick={handleCopyGasTemplate}
+                className="glass-btn-primary px-4 py-2 text-xs"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>{copiedGasTemplate ? 'ተቀድቷል (Copied ✓)' : 'መመሪያውን ቅዳ (Copy Guide)'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -1,7 +1,7 @@
 /**
  * SENBET Cloudflare Worker API + Static Assets
- * Multi-Shard TiDB Cloud (up to 50 Starter instances / 250 GiB) + Multi-Drive (up to 4 x 15 GB / 60 GB)
- * + Telegram Permanent Storage & Re-hydration + Cybersecurity Hardening & Fault Localization
+ * Multi-Shard TiDB Cloud (up to 50 Starter instances / 250 GiB) + Dynamic Unlimited Multi-Drive Pool
+ * + Telegram Permanent Storage & Re-hydration + Unified Named-Recipient Messaging & Orders
  */
 import { connect } from "@tidbcloud/serverless";
 
@@ -28,6 +28,7 @@ const RESERVATION_LOCK_MS = 15 * 60 * 1000;
 
 const DOC_LIMIT_BYTES = 70 * 1024 * 1024;
 const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
+const TELECLOUD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB unsplit object limit for TeleCloud
 const DOC_EXT = new Set(["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "odt", "ods", "odp", "png", "jpg", "jpeg", "gif", "webp", "svg"]);
 const AUDIO_EXT = new Set(["mp3", "wav", "m4a", "ogg", "aac", "flac"]);
 const VIDEO_EXT = new Set(["mp4", "webm", "mov", "mkv", "avi"]);
@@ -60,9 +61,10 @@ function enhanceHtml(response) {
     .on('meta[property="og:description"]', { element(e) { e.setAttribute("content", SEO_DESCRIPTION); } })
     .on('meta[property="og:site_name"]', { element(e) { e.setAttribute("content", SEO_TERMS[3]); } })
     .on('link[rel="canonical"]', { element(e) { e.setAttribute("href", "https://senbet.1surapro25.workers.dev/"); } })
+    .on('meta[property^="og:image"], meta[name^="twitter:image"]', { element(e) { e.remove(); } })
+    .on('meta[name="twitter:card"]', { element(e) { e.setAttribute("content", "summary"); } })
     .on("head", {
       element(e) {
-        e.append('<meta property="og:image" content="https://senbet.1surapro25.workers.dev/og-image.png"><meta property="og:image:secure_url" content="https://senbet.1surapro25.workers.dev/og-image.png"><meta property="og:image:type" content="image/png"><meta property="og:image:width" content="1401"><meta property="og:image:height" content="736"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="https://senbet.1surapro25.workers.dev/og-image.png">', { html: true });
         e.append('<script type="application/ld+json">' + JSON.stringify(SEO_SCHEMA) + '</script>', { html: true });
       }
     })
@@ -91,36 +93,104 @@ function isValidTiDbHost(rawHost) {
   return true;
 }
 
+function isValidShardId(rawId) {
+  return /^[a-z0-9][a-z0-9_-]{1,62}$/i.test(String(rawId || "").trim());
+}
+
+function parseTiDbConnectionUrl(rawUrl) {
+  const str = String(rawUrl || "").trim();
+  if (!str) return null;
+  let normalized = str;
+  if (/^mysqls?:\/\//i.test(str)) normalized = "http://" + str.replace(/^mysqls?:\/\//i, "");
+  else if (/^tidb:\/\//i.test(str)) normalized = "http://" + str.replace(/^tidb:\/\//i, "");
+  else return { error: "Connection String በmysql://user:pass@host:4000/db ቅርጸት መጀመር አለበት።" };
+  try {
+    const parsed = new URL(normalized);
+    const host = sanitizeTiDbHost(parsed.hostname);
+    const portNum = parsed.port ? Number(parsed.port) : 4000;
+    const username = decodeURIComponent(parsed.username || "").trim();
+    const password = decodeURIComponent(parsed.password || "");
+    const database = decodeURIComponent(parsed.pathname || "").replace(/^\/+/, "").trim();
+    if (!isValidTiDbHost(host)) {
+      return { error: "በConnection String ውስጥ ያለው TiDB Hostname ትክክል አይደለም።" };
+    }
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { error: "የTiDB Port ቁጥር ከ1 እስከ 65535 መሆን አለበት።" };
+    }
+    if (!username || !database) {
+      return { error: "Connection String Username እና Database Name መያዝ አለበት።" };
+    }
+    return { host, port: portNum, username, password, database };
+  } catch {
+    return { error: "የConnection String ቅርጸት ትክክል አይደለም።" };
+  }
+}
+
+function shardNumericOrder(item, fallbackIdx = 0) {
+  const explicit = Number(item?.shardIndex ?? item?.shard_index);
+  if (Number.isInteger(explicit) && explicit > 0) return explicit;
+  const legacyMatch = String(item?.shardId || "").trim().match(/^org(\d{2})_s(\d+)$/i);
+  if (legacyMatch) return (Number(legacyMatch[1]) - 1) * 5 + Number(legacyMatch[2]);
+  const sMatch = String(item?.shardId || "").trim().match(/(\d+)$/);
+  if (sMatch && Number(sMatch[1]) > 0) return Number(sMatch[1]);
+  return fallbackIdx + 1;
+}
+
 function normalizeShardSlot(item, fallbackIdx = 0) {
+  const connParsed = item?.connectionUrl ? parseTiDbConnectionUrl(item.connectionUrl) : null;
+  const fromUrl = connParsed && !connParsed.error ? connParsed : {};
+
   let orgIndex = Number(item?.orgIndex);
   let starterIndex = Number(item?.starterIndex);
-  const rawId = String(item?.shardId || "").trim();
-  const idMatch = rawId.match(/^org(\d{2})_s([1-5])$/i);
-  if (idMatch) {
-    if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Number(idMatch[1]);
-    if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = Number(idMatch[2]);
+  const rawId = String(item?.shardId || "").trim().toLowerCase();
+  const legacyMatch = rawId.match(/^org(\d{2})_s([1-5])$/i);
+  if (legacyMatch) {
+    if (!Number.isInteger(orgIndex) || orgIndex < 1) orgIndex = Number(legacyMatch[1]);
+    if (!Number.isInteger(starterIndex) || starterIndex < 1) starterIndex = Number(legacyMatch[2]);
   }
-  if (!Number.isInteger(orgIndex) || orgIndex < 1 || orgIndex > 10) orgIndex = Math.min(10, Math.floor(fallbackIdx / 5) + 1);
-  if (!Number.isInteger(starterIndex) || starterIndex < 1 || starterIndex > 5) starterIndex = (fallbackIdx % 5) + 1;
-  const shardId = `org${String(orgIndex).padStart(2, "0")}_s${starterIndex}`;
+  const shardIndex = shardNumericOrder(item, fallbackIdx);
+  if (!Number.isInteger(orgIndex) || orgIndex < 1) orgIndex = Math.floor((shardIndex - 1) / 5) + 1;
+  if (!Number.isInteger(starterIndex) || starterIndex < 1) starterIndex = ((shardIndex - 1) % 5) + 1;
+
+  let shardId = "";
+  if (rawId && isValidShardId(rawId)) {
+    shardId = rawId;
+  } else if (Number.isInteger(Number(item?.orgIndex)) && Number(item?.orgIndex) >= 1 && Number(item?.orgIndex) <= 99 && Number.isInteger(Number(item?.starterIndex)) && Number(item?.starterIndex) >= 1 && Number(item?.starterIndex) <= 5) {
+    shardId = `org${String(Number(item.orgIndex)).padStart(2, "0")}_s${Number(item.starterIndex)}`;
+  } else {
+    shardId = `shard_${String(shardIndex).padStart(2, "0")}`;
+  }
+
   const maxBytes = Number(item?.maxBytes) > 0 ? Number(item.maxBytes) : SHARD_SOFT_CAP_BYTES;
+  const portNum = Number(item?.port || fromUrl.port || 4000);
+  const port = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : 4000;
   return {
     shardId,
+    shardIndex,
+    label: String(item?.label || `TiDB Shard #${shardIndex}`).trim().slice(0, 128),
+    orgEmailOrNote: String(item?.orgEmailOrNote || item?.org_email_or_note || "").trim().slice(0, 255),
     orgIndex,
     starterIndex,
-    host: sanitizeTiDbHost(item?.host),
-    username: String(item?.username || item?.user || "").trim(),
-    password: String(item?.password || ""),
-    database: String(item?.database || "").trim(),
+    host: sanitizeTiDbHost(item?.host || fromUrl.host),
+    port,
+    username: String(item?.username || item?.user || fromUrl.username || "").trim(),
+    password: String(item?.password || fromUrl.password || ""),
+    database: String(item?.database || fromUrl.database || "").trim(),
     maxBytes,
     enabled: item?.enabled !== false,
+    createdAt: item?.createdAt || item?.updatedAt || null,
     updatedAt: item?.updatedAt || null,
     updatedBy: item?.updatedBy || null
   };
 }
 
 function sortShards(list) {
-  return list.slice().sort((a, b) => (a.orgIndex - b.orgIndex) || (a.starterIndex - b.starterIndex));
+  return list.slice().sort((a, b) => {
+    const ia = Number(a.shardIndex || 999999);
+    const ib = Number(b.shardIndex || 999999);
+    if (ia !== ib) return ia - ib;
+    return String(a.shardId || "").localeCompare(String(b.shardId || ""));
+  });
 }
 
 function parseEnvTiDbShardsOptional(env) {
@@ -141,7 +211,7 @@ function parseEnvTiDbShardsOptional(env) {
   const password = String(env?.TIDB_PASSWORD || "");
   const database = String(env?.TIDB_DATABASE || "").trim();
   if (!host || !username || !password || !database) return [];
-  return [{ shardId: "org01_s1", orgIndex: 1, starterIndex: 1, host, username, password, database, maxBytes: SHARD_SOFT_CAP_BYTES, enabled: true, source: "env" }];
+  return [{ shardId: "org01_s1", shardIndex: 1, label: "TiDB Shard #1 (Primary)", orgEmailOrNote: "", orgIndex: 1, starterIndex: 1, host, port: 4000, username, password, database, maxBytes: SHARD_SOFT_CAP_BYTES, enabled: true, source: "env" }];
 }
 
 function getAllConfiguredTiDbShards(env) {
@@ -229,9 +299,9 @@ function parsePayload(value) {
 
 const CORE_TABLES = {
   users: { table: "senbet_users", columns: ["id","username","role","department","assigned_grade","full_name","created_at","payload"], values: row => [String(row.id), row.username ?? null, row.role ?? null, row.department ?? null, row.assignedGrade ?? null, row.fullName ?? null, sqlDateTime(row.createdAt), JSON.stringify(row)] },
-  resources: { table: "senbet_resources", columns: ["id","title","resource_type","target_grade","target_division","uploaded_by","group_id","part_index","part_label","part_filename","telegram_file_id","telegram_message_id","telegram_backed_up_at","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.title ?? null, row.resourceType ?? null, row.targetGrade ?? null, row.targetDivision ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
-  materials: { table: "senbet_materials", columns: ["id","department","title","file_type","uploaded_by","group_id","part_index","part_label","part_filename","telegram_file_id","telegram_message_id","telegram_backed_up_at","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.title ?? null, row.fileType ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
-  reports: { table: "senbet_reports", columns: ["id","department","submitted_by","status","title","telegram_file_id","telegram_message_id","telegram_backed_up_at","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.submittedBy == null ? null : String(row.submittedBy), row.status ?? null, row.title ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] }
+  resources: { table: "senbet_resources", columns: ["id","title","resource_type","target_grade","target_division","uploaded_by","group_id","part_index","part_label","part_filename","telegram_file_id","telegram_message_id","telegram_backed_up_at","telecloud_bucket","telecloud_object_key","telecloud_etag","telecloud_size_bytes","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.title ?? null, row.resourceType ?? null, row.targetGrade ?? null, row.targetDivision ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.telecloudBucket ?? null, row.telecloudObjectKey ?? null, row.telecloudEtag ?? null, row.telecloudSizeBytes == null ? null : Number(row.telecloudSizeBytes), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
+  materials: { table: "senbet_materials", columns: ["id","department","title","file_type","uploaded_by","group_id","part_index","part_label","part_filename","telegram_file_id","telegram_message_id","telegram_backed_up_at","telecloud_bucket","telecloud_object_key","telecloud_etag","telecloud_size_bytes","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.title ?? null, row.fileType ?? null, row.uploadedBy == null ? null : String(row.uploadedBy), row.groupId ?? null, row.partIndex == null ? null : Number(row.partIndex), row.partLabel ?? null, row.partFilename ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.telecloudBucket ?? null, row.telecloudObjectKey ?? null, row.telecloudEtag ?? null, row.telecloudSizeBytes == null ? null : Number(row.telecloudSizeBytes), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] },
+  reports: { table: "senbet_reports", columns: ["id","department","submitted_by","status","title","telegram_file_id","telegram_message_id","telegram_backed_up_at","telecloud_bucket","telecloud_object_key","telecloud_etag","telecloud_size_bytes","backup_status","created_at","expires_at","payload"], values: row => [String(row.id), row.department ?? null, row.submittedBy == null ? null : String(row.submittedBy), row.status ?? null, row.title ?? null, row.telegramFileId ?? null, row.telegramMessageId == null ? null : Number(row.telegramMessageId), sqlDateTime(row.telegramBackedUpAt), row.telecloudBucket ?? null, row.telecloudObjectKey ?? null, row.telecloudEtag ?? null, row.telecloudSizeBytes == null ? null : Number(row.telecloudSizeBytes), row.backupStatus ?? null, sqlDateTime(row.createdAt), row.expiresAt == null ? null : Number(row.expiresAt), JSON.stringify(row)] }
 };
 
 const DDL = [
@@ -243,10 +313,10 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS senbet_kv (key_name VARCHAR(512) NOT NULL PRIMARY KEY, value LONGTEXT NULL, expires_at BIGINT NULL, KEY idx_skv_expires_at (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_settings (setting_key VARCHAR(128) NOT NULL PRIMARY KEY, setting_value LONGTEXT NOT NULL, updated_by VARCHAR(255) NULL, updated_at DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_migrations (migration_key VARCHAR(64) NOT NULL PRIMARY KEY, cursor_value LONGTEXT NULL, completed TINYINT NOT NULL DEFAULT 0, processed_count BIGINT NOT NULL DEFAULT 0, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_shard_registry (shard_id VARCHAR(32) NOT NULL PRIMARY KEY, org_index INT NOT NULL, starter_index INT NOT NULL, used_bytes BIGINT NOT NULL DEFAULT 0, max_bytes BIGINT NOT NULL DEFAULT 4831838208, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE', last_checked_at DATETIME NULL, last_error TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_entity_locator (entity_type VARCHAR(48) NOT NULL, entity_id VARCHAR(191) NOT NULL, shard_id VARCHAR(32) NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (entity_type, entity_id), KEY idx_sel_shard (shard_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_drive_accounts (drive_id VARCHAR(16) NOT NULL PRIMARY KEY, label VARCHAR(64) NOT NULL, script_url TEXT NOT NULL, limit_bytes BIGINT NOT NULL DEFAULT 16106127360, usage_bytes BIGINT NOT NULL DEFAULT 0, available_bytes BIGINT NOT NULL DEFAULT 15843983360, pending_reserved_bytes BIGINT NOT NULL DEFAULT 0, pending_reserved_until BIGINT NOT NULL DEFAULT 0, mail_remaining_quota INT NOT NULL DEFAULT 100, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE', updated_at BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_material_parts (parent_kind VARCHAR(24) NOT NULL, parent_id VARCHAR(80) NOT NULL, part_index INT NOT NULL, range_unit VARCHAR(24) NULL, range_start VARCHAR(64) NULL, range_end VARCHAR(64) NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, byte_length BIGINT NOT NULL DEFAULT 0, drive_id VARCHAR(16) NULL, drive_file_id VARCHAR(191) NULL, telegram_file_id VARCHAR(191) NULL, storage_mode VARCHAR(24) NOT NULL DEFAULT 'dual', created_at DATETIME NULL, PRIMARY KEY (parent_kind, parent_id, part_index), KEY idx_smp_drive (drive_id, drive_file_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_shard_registry (shard_id VARCHAR(64) NOT NULL PRIMARY KEY, shard_index INT NOT NULL DEFAULT 1, label VARCHAR(128) NULL, org_email_or_note VARCHAR(255) NULL, org_index INT NOT NULL DEFAULT 1, starter_index INT NOT NULL DEFAULT 1, port INT NOT NULL DEFAULT 4000, used_bytes BIGINT NOT NULL DEFAULT 0, max_bytes BIGINT NOT NULL DEFAULT 4831838208, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE', last_checked_at DATETIME NULL, created_at DATETIME NULL, last_error TEXT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_entity_locator (entity_type VARCHAR(48) NOT NULL, entity_id VARCHAR(191) NOT NULL, shard_id VARCHAR(64) NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (entity_type, entity_id), KEY idx_sel_shard (shard_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_drive_accounts (drive_id VARCHAR(64) NOT NULL PRIMARY KEY, account_index INT NOT NULL DEFAULT 1, label VARCHAR(64) NOT NULL, owner_email VARCHAR(255) NULL, folder_id VARCHAR(191) NULL, script_url TEXT NOT NULL, gas_secret_token VARCHAR(255) NULL, limit_bytes BIGINT NOT NULL DEFAULT 16106127360, usage_bytes BIGINT NOT NULL DEFAULT 0, available_bytes BIGINT NOT NULL DEFAULT 15843983360, pending_reserved_bytes BIGINT NOT NULL DEFAULT 0, pending_reserved_until BIGINT NOT NULL DEFAULT 0, mail_remaining_quota INT NOT NULL DEFAULT 100, status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE', last_checked_at DATETIME NULL, created_at DATETIME NULL, updated_at BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS senbet_material_parts (parent_kind VARCHAR(24) NOT NULL, parent_id VARCHAR(80) NOT NULL, part_index INT NOT NULL, range_unit VARCHAR(24) NULL, range_start VARCHAR(64) NULL, range_end VARCHAR(64) NULL, part_label VARCHAR(127) NULL, part_filename VARCHAR(255) NULL, byte_length BIGINT NOT NULL DEFAULT 0, drive_id VARCHAR(64) NULL, drive_file_id VARCHAR(191) NULL, telegram_file_id VARCHAR(191) NULL, telecloud_bucket VARCHAR(128) NULL, telecloud_object_key VARCHAR(512) NULL, telecloud_etag VARCHAR(128) NULL, telecloud_size_bytes BIGINT NULL, storage_mode VARCHAR(24) NOT NULL DEFAULT 'dual', created_at DATETIME NULL, PRIMARY KEY (parent_kind, parent_id, part_index), KEY idx_smp_drive (drive_id, drive_file_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_password_reset_otps (id VARCHAR(64) NOT NULL PRIMARY KEY, user_id VARCHAR(191) NOT NULL, email VARCHAR(255) NOT NULL, otp_hash VARCHAR(64) NOT NULL, expires_at BIGINT NOT NULL, attempts INT NOT NULL DEFAULT 0, used_at BIGINT NULL, created_at BIGINT NOT NULL, KEY idx_spro_user (user_id), KEY idx_spro_expires (expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_finance_accounts (id VARCHAR(64) NOT NULL PRIMARY KEY, name VARCHAR(191) NOT NULL, account_type VARCHAR(32) NOT NULL DEFAULT 'cash', current_balance_cents BIGINT NOT NULL DEFAULT 0, is_active TINYINT NOT NULL DEFAULT 1, created_at DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_finance_categories (id VARCHAR(64) NOT NULL PRIMARY KEY, name VARCHAR(191) NOT NULL, tx_type VARCHAR(16) NOT NULL, dept_id VARCHAR(64) NULL, created_at DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
@@ -254,15 +324,39 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS senbet_google_drive_sync (upload_id VARCHAR(80) NOT NULL, chunk_index INT NOT NULL, file_name VARCHAR(255) NOT NULL, sync_status VARCHAR(16) NOT NULL DEFAULT 'pending', google_drive_file_id VARCHAR(191) NULL, error_message TEXT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (upload_id,chunk_index), KEY idx_sgds_status_updated (sync_status,updated_at), KEY idx_sgds_file_id (google_drive_file_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_member_contributions (member_id VARCHAR(191) NOT NULL, contribution_month CHAR(7) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'unpaid', amount DECIMAL(14,2) NOT NULL DEFAULT 0, expected_cents BIGINT NOT NULL DEFAULT 0, paid_cents BIGINT NOT NULL DEFAULT 0, transaction_id VARCHAR(64) NULL, recorded_by VARCHAR(191) NULL, paid_at DATE NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (member_id,contribution_month), KEY idx_smc_month_status (contribution_month,status), KEY idx_smc_member (member_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS senbet_audit_logs (id VARCHAR(64) NOT NULL PRIMARY KEY, actor_id VARCHAR(191) NULL, actor_name VARCHAR(255) NULL, actor_role VARCHAR(32) NULL, action VARCHAR(80) NOT NULL, entity_type VARCHAR(64) NULL, entity_id VARCHAR(191) NULL, details LONGTEXT NULL, trace_id VARCHAR(64) NULL, created_at DATETIME NOT NULL, KEY idx_sal_created (created_at), KEY idx_sal_action (action)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS senbet_system_health_logs (id VARCHAR(64) NOT NULL PRIMARY KEY, trace_id VARCHAR(64) NOT NULL, stage VARCHAR(48) NOT NULL, target_node VARCHAR(64) NOT NULL, message TEXT NOT NULL, details TEXT NULL, status_code INT NOT NULL DEFAULT 500, created_at BIGINT NOT NULL, KEY idx_sshl_created (created_at), KEY idx_sshl_stage (stage)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  "CREATE TABLE IF NOT EXISTS senbet_system_health_logs (id VARCHAR(64) NOT NULL PRIMARY KEY, trace_id VARCHAR(64) NOT NULL, stage VARCHAR(48) NOT NULL, target_node VARCHAR(64) NOT NULL, message TEXT NOT NULL, details TEXT NULL, status_code INT NOT NULL DEFAULT 500, created_at BIGINT NOT NULL, KEY idx_sshl_created (created_at), KEY idx_sshl_stage (stage)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS messages (id VARCHAR(64) NOT NULL PRIMARY KEY, shard_id VARCHAR(64) NOT NULL, msg_kind VARCHAR(16) NOT NULL DEFAULT 'MESSAGE', target_mode VARCHAR(24) NOT NULL DEFAULT 'DIRECT_USERS', target_value VARCHAR(255) NULL, sender_id VARCHAR(64) NOT NULL, sender_role VARCHAR(32) NOT NULL, title VARCHAR(255) NOT NULL, body TEXT NOT NULL, attachment_material_id BIGINT NULL, attachment_json LONGTEXT NULL, sender_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, INDEX idx_sender_created (sender_id, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS message_recipients (id VARCHAR(64) NOT NULL PRIMARY KEY, message_id VARCHAR(64) NOT NULL, recipient_id VARCHAR(64) NOT NULL, recipient_role_snapshot VARCHAR(32) NOT NULL, delivery_status VARCHAR(20) NOT NULL DEFAULT 'UNREAD', read_at DATETIME NULL, acknowledged_at DATETIME NULL, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, UNIQUE KEY uq_msg_recip (message_id, recipient_id), INDEX idx_recip_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS recipient_inbox_index (recipient_id VARCHAR(64) NOT NULL, message_id VARCHAR(64) NOT NULL, message_shard_id VARCHAR(64) NOT NULL, msg_kind VARCHAR(16) NOT NULL DEFAULT 'MESSAGE', target_mode VARCHAR(24) NOT NULL DEFAULT 'DIRECT_USERS', target_value VARCHAR(255) NULL, sender_id VARCHAR(64) NOT NULL, is_unread TINYINT(1) NOT NULL DEFAULT 1, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, PRIMARY KEY (recipient_id, message_id), INDEX idx_rii_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
 ];
 
-const SHARD_DDL = [DDL[0], DDL[1], DDL[2], DDL[3], DDL[4]];
+const SHARD_DDL = [DDL[0], DDL[1], DDL[2], DDL[3], DDL[4], DDL[20], DDL[21]];
+
+const DRIVE_ACCOUNT_COLUMN_MIGRATIONS = [
+  "account_index INT NOT NULL DEFAULT 1",
+  "owner_email VARCHAR(255) NULL",
+  "folder_id VARCHAR(191) NULL",
+  "gas_secret_token VARCHAR(255) NULL",
+  "last_checked_at DATETIME NULL",
+  "created_at DATETIME NULL"
+];
+
+const SHARD_REGISTRY_COLUMN_MIGRATIONS = [
+  "shard_index INT NOT NULL DEFAULT 1",
+  "label VARCHAR(128) NULL",
+  "org_email_or_note VARCHAR(255) NULL",
+  "port INT NOT NULL DEFAULT 4000",
+  "created_at DATETIME NULL"
+];
 
 const BACKUP_COLUMN_MIGRATIONS = [
   "telegram_file_id VARCHAR(191) NULL",
   "telegram_message_id BIGINT NULL",
   "telegram_backed_up_at DATETIME NULL",
+  "telecloud_bucket VARCHAR(128) NULL",
+  "telecloud_object_key VARCHAR(512) NULL",
+  "telecloud_etag VARCHAR(128) NULL",
+  "telecloud_size_bytes BIGINT NULL",
   "backup_status VARCHAR(32) NULL"
 ];
 
@@ -270,6 +364,8 @@ async function initDataShardSchema(shardCfg) {
   for (const stmt of SHARD_DDL) {
     await execShardSql(shardCfg, stmt);
   }
+  await execShardSql(shardCfg, "ALTER TABLE messages MODIFY COLUMN shard_id VARCHAR(64) NOT NULL").catch(() => {});
+  await execShardSql(shardCfg, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_json LONGTEXT NULL").catch(() => {});
   for (const tbl of ["senbet_resources", "senbet_materials", "senbet_reports"]) {
     for (const colDef of BACKUP_COLUMN_MIGRATIONS) {
       await execShardSql(shardCfg, `ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
@@ -283,6 +379,22 @@ async function ensureSchema(env) {
   if (!ready) {
     ready = (async () => {
       for (const statement of DDL) await sql(env, statement);
+      for (const colDef of DRIVE_ACCOUNT_COLUMN_MIGRATIONS) {
+        await sql(env, `ALTER TABLE senbet_drive_accounts ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
+      }
+      for (const colDef of SHARD_REGISTRY_COLUMN_MIGRATIONS) {
+        await sql(env, `ALTER TABLE senbet_shard_registry ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
+      }
+      for (const colDef of ["telecloud_bucket VARCHAR(128) NULL", "telecloud_object_key VARCHAR(512) NULL", "telecloud_etag VARCHAR(128) NULL", "telecloud_size_bytes BIGINT NULL"]) {
+        await sql(env, `ALTER TABLE senbet_material_parts ADD COLUMN IF NOT EXISTS ${colDef}`).catch(() => {});
+      }
+      await sql(env, "ALTER TABLE senbet_drive_accounts MODIFY COLUMN drive_id VARCHAR(64) NOT NULL").catch(() => {});
+      await sql(env, "ALTER TABLE senbet_material_parts MODIFY COLUMN drive_id VARCHAR(64) NULL").catch(() => {});
+      await sql(env, "ALTER TABLE senbet_shard_registry MODIFY COLUMN shard_id VARCHAR(64) NOT NULL").catch(() => {});
+      await sql(env, "ALTER TABLE senbet_entity_locator MODIFY COLUMN shard_id VARCHAR(64) NOT NULL").catch(() => {});
+      await sql(env, "ALTER TABLE messages MODIFY COLUMN shard_id VARCHAR(64) NOT NULL").catch(() => {});
+      await sql(env, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_json LONGTEXT NULL").catch(() => {});
+      await sql(env, "ALTER TABLE recipient_inbox_index MODIFY COLUMN message_shard_id VARCHAR(64) NOT NULL").catch(() => {});
       const shards = parseTiDbShards(env);
       const catalog = getCatalogShardConfig(env);
       for (const s of shards) {
@@ -297,8 +409,11 @@ async function ensureSchema(env) {
         }
       }
       await sql(env, "INSERT IGNORE INTO senbet_migrations (migration_key, cursor_value, completed, processed_count) VALUES (?, NULL, 0, 0)", ["kv_to_tidb_v1"]);
+      await sql(env, "INSERT IGNORE INTO senbet_migrations (migration_key, cursor_value, completed, processed_count) VALUES (?, NULL, 0, 0)", ["unified_messaging_v1"]);
       for (const s of shards) {
-        await sql(env, "INSERT IGNORE INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status) VALUES (?, ?, ?, 0, ?, 'ACTIVE')", [s.shardId, s.orgIndex, s.starterIndex, s.maxBytes || SHARD_SOFT_CAP_BYTES]);
+        await sql(env, "INSERT IGNORE INTO senbet_shard_registry (shard_id, shard_index, label, org_email_or_note, org_index, starter_index, port, used_bytes, max_bytes, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'ACTIVE', ?)", [
+          s.shardId, s.shardIndex || 1, s.label || s.shardId, s.orgEmailOrNote || null, s.orgIndex || 1, s.starterIndex || 1, s.port || 4000, s.maxBytes || SHARD_SOFT_CAP_BYTES, sqlDateTime(s.createdAt) || now()
+        ]).catch(() => {});
       }
     })();
     schemaReady.set(env, ready);
@@ -457,7 +572,7 @@ async function selectActiveShardForInsert(env) {
   const shards = parseTiDbShards(env);
   if (shards.length === 1) return shards[0];
   try {
-    const regRows = await sql(env, "SELECT shard_id, used_bytes, max_bytes, status FROM senbet_shard_registry ORDER BY org_index ASC, starter_index ASC");
+    const regRows = await sql(env, "SELECT shard_id, used_bytes, max_bytes, status FROM senbet_shard_registry ORDER BY shard_index ASC, org_index ASC, starter_index ASC");
     const byId = new Map(regRows.map((r) => [String(r.shard_id), r]));
     for (const s of shards) {
       const r = byId.get(s.shardId);
@@ -770,11 +885,24 @@ async function getOtpEmailConfig(env) {
   };
 }
 
+function driveNumericSuffix(driveId) {
+  const m = String(driveId || "").match(/(\d+)$/);
+  return m ? Number(m[1]) : 999999;
+}
+
+function isValidDriveId(driveId) {
+  return /^[A-Z0-9_-]{2,32}$/.test(String(driveId || "").trim().toUpperCase());
+}
+
 function sortDriveConfigs(list) {
   return list.slice().sort((a, b) => {
-    const na = Number(String(a.driveId || "").replace(/^D/i, "")) || 999;
-    const nb = Number(String(b.driveId || "").replace(/^D/i, "")) || 999;
-    return na - nb;
+    const ia = Number.isFinite(Number(a.accountIndex)) && Number(a.accountIndex) > 0 ? Number(a.accountIndex) : 999999;
+    const ib = Number.isFinite(Number(b.accountIndex)) && Number(b.accountIndex) > 0 ? Number(b.accountIndex) : 999999;
+    if (ia !== ib) return ia - ib;
+    const na = driveNumericSuffix(a.driveId);
+    const nb = driveNumericSuffix(b.driveId);
+    if (na !== nb) return na - nb;
+    return String(a.driveId || "").localeCompare(String(b.driveId || ""));
   });
 }
 
@@ -788,10 +916,12 @@ function parseDriveConfigs(env, defaultHmacSecret = "") {
         const parsed = list
           .map((d, i) => ({
             driveId: String(d.driveId || `D${i + 1}`).toUpperCase(),
+            accountIndex: Number(d.accountIndex || i + 1),
             label: String(d.label || `Drive #${i + 1} (${d.driveId || "D" + (i + 1)})`),
+            ownerEmail: String(d.ownerEmail || "").trim(),
             scriptUrl: String(d.scriptUrl || d.url || "").trim(),
             folderId: String(d.folderId || "").trim(),
-            hmacSecret: String(d.hmacSecret || defaultSecret || "").trim(),
+            hmacSecret: String(d.hmacSecret || d.gasSecretToken || defaultSecret || "").trim(),
             enabled: d.enabled !== false,
             source: "env"
           }))
@@ -802,7 +932,7 @@ function parseDriveConfigs(env, defaultHmacSecret = "") {
   }
   const single = String(env?.GOOGLE_DRIVE_SCRIPT_URL || "").trim();
   if (!single) return [];
-  return [{ driveId: "D1", label: "Drive #1 (Primary)", scriptUrl: single, folderId: "", hmacSecret: defaultSecret, enabled: true, source: "env" }];
+  return [{ driveId: "D1", accountIndex: 1, label: "Drive #1 (Primary)", ownerEmail: "", scriptUrl: single, folderId: "", hmacSecret: defaultSecret, enabled: true, source: "env" }];
 }
 
 function isValidDriveScriptUrl(rawUrl) {
@@ -833,19 +963,26 @@ async function getAllDriveAccountEntries(env) {
   for (const c of envConfigs) {
     byId.set(c.driveId, c);
   }
-  for (const d of adminDrives) {
+  for (let i = 0; i < adminDrives.length; i++) {
+    const d = adminDrives[i];
     const driveId = String(d.driveId || "").trim().toUpperCase();
     const scriptUrl = String(d.scriptUrl || "").trim();
     if (!driveId || !isValidDriveScriptUrl(scriptUrl)) continue;
+    const ownSecret = String(d.hmacSecret || d.gasSecretToken || "").trim();
+    const accountIndex = Number(d.accountIndex || driveNumericSuffix(driveId) || i + 1);
     byId.set(driveId, {
       driveId,
+      accountIndex: Number.isFinite(accountIndex) && accountIndex > 0 ? accountIndex : i + 1,
       label: String(d.label || `Drive #${driveId.replace(/^D/, "")}`).trim(),
+      ownerEmail: String(d.ownerEmail || "").trim(),
       scriptUrl,
       folderId: String(d.folderId || "").trim(),
-      hmacSecret: String(d.hmacSecret || defaultHmac || "").trim(),
-      hasOwnHmacSecret: Boolean(d.hmacSecret),
+      hmacSecret: ownSecret || defaultHmac,
+      hasOwnHmacSecret: Boolean(ownSecret),
       enabled: d.enabled !== false,
       source: "admin",
+      lastCheckedAt: d.lastCheckedAt || null,
+      createdAt: d.createdAt || d.updatedAt || null,
       updatedAt: d.updatedAt || null,
       updatedBy: d.updatedBy || null
     });
@@ -855,13 +992,17 @@ async function getAllDriveAccountEntries(env) {
     if (!existingD1 || existingD1.source !== "admin" || tgCfg.driveScriptSource === "admin") {
       byId.set("D1", {
         driveId: "D1",
+        accountIndex: existingD1?.accountIndex || 1,
         label: existingD1?.label || "Drive #1 (Primary)",
+        ownerEmail: existingD1?.ownerEmail || "",
         scriptUrl: tgCfg.driveScriptUrl,
         folderId: existingD1?.folderId || tgCfg.folderId || "",
         hmacSecret: existingD1?.hmacSecret || defaultHmac,
         hasOwnHmacSecret: Boolean(existingD1?.hasOwnHmacSecret),
         enabled: existingD1 ? existingD1.enabled !== false : true,
         source: tgCfg.driveScriptSource === "admin" ? "admin" : "env",
+        lastCheckedAt: existingD1?.lastCheckedAt || null,
+        createdAt: existingD1?.createdAt || tgCfg.updatedAt || null,
         updatedAt: existingD1?.updatedAt || tgCfg.updatedAt || null,
         updatedBy: existingD1?.updatedBy || tgCfg.updatedBy || null
       });
@@ -886,6 +1027,8 @@ async function getDriveQuotaMap(env) {
         if (!id) continue;
         map[id] = {
           driveId: id,
+          accountIndex: Number(r.account_index || map[id]?.accountIndex || 1),
+          ownerEmail: String(r.owner_email || map[id]?.ownerEmail || ""),
           limitBytes: Number(r.limit_bytes || 16106127360),
           usageBytes: Number(r.usage_bytes || 0),
           availableBytes: Number(r.available_bytes ?? 15843983360),
@@ -893,6 +1036,7 @@ async function getDriveQuotaMap(env) {
           pendingReservedUntil: Number(r.pending_reserved_until || 0),
           mailRemainingQuota: Number(r.mail_remaining_quota ?? 100),
           status: String(r.status || "ACTIVE"),
+          lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : (map[id]?.lastCheckedAt || null),
           updatedAt: Number(r.updated_at || 0),
           error: map[id]?.error || null
         };
@@ -913,16 +1057,18 @@ async function saveDriveQuotaRecord(env, driveId, quotaPatch) {
     pendingReservedUntil: 0,
     mailRemainingQuota: 100,
     status: "ACTIVE",
+    lastCheckedAt: null,
     updatedAt: 0,
     error: null
   };
-  const next = { ...current, ...quotaPatch, driveId, updatedAt: Date.now() };
+  const checkedAt = quotaPatch.lastCheckedAt !== undefined ? quotaPatch.lastCheckedAt : now();
+  const next = { ...current, ...quotaPatch, driveId, lastCheckedAt: checkedAt, updatedAt: Date.now() };
   existingMap[driveId] = next;
   await rawKvPut(env, "meta:drive_quotas", JSON.stringify(existingMap));
   if (hasTiDbConfig(env)) {
     await sql(
       env,
-      "UPDATE senbet_drive_accounts SET limit_bytes=?, usage_bytes=?, available_bytes=?, pending_reserved_bytes=?, pending_reserved_until=?, mail_remaining_quota=?, status=?, updated_at=? WHERE drive_id=?",
+      "UPDATE senbet_drive_accounts SET limit_bytes=?, usage_bytes=?, available_bytes=?, pending_reserved_bytes=?, pending_reserved_until=?, mail_remaining_quota=?, status=?, last_checked_at=?, updated_at=? WHERE drive_id=?",
       [
         Number(next.limitBytes),
         Number(next.usageBytes),
@@ -931,6 +1077,7 @@ async function saveDriveQuotaRecord(env, driveId, quotaPatch) {
         Number(next.pendingReservedUntil || 0),
         Number(next.mailRemainingQuota ?? 100),
         String(next.status || "ACTIVE"),
+        sqlDateTime(checkedAt) || now(),
         Number(next.updatedAt || Date.now()),
         driveId
       ]
@@ -963,9 +1110,23 @@ async function reserveDriveBytes(env, driveId, bytes) {
 
 async function syncDriveAccountsRegistry(env) {
   if (!hasTiDbConfig(env)) return;
-  const configs = await resolveDriveConfigs(env);
-  for (const cfg of configs) {
-    await sql(env, "INSERT INTO senbet_drive_accounts (drive_id, label, script_url, status) VALUES (?, ?, ?, 'ACTIVE') ON DUPLICATE KEY UPDATE label=VALUES(label), script_url=VALUES(script_url)", [cfg.driveId, cfg.label, cfg.scriptUrl]);
+  const entries = await getAllDriveAccountEntries(env);
+  for (const cfg of entries) {
+    await sql(
+      env,
+      "INSERT INTO senbet_drive_accounts (drive_id, account_index, label, owner_email, folder_id, script_url, gas_secret_token, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE account_index=VALUES(account_index), label=VALUES(label), owner_email=VALUES(owner_email), folder_id=VALUES(folder_id), script_url=VALUES(script_url), gas_secret_token=VALUES(gas_secret_token)",
+      [
+        cfg.driveId,
+        Number(cfg.accountIndex || 1),
+        cfg.label,
+        cfg.ownerEmail || null,
+        cfg.folderId || null,
+        cfg.scriptUrl,
+        cfg.hasOwnHmacSecret ? maskSecret(cfg.hmacSecret) : null,
+        cfg.enabled === false ? "DISABLED" : "ACTIVE",
+        sqlDateTime(cfg.createdAt) || now()
+      ]
+    ).catch(() => {});
   }
 }
 
@@ -978,7 +1139,7 @@ async function signGasPayload(payload, secret) {
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sigBuf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical));
   const sig = Array.from(new Uint8Array(sigBuf)).map((b) => b.toString(16).padStart(2, "0")).join("");
-  return { ...payload, ts, nonce, sig };
+  return { ...payload, token: secret, ts, nonce, sig };
 }
 
 async function fetchGoogleAppsScript(url, init = {}) {
@@ -986,7 +1147,7 @@ async function fetchGoogleAppsScript(url, init = {}) {
 }
 
 async function callDriveScript(env, driveCfg, payload) {
-  let secret = String(driveCfg?.hmacSecret || "").trim();
+  let secret = String(driveCfg?.hmacSecret || driveCfg?.gasSecretToken || "").trim();
   if (!secret) {
     const otpCfg = await getOtpEmailConfig(env).catch(() => null);
     secret = String(otpCfg?.gasHmacSecret || env?.GAS_HMAC_SECRET || "").trim();
@@ -1007,15 +1168,33 @@ async function callDriveScript(env, driveCfg, payload) {
 }
 
 async function refreshDriveQuota(env, driveCfg) {
-  const data = await callDriveScript(env, driveCfg, { action: "quota" });
+  const data = await callDriveScript(env, driveCfg, {
+    action: "quota",
+    ...(driveCfg.folderId ? { folderId: driveCfg.folderId } : {})
+  });
   if (!data.ok && data.error) throw new Error(data.error);
   const limitBytes = Number(data.limitBytes || 16106127360);
   const usageBytes = Number(data.usageBytes || 0);
   const availableBytes = Number(data.availableBytes ?? Math.max(0, limitBytes - usageBytes - 262144000));
   const mailRemaining = Number(data.mailRemainingQuota ?? 100);
   const status = availableBytes < 100 * 1024 * 1024 ? "LOW_SPACE" : "ACTIVE";
+  const checkedAt = now();
   if (hasTiDbConfig(env)) {
-    await sql(env, "INSERT INTO senbet_drive_accounts (drive_id, label, script_url, status) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE label=VALUES(label), script_url=VALUES(script_url)", [driveCfg.driveId, driveCfg.label, driveCfg.scriptUrl, status]).catch(() => {});
+    await sql(
+      env,
+      "INSERT INTO senbet_drive_accounts (drive_id, account_index, label, owner_email, folder_id, script_url, status, last_checked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE account_index=VALUES(account_index), label=VALUES(label), owner_email=VALUES(owner_email), folder_id=VALUES(folder_id), script_url=VALUES(script_url), last_checked_at=VALUES(last_checked_at)",
+      [
+        driveCfg.driveId,
+        Number(driveCfg.accountIndex || 1),
+        driveCfg.label,
+        driveCfg.ownerEmail || null,
+        driveCfg.folderId || null,
+        driveCfg.scriptUrl,
+        status,
+        checkedAt,
+        sqlDateTime(driveCfg.createdAt) || checkedAt
+      ]
+    ).catch(() => {});
   }
   await saveDriveQuotaRecord(env, driveCfg.driveId, {
     limitBytes,
@@ -1025,9 +1204,10 @@ async function refreshDriveQuota(env, driveCfg) {
     pendingReservedUntil: 0,
     mailRemainingQuota: mailRemaining,
     status,
+    lastCheckedAt: checkedAt,
     error: null
   });
-  return { driveId: driveCfg.driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota: mailRemaining, status };
+  return { driveId: driveCfg.driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota: mailRemaining, status, lastCheckedAt: checkedAt };
 }
 
 // Smart First-Fit + Gap Backfill + Group Affinity using cached quota telemetry (zero extra HTTP probes inside uploads).
@@ -1174,6 +1354,12 @@ function defaultSystemSettings() {
     telegram_bridge_notifications: false,
     registration_approval_queue: true,
     universal_exports: true,
+    student_can_message_head: false,
+    student_can_message_members: false,
+    restrict_order_to_leadership: false,
+    message_rate_limit_per_min: 20,
+    permanent_storage_provider: "TELEGRAM",
+    telecloud_enabled: false,
     updatedAt: now(),
     updatedBy: "system"
   };
@@ -1273,15 +1459,20 @@ function fileClass(name, mime = "") {
   return null;
 }
 
-function validateUpload(name, mime, size) {
+function validateUpload(name, mime, size, options = {}) {
   const ext = String(name || "").toLowerCase().split(".").pop() || "";
   if (BLOCKED_EXT.has(ext) || String(mime || "").toLowerCase().includes("text/html") || String(mime || "").toLowerCase().includes("javascript")) {
     return { error: "ይህ የፋይል ቅርጸት (.html, .js, .exe) ለደህንነት ሲባል የተከለከለ ነው።" };
   }
   const kind = fileClass(name, mime);
   if (!kind) return { error: "የተፈቀዱት የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች፣ Audio እና Video ናቸው።" };
-  const limit = kind === "audio" || kind === "video" ? MEDIA_LIMIT_BYTES : DOC_LIMIT_BYTES;
+  const limit = options?.allowLargeTelecloud
+    ? TELECLOUD_MAX_FILE_BYTES
+    : (kind === "audio" || kind === "video" ? MEDIA_LIMIT_BYTES : DOC_LIMIT_BYTES);
   if (size > limit) {
+    if (options?.allowLargeTelecloud) {
+      return { error: "ለTeleCloud ነጠላ ፋይል ከፍተኛው ገደብ 2 GB ነው።" };
+    }
     return { error: kind === "audio" || kind === "video" ? "የሚዲያ ፋይሎች (Audio/Video) እስከ 250 MB ብቻ ናቸው።" : "ሰነዶች (PDF/Word/Excel/PPT) እስከ 70 MB ብቻ ናቸው።" };
   }
   return { kind, limit };
@@ -1520,7 +1711,7 @@ function expirationTime(row) {
   return null;
 }
 function isExpired(row, at = Date.now()) {
-  if (!row || row.storageMode === "telegram_perm" || row.storageMode === "gdrive_perm" || (Array.isArray(row.telegramParts) && row.telegramParts.length > 0 && row.telegramPermanent)) {
+  if (!row || row.storageMode === "telegram_perm" || row.storageMode === "gdrive_perm" || row.storageMode === "telecloud" || row.storageMode === "both_redundant" || Boolean(row.telecloudObjectKey) || (Array.isArray(row.telegramParts) && row.telegramParts.length > 0 && row.telegramPermanent)) {
     return false;
   }
   const expires = expirationTime(row);
@@ -1672,9 +1863,256 @@ function computeBackupStatus(row) {
     (Array.isArray(row?.storageChunks) && row.storageChunks.some((c) => Boolean(c?.googleDriveFileId)))
   );
   const hasTg = Boolean(rowTelegramFileId(row));
+  const hasTc = Boolean(typeof row?.telecloudObjectKey === "string" && row.telecloudObjectKey.trim());
+  if (hasTc && hasTg) return "both_redundant";
+  if (hasTc) return "telecloud_backed_up";
   if (hasTg) return "telegram_backed_up";
   if (hasDrive) return "drive_only";
   return "pending";
+}
+
+// ---------------- Ethio telecom TeleCloud S3-Compatible Permanent Storage (AWS SigV4 Web Crypto) ----------------
+function isValidTeleCloudEndpoint(rawUrl) {
+  const str = String(rawUrl || "").trim();
+  if (!str) return false;
+  try {
+    const parsed = new URL(str);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes(".")) return false;
+    if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".localhost")) return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return false;
+    const m172 = host.match(/^172\.(\d+)\./);
+    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return false;
+    if (host.startsWith("[") && /^\[(fc|fd|fe80|::1)/i.test(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidTeleCloudBucketName(bucket) {
+  return /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(String(bucket || "").trim());
+}
+
+function normalizeTeleCloudPrefix(rawPrefix) {
+  const clean = String(rawPrefix || "").trim().replace(/^\/+/, "").replace(/\.\.+/g, "");
+  if (!clean) return "senbet/";
+  return clean.endsWith("/") ? clean : `${clean}/`;
+}
+
+async function getTeleCloudConfig(env) {
+  let saved = null;
+  try { saved = await getDbSetting(env, "telecloud_config"); } catch {}
+  if (!saved) {
+    try { saved = parsePayload(await kvGet(env, "meta:telecloud_config")); } catch {}
+  }
+  const settings = await getSystemSettings(env).catch(() => defaultSystemSettings());
+  const endpointUrl = String(saved?.endpointUrl || env?.TELECLOUD_ENDPOINT_URL || "").trim().replace(/\/+$/, "");
+  const region = String(saved?.region || env?.TELECLOUD_REGION || "af-east-1").trim();
+  const bucketName = String(saved?.bucketName || env?.TELECLOUD_BUCKET || "").trim();
+  const accessKeyId = String(saved?.accessKeyId || env?.TELECLOUD_ACCESS_KEY_ID || "").trim();
+  const secretAccessKey = String(saved?.secretAccessKey || env?.TELECLOUD_SECRET_ACCESS_KEY || "").trim();
+  const keyPrefix = normalizeTeleCloudPrefix(saved?.keyPrefix ?? env?.TELECLOUD_KEY_PREFIX ?? "senbet/");
+  const enabled = saved?.enabled !== undefined
+    ? Boolean(saved.enabled)
+    : Boolean(settings.telecloud_enabled || (endpointUrl && bucketName && accessKeyId && secretAccessKey));
+  const configured = Boolean(isValidTeleCloudEndpoint(endpointUrl) && isValidTeleCloudBucketName(bucketName) && accessKeyId && secretAccessKey);
+  const providerRaw = String(saved?.permanentStorageProvider || settings.permanent_storage_provider || "TELEGRAM").toUpperCase();
+  const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
+  const source = saved && (saved.endpointUrl || saved.bucketName || saved.accessKeyId)
+    ? "admin"
+    : (env?.TELECLOUD_ENDPOINT_URL && env?.TELECLOUD_BUCKET ? "env" : "none");
+  return {
+    enabled,
+    configured,
+    endpointUrl,
+    region: region || "af-east-1",
+    bucketName,
+    accessKeyId,
+    secretAccessKey,
+    keyPrefix,
+    permanentStorageProvider,
+    source,
+    updatedAt: saved?.updatedAt || null,
+    updatedBy: saved?.updatedBy || null
+  };
+}
+
+function rfc3986Encode(str) {
+  return encodeURIComponent(String(str)).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function encodeS3ObjectKey(key) {
+  return String(key || "").split("/").map((seg) => rfc3986Encode(seg)).join("/");
+}
+
+async function hmacSha256RawBytes(keyBytes, message) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const msgBytes = typeof message === "string" ? new TextEncoder().encode(message) : message;
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, msgBytes));
+}
+
+async function sha256HexBytes(data) {
+  const buf = data == null
+    ? new Uint8Array(0)
+    : (typeof data === "string" ? new TextEncoder().encode(data) : data);
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function formatAmzDates(date = new Date()) {
+  const iso = date.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return { amzDate: iso, dateStamp: iso.slice(0, 8) };
+}
+
+async function deriveSigV4Key(secretKey, dateStamp, region, service = "s3") {
+  const kSecret = new TextEncoder().encode("AWS4" + String(secretKey));
+  const kDate = await hmacSha256RawBytes(kSecret, dateStamp);
+  const kRegion = await hmacSha256RawBytes(kDate, region);
+  const kService = await hmacSha256RawBytes(kRegion, service);
+  return hmacSha256RawBytes(kService, "aws4_request");
+}
+
+function buildTeleCloudTarget(cfg, objectKey) {
+  const endpoint = new URL(cfg.endpointUrl);
+  const basePath = endpoint.pathname.replace(/\/+$/, "");
+  const encodedKey = encodeS3ObjectKey(objectKey.replace(/^\/+/, ""));
+  const canonicalUri = `${basePath}/${rfc3986Encode(cfg.bucketName)}/${encodedKey}`;
+  return { origin: endpoint.origin, host: endpoint.host, canonicalUri };
+}
+
+async function presignTeleCloudS3Url(cfg, { method = "GET", objectKey, queryParams = {}, expiresSeconds = 900 }) {
+  const { amzDate, dateStamp } = formatAmzDates();
+  const region = cfg.region || "af-east-1";
+  const scope = `${dateStamp}/${region}/s3/aws4_request`;
+  const target = buildTeleCloudTarget(cfg, objectKey);
+
+  const allParams = new Map();
+  for (const [k, v] of Object.entries(queryParams || {})) {
+    if (v !== undefined && v !== null && v !== "") allParams.set(String(k), String(v));
+  }
+  allParams.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+  allParams.set("X-Amz-Credential", `${cfg.accessKeyId}/${scope}`);
+  allParams.set("X-Amz-Date", amzDate);
+  allParams.set("X-Amz-Expires", String(Math.min(604800, Math.max(30, Number(expiresSeconds || 900)))));
+  allParams.set("X-Amz-SignedHeaders", "host");
+
+  const canonicalQuery = [...allParams.entries()]
+    .map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("&");
+
+  const canonicalHeaders = `host:${target.host}\n`;
+  const canonicalRequest = `${String(method).toUpperCase()}\n${target.canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\nhost\nUNSIGNED-PAYLOAD`;
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${await sha256HexBytes(canonicalRequest)}`;
+  const signingKey = await deriveSigV4Key(cfg.secretAccessKey, dateStamp, region, "s3");
+  const sigBytes = await hmacSha256RawBytes(signingKey, stringToSign);
+  const signature = Array.from(sigBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${target.origin}${target.canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+async function teleCloudSignedFetch(cfg, { method = "GET", objectKey, queryParams = {}, bodyBytes = null, contentType = "" }) {
+  const { amzDate, dateStamp } = formatAmzDates();
+  const region = cfg.region || "af-east-1";
+  const scope = `${dateStamp}/${region}/s3/aws4_request`;
+  const target = buildTeleCloudTarget(cfg, objectKey);
+  const payloadHash = await sha256HexBytes(bodyBytes);
+
+  const canonicalQuery = Object.entries(queryParams || {})
+    .filter(([, v]) => v !== undefined)
+    .map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v == null ? "" : String(v))])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("&");
+
+  const canonicalHeaders = `host:${target.host}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+  const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+  const canonicalRequest = `${String(method).toUpperCase()}\n${target.canonicalUri}\n${canonicalQuery}\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${await sha256HexBytes(canonicalRequest)}`;
+  const signingKey = await deriveSigV4Key(cfg.secretAccessKey, dateStamp, region, "s3");
+  const sigBytes = await hmacSha256RawBytes(signingKey, stringToSign);
+  const signature = Array.from(sigBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+
+  const headers = {
+    "x-amz-date": amzDate,
+    "x-amz-content-sha256": payloadHash,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+  };
+  if (contentType) headers["content-type"] = contentType;
+  const fullUrl = `${target.origin}${target.canonicalUri}${canonicalQuery ? "?" + canonicalQuery : ""}`;
+  return fetch(fullUrl, {
+    method: String(method).toUpperCase(),
+    headers,
+    ...(bodyBytes != null && !["GET", "HEAD"].includes(String(method).toUpperCase()) ? { body: bodyBytes } : {})
+  });
+}
+
+async function probeTeleCloudConnection(cfg) {
+  if (!cfg || !cfg.configured) {
+    return {
+      ok: false,
+      status: "NOT_CONFIGURED",
+      latencyMs: 0,
+      error: "የTeleCloud Endpoint URL፣ Bucket፣ Access Key እና Secret Key አልተሟሉም።"
+    };
+  }
+  const t0 = Date.now();
+  const probeKey = `${cfg.keyPrefix}__senbet_probe_${crypto.randomUUID()}.txt`;
+  try {
+    const putRes = await teleCloudSignedFetch(cfg, {
+      method: "PUT",
+      objectKey: probeKey,
+      bodyBytes: new TextEncoder().encode("senbet-telecloud-health-probe"),
+      contentType: "text/plain; charset=utf-8"
+    });
+    if (!putRes.ok) {
+      const txt = await putRes.text().catch(() => "");
+      return {
+        ok: false,
+        status: putRes.status === 403 || putRes.status === 401 ? "AUTH_ERROR" : "ERROR",
+        latencyMs: Date.now() - t0,
+        error: `TeleCloud PUT probe HTTP ${putRes.status}: ${txt.slice(0, 180) || putRes.statusText}`
+      };
+    }
+    const headRes = await teleCloudSignedFetch(cfg, { method: "HEAD", objectKey: probeKey });
+    const delRes = await teleCloudSignedFetch(cfg, { method: "DELETE", objectKey: probeKey }).catch(() => null);
+    const latencyMs = Date.now() - t0;
+    if (!headRes.ok) {
+      return {
+        ok: false,
+        status: "DEGRADED",
+        latencyMs,
+        error: `TeleCloud PUT ሰርቷል ግን HEAD probe HTTP ${headRes.status} መልሷል።`
+      };
+    }
+    if (!delRes || !delRes.ok) {
+      return {
+        ok: true,
+        status: "DEGRADED",
+        latencyMs,
+        error: "PUT/HEAD ተሳክቷል፤ የሙከራ ፋይል DELETE ማረጋገጫ ማስጠንቀቂያ አለው።"
+      };
+    }
+    return { ok: true, status: "HEALTHY", latencyMs, error: null };
+  } catch (e) {
+    return {
+      ok: false,
+      status: "UNREACHABLE",
+      latencyMs: Date.now() - t0,
+      error: `ከTeleCloud Endpoint ጋር መገናኘት አልተቻለም: ${String(e?.message || e)}`
+    };
+  }
+}
+
+async function deleteTeleCloudObject(env, row) {
+  const objectKey = String(row?.telecloudObjectKey || "").trim();
+  if (!objectKey) return;
+  const cfg = await getTeleCloudConfig(env).catch(() => null);
+  if (!cfg || !cfg.configured) return;
+  const targetCfg = row?.telecloudBucket ? { ...cfg, bucketName: String(row.telecloudBucket) } : cfg;
+  await teleCloudSignedFetch(targetCfg, { method: "DELETE", objectKey }).catch(() => null);
 }
 
 async function telegramChunkBytes(env, fileId, expectPdf = false) {
@@ -1843,6 +2281,7 @@ async function uploadBufferToDrive(env, { bytes, fileName, mimeType, deptId = ""
 }
 
 async function trashGoogleDriveFile(env, row) {
+  await deleteTeleCloudObject(env, row).catch(() => {});
   const ids = [...new Set([...(Array.isArray(row?.storageChunks) ? row.storageChunks.map((x) => x?.googleDriveFileId).filter(Boolean) : []), ...(Array.isArray(row?.googleDriveFileIds) ? row.googleDriveFileIds.filter(Boolean) : []), extractGoogleDriveFileId(row)].filter(Boolean))];
   const cfg = await getDriveConfigForId(env, row?.driveId || null);
   if (!cfg) return;
@@ -2014,6 +2453,39 @@ function bytesRangeResponse(request, bytes, contentType, dispositionHeader) {
   return new Response(bytes, { status: 200, headers: { ...baseHeaders, "content-length": String(total) } });
 }
 
+async function streamTeleCloudResponse(request, env, target, type, filename) {
+  const objectKey = String(target?.telecloudObjectKey || "").trim();
+  if (!objectKey) return null;
+  const cfg = await getTeleCloudConfig(env).catch(() => null);
+  if (!cfg || !cfg.configured) return null;
+  const targetCfg = target?.telecloudBucket ? { ...cfg, bucketName: String(target.telecloudBucket) } : cfg;
+  const contentType = target?.mimeType || mimeFor(filename);
+  const presignedGet = await presignTeleCloudS3Url(targetCfg, {
+    method: "GET",
+    objectKey,
+    expiresSeconds: 900,
+    queryParams: { "response-content-disposition": disposition(type, filename) }
+  });
+  const rangeHeader = request.headers.get("range");
+  const upstream = await fetch(presignedGet, {
+    method: "GET",
+    ...(rangeHeader ? { headers: { Range: rangeHeader } } : {})
+  });
+  if (!upstream.ok && upstream.status !== 206) return null;
+  const headers = new Headers();
+  headers.set("content-type", upstream.headers.get("content-type") || contentType);
+  headers.set("content-disposition", disposition(type, filename));
+  headers.set("cache-control", "private, no-store");
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("content-security-policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'");
+  headers.set("accept-ranges", upstream.headers.get("accept-ranges") || "bytes");
+  const len = upstream.headers.get("content-length");
+  if (len) headers.set("content-length", len);
+  const contentRange = upstream.headers.get("content-range");
+  if (contentRange) headers.set("content-range", contentRange);
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
 async function storedFileResponse(request, env, target, type, filename, entityTable = null) {
   const url = new URL(request.url);
   const rawTgPart = url.searchParams.get("tgPart");
@@ -2035,17 +2507,31 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
     }
   }
 
+  const preferTeleCloud = url.searchParams.get("source") === "telecloud" || Boolean(target.telecloudObjectKey);
   const driveIds = [...new Set([...(Array.isArray(target.storageChunks) ? target.storageChunks.map((c) => c?.googleDriveFileId).filter(Boolean) : []), ...(Array.isArray(target.googleDriveFileIds) ? target.googleDriveFileIds.filter(Boolean) : []), extractGoogleDriveFileId(target)].filter(Boolean))];
   const contentType = target.mimeType || mimeFor(filename);
   const expectPdf = isPdfMimeOrName(filename, contentType);
 
+  if (preferTeleCloud && (!driveIds.length || url.searchParams.get("source") === "telecloud")) {
+    try {
+      const tcRes = await streamTeleCloudResponse(request, env, target, type, filename);
+      if (tcRes) return tcRes;
+    } catch {}
+  }
+
   if (!driveIds.length) {
+    if (target.telecloudObjectKey) {
+      try {
+        const tcRes = await streamTeleCloudResponse(request, env, target, type, filename);
+        if (tcRes) return tcRes;
+      } catch {}
+    }
     // Attempt Telegram-to-Drive Re-hydration if permanent Telegram parts exist
     try {
       const rehydrated = await rehydrateTelegramToDrive(env, target, entityTable, filename, contentType);
       if (rehydrated) return bytesRangeResponse(request, rehydrated, contentType, disposition(type, filename));
     } catch {}
-    return err("ይህ ፋይል በGoogle Drive ላይ አልተገኘም።", 404);
+    return err("ይህ ፋይል በማከማቻ ውስጥ አልተገኘም።", 404);
   }
 
   try {
@@ -2061,6 +2547,13 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
     let off = 0; for (const p of parts) { combined.set(p, off); off += p.byteLength; }
     return bytesRangeResponse(request, combined, contentType, disposition(type, filename));
   } catch (error) {
+    // Fallback to TeleCloud full unsplit object if present!
+    if (target.telecloudObjectKey) {
+      try {
+        const tcRes = await streamTeleCloudResponse(request, env, target, type, filename);
+        if (tcRes) return tcRes;
+      } catch {}
+    }
     // Auto Re-hydrate / serve from permanent Telegram Vault whenever Drive fails or expires!
     try {
       const rehydrated = await rehydrateTelegramToDrive(env, target, entityTable, filename, contentType);
@@ -2070,7 +2563,7 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
       if (entityTable && target?.id != null) await remove(env, entityTable, target.id);
       return err("ፋይሉ ከGoogle Drive ስለተሰረዘ ከስርዓቱም ተሰርዟል።", 404);
     }
-    return err("ፋይሉን ከGoogle Drive ማውረድ አልተቻለም።", 502);
+    return err("ፋይሉን ማውረድ አልተቻለም።", 502);
   }
 }
 
@@ -2083,11 +2576,17 @@ function publicFileRecord(row, kind) {
   );
   const resolvedTgId = rowTelegramFileId(row);
   const hasTelegram = Boolean(resolvedTgId);
+  const hasTeleCloud = Boolean(typeof row.telecloudObjectKey === "string" && row.telecloudObjectKey.trim());
   const backupMeta = {
     driveBackedUp: hasDrive,
     telegramBackedUp: hasTelegram,
     telegramMessageId: row.telegramMessageId != null ? Number(row.telegramMessageId) : null,
     telegramBackedUpAt: row.telegramBackedUpAt || null,
+    telecloudBackedUp: hasTeleCloud,
+    telecloudBucket: row.telecloudBucket || null,
+    telecloudObjectKey: row.telecloudObjectKey || null,
+    telecloudEtag: row.telecloudEtag || null,
+    telecloudSizeBytes: row.telecloudSizeBytes != null ? Number(row.telecloudSizeBytes) : null,
     backupStatus: computeBackupStatus(row),
     restoreUrl: hasTelegram ? `/api/files/telegram-restore?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}` : null
   };
@@ -2111,7 +2610,7 @@ async function createStoredFile(env, body, actor) {
     const name = safeName(body.originalFileName || "");
     if (!name || !drive) return null;
     const mime = body.mimeType || mimeFor(name);
-    return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: [{ chunkIndex: 0, byteLength: 0, telegramFileId: null, googleDriveFileId: drive }], telegramParts: [], telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null, backupStatus: "drive_only", uploadId: null, driveId: body.driveId || "D1", storageMode: body.storageMode || "dual" };
+    return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: [{ chunkIndex: 0, byteLength: 0, telegramFileId: null, googleDriveFileId: drive }], telegramParts: [], telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null, telecloudBucket: null, telecloudObjectKey: null, telecloudEtag: null, telecloudSizeBytes: null, backupStatus: "drive_only", uploadId: null, driveId: body.driveId || "D1", storageMode: body.storageMode || "dual" };
   }
   const raw = await kvGet(env, "upload:" + uploadId);
   const stage = parsePayload(raw);
@@ -2132,14 +2631,18 @@ async function createStoredFile(env, body, actor) {
     fileUrl: "",
     fileName: name,
     resourceType: resourceType(name, mime, body.resourceType || body.fileType),
-    storageChunks: stage.chunks,
+    storageChunks: Array.isArray(stage.chunks) ? stage.chunks : [],
     telegramParts,
     telegramFileId: primaryTgId,
     telegramMessageId: stage.telegramMessageId ?? null,
     telegramBackedUpAt: stage.telegramBackedUpAt ?? (primaryTgId ? now() : null),
+    telecloudBucket: stage.telecloudBucket ?? null,
+    telecloudObjectKey: stage.telecloudObjectKey ?? null,
+    telecloudEtag: stage.telecloudEtag ?? null,
+    telecloudSizeBytes: stage.telecloudSizeBytes != null ? Number(stage.telecloudSizeBytes) : null,
     backupStatus: computeBackupStatus({ ...stage, telegramFileId: primaryTgId }),
     uploadId,
-    driveId: stage.driveId || "D1",
+    driveId: stage.driveId || (stage.telecloudObjectKey ? "TELECLOUD" : "D1"),
     storageMode: stage.storageMode || body.storageMode || "dual"
   };
 }
@@ -2685,6 +3188,434 @@ function computeAbsenceAlerts(attendanceRows, users) {
   return alerts.sort((a, b) => b.consecutiveAbsences - a.consecutiveAbsences);
 }
 
+// ---------------- Unified Messaging RBAC & Role-Split KV Directory Cache ----------------
+async function rebuildDirectoryCache(env) {
+  const users = await all(env, "users");
+  const active = users.filter((u) => u && u.status !== "PENDING" && u.status !== "DISABLED");
+  const slim = (u) => ({
+    id: String(u.id),
+    fullName: String(u.fullName || ""),
+    role: String(u.role || ""),
+    department: u.department || null,
+    assignedGrade: u.assignedGrade ?? null
+  });
+  const staff = [];
+  const forStudent = [];
+  const wetani = [];
+  const maekelawi = [];
+  const wetat = [];
+  for (const u of active) {
+    const s = slim(u);
+    if (u.role === "student") {
+      const div = division(Number(u.assignedGrade || 1));
+      if (div === "wetani") wetani.push(s);
+      else if (div === "maekelawi") maekelawi.push(s);
+      else wetat.push(s);
+    } else {
+      staff.push(s);
+      if (["teacher", "dept_head", "head"].includes(u.role)) {
+        forStudent.push(s);
+      }
+    }
+  }
+  const byName = (a, b) => String(a.fullName).localeCompare(String(b.fullName));
+  staff.sort(byName);
+  forStudent.sort(byName);
+  wetani.sort(byName);
+  maekelawi.sort(byName);
+  wetat.sort(byName);
+  await rawKvPut(env, "dir:staff", JSON.stringify(staff));
+  await rawKvPut(env, "dir:staff:for_student", JSON.stringify(forStudent));
+  await rawKvPut(env, "dir:students:wetani", JSON.stringify(wetani));
+  await rawKvPut(env, "dir:students:maekelawi", JSON.stringify(maekelawi));
+  await rawKvPut(env, "dir:students:wetat", JSON.stringify(wetat));
+}
+
+function canMessageTarget(actor, recipientRows, settings, msgKind = "MESSAGE", targetMode = "DIRECT_USERS") {
+  if (!actor || actor.status === "PENDING" || actor.status === "DISABLED") {
+    return { ok: false, status: 403, error: "ንቁ (ACTIVE) መለያ ያላቸው ተጠቃሚዎች ብቻ መልእክት መላክ ይችላሉ።" };
+  }
+  if (msgKind === "ORDER" && settings?.restrict_order_to_leadership) {
+    if (!["head", "deputy", "secretary", "dept_head"].includes(actor.role)) {
+      return { ok: false, status: 403, error: "ትእዛዝ (ORDER) መላክ የተፈቀደው ለአመራሮችና ለክፍል ሀላፊዎች ብቻ ነው።" };
+    }
+  }
+  if (actor.role === "student") {
+    if (targetMode !== "DIRECT_USERS") {
+      return { ok: false, status: 403, error: "ተማሪዎች ለቡድን ወይም ለሁሉም መልእክት መላክ አይችሉም።" };
+    }
+    for (const r of recipientRows) {
+      if (!r || r.status === "PENDING" || r.status === "DISABLED") {
+        return { ok: false, status: 403, error: "ንቁ (ACTIVE) ያልሆነ ተቀባይ መምረጥ አይቻልም።" };
+      }
+      if (r.role === "student") {
+        return { ok: false, status: 403, error: "ተማሪ ለተማሪ መልእክት መላክ በጥብቅ የተከለከለ ነው (403 Forbidden)።" };
+      }
+      if (r.role === "head" && !settings?.student_can_message_head) {
+        return { ok: false, status: 403, error: "ተማሪዎች ለዋና ሀላፊ መልእክት መላክ አሁን በSystem Settings ተዘግቷል።" };
+      }
+      if (["deputy", "secretary", "dept_member", "accountant"].includes(r.role) && !settings?.student_can_message_members) {
+        return { ok: false, status: 403, error: "ተማሪዎች ለመምህራን እና ለየትኛውም የስራ ክፍል ሀላፊ ብቻ መላክ ይችላሉ።" };
+      }
+    }
+    return { ok: true };
+  }
+  if (["dept_member", "accountant"].includes(actor.role)) {
+    if (!["DIRECT_USERS", "DEPARTMENT"].includes(targetMode)) {
+      return { ok: false, status: 403, error: "በስም ተቀባይ መርጠው ብቻ መላክ ይችላሉ።" };
+    }
+  } else if (actor.role === "teacher") {
+    if (!["DIRECT_USERS", "GRADE", "DIVISION"].includes(targetMode)) {
+      return { ok: false, status: 403, error: "ለተመረጡ ሰዎች ወይም ለክፍል ብቻ መላክ ይችላሉ።" };
+    }
+  } else if (actor.role === "dept_head") {
+    if (!["DIRECT_USERS", "DEPARTMENT", "GRADE", "DIVISION"].includes(targetMode)) {
+      return { ok: false, status: 403, error: "ይህን የቡድን መላኪያ ዘዴ ለመጠቀም ፈቃድ የለዎትም።" };
+    }
+  }
+  return { ok: true };
+}
+
+function formatMessageAttachmentSummary(messageId, attJson) {
+  if (!attJson) return null;
+  const att = typeof attJson === "string" ? parsePayload(attJson) : attJson;
+  if (!att || !att.fileName) return null;
+  return {
+    fileName: att.fileName,
+    resourceType: att.resourceType || "doc",
+    downloadUrl: `/api/files/download?kind=message&id=${encodeURIComponent(messageId)}`,
+    previewUrl: `/api/files/preview?kind=message&id=${encodeURIComponent(messageId)}`,
+    backupStatus: att.backupStatus || computeBackupStatus(att),
+    driveBackedUp: Boolean((Array.isArray(att.googleDriveFileIds) && att.googleDriveFileIds.some(Boolean)) || (Array.isArray(att.storageChunks) && att.storageChunks.some((c) => Boolean(c?.googleDriveFileId)))),
+    telegramBackedUp: Boolean(att.telegramFileId || (Array.isArray(att.telegramParts) && att.telegramParts.some((p) => Boolean(p?.telegramFileId)))),
+    telecloudBackedUp: Boolean(att.telecloudObjectKey)
+  };
+}
+
+async function migrateLegacyMessagingToUnifiedTables(env) {
+  if (!hasTiDbConfig(env)) return;
+  const stateRows = await sql(env, "SELECT completed FROM senbet_migrations WHERE migration_key = ? LIMIT 1", ["unified_messaging_v1"]).catch(() => []);
+  if (Number(stateRows[0]?.completed || 0) === 1) return;
+
+  const users = await all(env, "users");
+  const activeUsers = users.filter((u) => u && u.status !== "PENDING" && u.status !== "DISABLED");
+  const legacyMessages = await all(env, "messages").catch(() => []);
+  const legacyDirectives = await all(env, "directives").catch(() => []);
+  const catalogShard = getCatalogShardConfig(env);
+
+  for (const m of legacyMessages) {
+    const messageId = `legmsg_${m.id}`;
+    const existing = await execShardSql(catalogShard, "SELECT id FROM messages WHERE id = ? LIMIT 1", [messageId]).catch(() => []);
+    if (existing.length) continue;
+    const sender = users.find((u) => String(u.id) === String(m.senderId));
+    const targetModeMap = { all: "ALL", division: "DIVISION", grade: "GRADE", department: "DEPARTMENT", teachers: "TEACHERS" };
+    const targetMode = targetModeMap[String(m.targetType || "").toLowerCase()] || "ALL";
+    const targetValue = m.targetValue != null ? String(m.targetValue) : null;
+    const createdAt = sqlDateTime(m.createdAt) || now();
+    await execShardSql(
+      catalogShard,
+      "INSERT IGNORE INTO messages (id, shard_id, msg_kind, target_mode, target_value, sender_id, sender_role, title, body, attachment_material_id, attachment_json, sender_deleted_at, created_at) VALUES (?, ?, 'MESSAGE', ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+      [messageId, catalogShard.shardId, targetMode, targetValue, String(m.senderId || "1"), sender?.role || "head", String(m.title || "").slice(0, 250), String(m.body || ""), createdAt]
+    );
+    const recips = activeUsers.filter((u) => {
+      if (String(u.id) === String(m.senderId)) return false;
+      if (targetMode === "ALL") return true;
+      if (targetMode === "TEACHERS") return u.role === "teacher";
+      if (targetMode === "DIVISION") return u.assignedGrade && division(u.assignedGrade) === targetValue;
+      if (targetMode === "GRADE") return Number(u.assignedGrade) === Number(targetValue);
+      if (targetMode === "DEPARTMENT") return u.department === targetValue;
+      return false;
+    });
+    if (recips.length) {
+      const rv = [], rp = [], iv = [], ip = [];
+      for (const r of recips) {
+        rv.push("(?, ?, ?, ?, 'READ', ?, NULL, NULL, ?)");
+        rp.push("mr_" + crypto.randomUUID().replace(/-/g, "").slice(0, 18), messageId, String(r.id), String(r.role), createdAt, createdAt);
+        iv.push("(?, ?, ?, 'MESSAGE', ?, ?, ?, 0, NULL, ?)");
+        ip.push(String(r.id), messageId, catalogShard.shardId, targetMode, targetValue, String(m.senderId || "1"), createdAt);
+      }
+      await execShardSql(catalogShard, `INSERT IGNORE INTO message_recipients (id, message_id, recipient_id, recipient_role_snapshot, delivery_status, read_at, acknowledged_at, recipient_deleted_at, created_at) VALUES ${rv.join(",")}`, rp);
+      await execShardSql(catalogShard, `INSERT IGNORE INTO recipient_inbox_index (recipient_id, message_id, message_shard_id, msg_kind, target_mode, target_value, sender_id, is_unread, recipient_deleted_at, created_at) VALUES ${iv.join(",")}`, ip);
+    }
+  }
+
+  for (const d of legacyDirectives) {
+    const messageId = `legdir_${d.id}`;
+    const existing = await execShardSql(catalogShard, "SELECT id FROM messages WHERE id = ? LIMIT 1", [messageId]).catch(() => []);
+    if (existing.length) continue;
+    const sender = users.find((u) => String(u.id) === String(d.senderId));
+    const createdAt = sqlDateTime(d.createdAt) || now();
+    await execShardSql(
+      catalogShard,
+      "INSERT IGNORE INTO messages (id, shard_id, msg_kind, target_mode, target_value, sender_id, sender_role, title, body, attachment_material_id, attachment_json, sender_deleted_at, created_at) VALUES (?, ?, 'ORDER', 'DEPARTMENT', ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+      [messageId, catalogShard.shardId, String(d.targetDepartment || ""), String(d.senderId || "1"), sender?.role || "head", String(d.title || "").slice(0, 250), String(d.body || ""), createdAt]
+    );
+    const recips = activeUsers.filter((u) => {
+      if (String(u.id) === String(d.senderId)) return false;
+      if (u.department !== d.targetDepartment) return false;
+      if (d.targetScope === "dept_head") return u.role === "dept_head";
+      return ["dept_head", "dept_member"].includes(u.role);
+    });
+    if (recips.length) {
+      const ack = d.status === "acknowledged";
+      const rv = [], rp = [], iv = [], ip = [];
+      for (const r of recips) {
+        rv.push("(?, ?, ?, ?, ?, ?, ?, NULL, ?)");
+        rp.push("mr_" + crypto.randomUUID().replace(/-/g, "").slice(0, 18), messageId, String(r.id), String(r.role), ack ? "ACKNOWLEDGED" : "UNREAD", ack ? createdAt : null, ack ? createdAt : null, createdAt);
+        iv.push("(?, ?, ?, 'ORDER', 'DEPARTMENT', ?, ?, ?, NULL, ?)");
+        ip.push(String(r.id), messageId, catalogShard.shardId, String(d.targetDepartment || ""), String(d.senderId || "1"), ack ? 0 : 1, createdAt);
+      }
+      await execShardSql(catalogShard, `INSERT IGNORE INTO message_recipients (id, message_id, recipient_id, recipient_role_snapshot, delivery_status, read_at, acknowledged_at, recipient_deleted_at, created_at) VALUES ${rv.join(",")}`, rp);
+      await execShardSql(catalogShard, `INSERT IGNORE INTO recipient_inbox_index (recipient_id, message_id, message_shard_id, msg_kind, target_mode, target_value, sender_id, is_unread, recipient_deleted_at, created_at) VALUES ${iv.join(",")}`, ip);
+    }
+  }
+
+  await sql(env, "INSERT INTO senbet_migrations (migration_key, cursor_value, completed, processed_count) VALUES ('unified_messaging_v1', NULL, 1, ?) ON DUPLICATE KEY UPDATE completed=1, processed_count=VALUES(processed_count)", [legacyMessages.length + legacyDirectives.length]).catch(() => {});
+}
+
+async function findUnifiedMessageForActor(env, msgId, actor) {
+  if (hasTiDbConfig(env)) {
+    const loc = await locateEntityShardRecord(env, "message", msgId);
+    const rows = await execShardSql(loc.shard, "SELECT * FROM messages WHERE id = ? LIMIT 1", [msgId]).catch(() => []);
+    const m = rows[0];
+    if (!m) return null;
+    const isSender = String(m.sender_id) === String(actor.id);
+    const recipRows = await execShardSql(loc.shard, "SELECT recipient_id FROM message_recipients WHERE message_id = ? AND recipient_id = ? AND recipient_deleted_at IS NULL LIMIT 1", [msgId, String(actor.id)]).catch(() => []);
+    if (!isSender && !recipRows[0] && !ADMIN_STAFF_ROLES.includes(actor.role)) {
+      return { forbidden: true };
+    }
+    return { id: m.id, attachment: parsePayload(m.attachment_json) };
+  }
+  const kvMsg = parsePayload(await kvGet(env, `umsg:${msgId}`));
+  if (!kvMsg) return null;
+  const isSender = String(kvMsg.senderId) === String(actor.id);
+  const isRecip = (kvMsg.recipients || []).some((r) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
+  if (!isSender && !isRecip && !ADMIN_STAFF_ROLES.includes(actor.role)) return { forbidden: true };
+  return { id: kvMsg.id, attachment: kvMsg.attachment };
+}
+
+async function fetchUnifiedInbox(env, actor, { limit = 50, offset = 0, kindFilter = "" } = {}) {
+  const users = await all(env, "users");
+  const userById = new Map(users.map((u) => [String(u.id), u]));
+
+  if (!hasTiDbConfig(env)) {
+    const idList = parsePayload(await kvGet(env, "meta:umsg_ids")) || [];
+    const items = [];
+    for (const msgId of idList) {
+      const m = parsePayload(await kvGet(env, `umsg:${msgId}`));
+      if (!m) continue;
+      if (kindFilter && kindFilter !== "ALL" && m.msgKind !== kindFilter) continue;
+      const rec = (m.recipients || []).find((r) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
+      if (!rec) continue;
+      const sender = userById.get(String(m.senderId));
+      items.push({
+        id: m.id,
+        shardId: m.shardId,
+        msgKind: m.msgKind,
+        targetMode: m.targetMode,
+        targetValue: m.targetValue,
+        senderId: String(m.senderId),
+        senderName: sender?.fullName || "",
+        senderRole: sender?.role || m.senderRole || "",
+        senderDepartment: sender?.department || null,
+        title: m.title,
+        body: m.body,
+        attachmentMaterialId: m.attachmentMaterialId ?? null,
+        attachment: formatMessageAttachmentSummary(m.id, m.attachment),
+        deliveryStatus: rec.deliveryStatus || "UNREAD",
+        readAt: rec.readAt || null,
+        acknowledgedAt: rec.acknowledgedAt || null,
+        createdAt: m.createdAt
+      });
+    }
+    const unreadCount = items.filter((x) => x.deliveryStatus === "UNREAD").length;
+    const paged = items.slice(offset, offset + limit);
+    return { messages: paged, unreadCount, total: items.length };
+  }
+
+  const countRows = await sql(
+    env,
+    "SELECT COUNT(*) AS cnt, SUM(CASE WHEN is_unread = 1 THEN 1 ELSE 0 END) AS unread_cnt FROM recipient_inbox_index WHERE recipient_id = ? AND recipient_deleted_at IS NULL",
+    [String(actor.id)]
+  ).catch(() => [{ cnt: 0, unread_cnt: 0 }]);
+
+  const idxSql = kindFilter && ["MESSAGE", "ORDER"].includes(kindFilter)
+    ? "SELECT recipient_id, message_id, message_shard_id, msg_kind, is_unread FROM recipient_inbox_index WHERE recipient_id = ? AND recipient_deleted_at IS NULL AND msg_kind = ? ORDER BY created_at DESC LIMIT ? OFFSET ?"
+    : "SELECT recipient_id, message_id, message_shard_id, msg_kind, is_unread FROM recipient_inbox_index WHERE recipient_id = ? AND recipient_deleted_at IS NULL ORDER BY created_at DESC LIMIT ? OFFSET ?";
+  const idxParams = kindFilter && ["MESSAGE", "ORDER"].includes(kindFilter)
+    ? [String(actor.id), kindFilter, limit, offset]
+    : [String(actor.id), limit, offset];
+  const idxRows = await sql(env, idxSql, idxParams).catch(() => []);
+  if (!idxRows.length) {
+    return { messages: [], unreadCount: Number(countRows[0]?.unread_cnt || 0), total: Number(countRows[0]?.cnt || 0) };
+  }
+
+  const byShard = new Map();
+  for (const r of idxRows) {
+    const sid = String(r.message_shard_id || "org01_s1");
+    if (!byShard.has(sid)) byShard.set(sid, []);
+    byShard.get(sid).push(String(r.message_id));
+  }
+
+  const rowByMsgId = new Map();
+  for (const [sid, msgIds] of byShard.entries()) {
+    const shard = getShardConfigById(env, sid);
+    const ph = msgIds.map(() => "?").join(",");
+    const joined = await execShardSql(
+      shard,
+      `SELECT m.id, m.shard_id, m.msg_kind, m.target_mode, m.target_value, m.sender_id, m.sender_role, m.title, m.body, m.attachment_material_id, m.attachment_json, m.created_at, r.delivery_status, r.read_at, r.acknowledged_at
+       FROM messages m
+       INNER JOIN message_recipients r ON r.message_id = m.id AND r.recipient_id = ?
+       WHERE m.id IN (${ph}) AND r.recipient_deleted_at IS NULL`,
+      [String(actor.id), ...msgIds]
+    ).catch(() => []);
+    for (const item of joined) rowByMsgId.set(String(item.id), item);
+  }
+
+  const messages = [];
+  for (const idx of idxRows) {
+    const m = rowByMsgId.get(String(idx.message_id));
+    if (!m) continue;
+    const sender = userById.get(String(m.sender_id));
+    messages.push({
+      id: m.id,
+      shardId: m.shard_id,
+      msgKind: m.msg_kind,
+      targetMode: m.target_mode,
+      targetValue: m.target_value,
+      senderId: String(m.sender_id),
+      senderName: sender?.fullName || "",
+      senderRole: sender?.role || m.sender_role || "",
+      senderDepartment: sender?.department || null,
+      title: m.title,
+      body: m.body,
+      attachmentMaterialId: m.attachment_material_id != null ? Number(m.attachment_material_id) : null,
+      attachment: formatMessageAttachmentSummary(m.id, m.attachment_json),
+      deliveryStatus: m.delivery_status || (Number(idx.is_unread) === 1 ? "UNREAD" : "READ"),
+      readAt: m.read_at || null,
+      acknowledgedAt: m.acknowledged_at || null,
+      createdAt: m.created_at
+    });
+  }
+
+  return {
+    messages,
+    unreadCount: Number(countRows[0]?.unread_cnt || 0),
+    total: Number(countRows[0]?.cnt || 0)
+  };
+}
+
+async function fetchUnifiedSentMessages(env, actor, { limit = 50, offset = 0 } = {}) {
+  const users = await all(env, "users");
+  const userById = new Map(users.map((u) => [String(u.id), u]));
+
+  if (!hasTiDbConfig(env)) {
+    const idList = parsePayload(await kvGet(env, "meta:umsg_ids")) || [];
+    const sent = [];
+    for (const msgId of idList) {
+      const m = parsePayload(await kvGet(env, `umsg:${msgId}`));
+      if (!m || m.senderDeletedAt || String(m.senderId) !== String(actor.id)) continue;
+      const recipients = (m.recipients || []).map((r) => ({
+        recipientId: String(r.recipientId),
+        recipientName: userById.get(String(r.recipientId))?.fullName || r.recipientName || "",
+        recipientRoleSnapshot: r.recipientRoleSnapshot || "",
+        deliveryStatus: r.deliveryStatus || "UNREAD",
+        readAt: r.readAt || null,
+        acknowledgedAt: r.acknowledgedAt || null
+      }));
+      sent.push({
+        id: m.id,
+        shardId: m.shardId,
+        msgKind: m.msgKind,
+        targetMode: m.targetMode,
+        targetValue: m.targetValue,
+        senderId: String(m.senderId),
+        senderName: actor.fullName,
+        senderRole: actor.role,
+        senderDepartment: actor.department || null,
+        title: m.title,
+        body: m.body,
+        attachmentMaterialId: m.attachmentMaterialId ?? null,
+        attachment: formatMessageAttachmentSummary(m.id, m.attachment),
+        createdAt: m.createdAt,
+        recipients,
+        recipientCount: recipients.length,
+        readCount: recipients.filter((x) => x.deliveryStatus === "READ" || x.deliveryStatus === "ACKNOWLEDGED").length,
+        acknowledgedCount: recipients.filter((x) => x.deliveryStatus === "ACKNOWLEDGED").length
+      });
+    }
+    return { messages: sent.slice(offset, offset + limit), total: sent.length };
+  }
+
+  const shards = parseTiDbShards(env);
+  const sentHeaders = [];
+  for (const s of shards) {
+    const rows = await execShardSql(
+      s,
+      "SELECT id, shard_id, msg_kind, target_mode, target_value, sender_id, sender_role, title, body, attachment_material_id, attachment_json, created_at FROM messages WHERE sender_id = ? AND sender_deleted_at IS NULL ORDER BY created_at DESC LIMIT ?",
+      [String(actor.id), limit + offset]
+    ).catch(() => []);
+    for (const r of rows) sentHeaders.push({ ...r, _shard: s });
+  }
+  sentHeaders.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  const paged = sentHeaders.slice(offset, offset + limit);
+  if (!paged.length) return { messages: [], total: sentHeaders.length };
+
+  const byShard = new Map();
+  for (const m of paged) {
+    const sid = String(m.shard_id || m._shard.shardId);
+    if (!byShard.has(sid)) byShard.set(sid, { shard: m._shard, ids: [] });
+    byShard.get(sid).ids.push(String(m.id));
+  }
+
+  const recipByMsg = new Map();
+  for (const { shard, ids } of byShard.values()) {
+    const ph = ids.map(() => "?").join(",");
+    const recRows = await execShardSql(
+      shard,
+      `SELECT message_id, recipient_id, recipient_role_snapshot, delivery_status, read_at, acknowledged_at FROM message_recipients WHERE message_id IN (${ph})`,
+      ids
+    ).catch(() => []);
+    for (const rr of recRows) {
+      const k = String(rr.message_id);
+      if (!recipByMsg.has(k)) recipByMsg.set(k, []);
+      recipByMsg.get(k).push({
+        recipientId: String(rr.recipient_id),
+        recipientName: userById.get(String(rr.recipient_id))?.fullName || "",
+        recipientRoleSnapshot: rr.recipient_role_snapshot || "",
+        deliveryStatus: rr.delivery_status || "UNREAD",
+        readAt: rr.read_at || null,
+        acknowledgedAt: rr.acknowledged_at || null
+      });
+    }
+  }
+
+  const messages = paged.map((m) => {
+    const recipients = recipByMsg.get(String(m.id)) || [];
+    return {
+      id: m.id,
+      shardId: m.shard_id,
+      msgKind: m.msg_kind,
+      targetMode: m.target_mode,
+      targetValue: m.target_value,
+      senderId: String(m.sender_id),
+      senderName: actor.fullName,
+      senderRole: actor.role,
+      senderDepartment: actor.department || null,
+      title: m.title,
+      body: m.body,
+      attachmentMaterialId: m.attachment_material_id != null ? Number(m.attachment_material_id) : null,
+      attachment: formatMessageAttachmentSummary(m.id, m.attachment_json),
+      createdAt: m.created_at,
+      recipients,
+      recipientCount: recipients.length,
+      readCount: recipients.filter((x) => x.deliveryStatus === "READ" || x.deliveryStatus === "ACKNOWLEDGED").length,
+      acknowledgedCount: recipients.filter((x) => x.deliveryStatus === "ACKNOWLEDGED").length
+    };
+  });
+  return { messages, total: sentHeaders.length };
+}
+
 // ---------------- Main Router ----------------
 async function handler(request, env, ctx) {
   const url = new URL(request.url), path = url.pathname, method = request.method;
@@ -2692,17 +3623,6 @@ async function handler(request, env, ctx) {
 
   if (method === "GET" && path === "/googleba7f61ba454e7933.html") {
     return new Response("google-site-verification: googleba7f61ba454e7933.html", { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" } });
-  }
-  if (method === "GET" && path === "/og-image.png") {
-    if (env.ASSETS) {
-      const assetRes = await env.ASSETS.fetch(new Request(new URL("/og-image.png", request.url)));
-      if (assetRes && assetRes.ok) {
-        return new Response(assetRes.body, { status: 200, headers: { "content-type": "image/png", "cache-control": "public, max-age=86400", "x-content-type-options": "nosniff" } });
-      }
-    }
-    const upstream = await fetch("https://raw.githubusercontent.com/surapro25-sketch/senbet/main/src/assets/images/senbet-og-image.png", { cf: { cacheEverything: true, cacheTtl: 86400 } });
-    if (!upstream.ok) return new Response("Not found.", { status: 404 });
-    return new Response(upstream.body, { status: 200, headers: { "content-type": "image/png", "cache-control": "public, max-age=86400", "x-content-type-options": "nosniff" } });
   }
   if (method === "GET" && path === "/robots.txt") {
     return new Response("User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: https://senbet.1surapro25.workers.dev/sitemap.xml\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -2755,6 +3675,18 @@ async function handler(request, env, ctx) {
       };
       return storedFileResponse(request, env, target, mode, target.fileName, null);
     }
+    if (entityKind === "message") {
+      const a = await auth(request, env);
+      if (a.error) return err(a.error, a.status);
+      const actor = a.user;
+      if (actor.status === "PENDING") return err("ፈቃድ የለዎትም።", 403);
+      const msgRow = await findUnifiedMessageForActor(env, String(id), actor);
+      if (msgRow?.forbidden) return err("ይህን አባሪ ለማየት ፈቃድ የለዎትም።", 403);
+      if (!msgRow || !msgRow.attachment) return err("ፋይሉ አልተገኘም።", 404);
+      const att = msgRow.attachment;
+      const fname = preserveFileName(att.fileName || (mode === "inline" ? "attachment" : "download"));
+      return storedFileResponse(request, env, { ...att, id: msgRow.id, fileName: fname }, mode, fname, null);
+    }
     const table = entityKind === "resource" ? "resources" : entityKind === "material" ? "materials" : entityKind === "report" ? "reports" : null;
     if (table && mode === "attachment") await purgeExpiredTable(env, table);
     const target = await get(env, table || "resources", Number(id));
@@ -2781,10 +3713,17 @@ async function handler(request, env, ctx) {
 
   // Parse request body
   let body = {};
+  let rawJsonBodySize = 0;
   if (["POST", "PATCH", "PUT"].includes(method)) {
     const ct = request.headers.get("content-type") || "";
-    if (ct.includes("application/json")) body = await request.json().catch(() => ({}));
-    else if (ct.includes("multipart/form-data")) {
+    if (ct.includes("application/json")) {
+      const rawText = await request.text().catch(() => "");
+      rawJsonBodySize = rawText.length;
+      if (path === "/api/messages" && rawJsonBodySize > 65536) {
+        return err("የመልእክቱ የJSON መጠን ከ64 KB መብለጥ የለበትም።", 413);
+      }
+      try { body = rawText ? JSON.parse(rawText) : {}; } catch { body = {}; }
+    } else if (ct.includes("multipart/form-data")) {
       const f = await request.formData();
       for (const [k, v] of f.entries()) {
         if (typeof v === "string") body[k] = v;
@@ -3043,6 +3982,10 @@ async function handler(request, env, ctx) {
   if (path === "/api/system-settings" && (method === "PUT" || method === "PATCH")) {
     if (actor.role !== "head") return err("የስርዓት ማስተካከያዎችን መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
     const current = await getSystemSettings(env);
+    const providerRaw = body.permanent_storage_provider !== undefined ? String(body.permanent_storage_provider).toUpperCase() : current.permanent_storage_provider;
+    const permanent_storage_provider = ["TELEGRAM", "TELECLOUD", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
+    const rateLimitRaw = body.message_rate_limit_per_min !== undefined ? Number(body.message_rate_limit_per_min) : Number(current.message_rate_limit_per_min || 20);
+    const message_rate_limit_per_min = Number.isFinite(rateLimitRaw) ? Math.max(1, Math.min(120, Math.round(rateLimitRaw))) : 20;
     const next = {
       ...current,
       ...(body.ethiopian_calendar !== undefined ? { ethiopian_calendar: Boolean(body.ethiopian_calendar) } : {}),
@@ -3050,11 +3993,34 @@ async function handler(request, env, ctx) {
       ...(body.telegram_bridge_notifications !== undefined ? { telegram_bridge_notifications: Boolean(body.telegram_bridge_notifications) } : {}),
       ...(body.registration_approval_queue !== undefined ? { registration_approval_queue: Boolean(body.registration_approval_queue) } : {}),
       ...(body.universal_exports !== undefined ? { universal_exports: Boolean(body.universal_exports) } : {}),
+      ...(body.student_can_message_head !== undefined ? { student_can_message_head: Boolean(body.student_can_message_head) } : {}),
+      ...(body.student_can_message_members !== undefined ? { student_can_message_members: Boolean(body.student_can_message_members) } : {}),
+      ...(body.restrict_order_to_leadership !== undefined ? { restrict_order_to_leadership: Boolean(body.restrict_order_to_leadership) } : {}),
+      message_rate_limit_per_min,
+      permanent_storage_provider,
+      ...(body.telecloud_enabled !== undefined ? { telecloud_enabled: Boolean(body.telecloud_enabled) } : {}),
       updatedAt: now(),
       updatedBy: actor.fullName
     };
     await setDbSetting(env, "portal", next, actor.fullName);
     await kvPut(env, "meta:system_settings", JSON.stringify(next));
+    if (body.telecloud_enabled !== undefined || body.permanent_storage_provider !== undefined) {
+      const savedTc = (await getDbSetting(env, "telecloud_config").catch(() => null)) || parsePayload(await kvGet(env, "meta:telecloud_config")) || {};
+      if (savedTc && typeof savedTc === "object") {
+        const syncedTc = {
+          ...savedTc,
+          ...(body.telecloud_enabled !== undefined ? { enabled: Boolean(body.telecloud_enabled) } : {}),
+          ...(body.permanent_storage_provider !== undefined ? { permanentStorageProvider: permanent_storage_provider } : {}),
+          updatedAt: now(),
+          updatedBy: actor.fullName
+        };
+        await setDbSetting(env, "telecloud_config", syncedTc, actor.fullName).catch(() => {});
+        await kvPut(env, "meta:telecloud_config", JSON.stringify(syncedTc)).catch(() => {});
+      }
+    }
+    if (body.student_can_message_head !== undefined || body.student_can_message_members !== undefined) {
+      await rebuildDirectoryCache(env).catch(() => {});
+    }
     await recordAuditLog(env, actor, "SYSTEM_SETTINGS_UPDATE", "system_settings", "global", next, traceId);
     return json({ settings: next });
   }
@@ -3092,8 +4058,8 @@ async function handler(request, env, ctx) {
           errorMsg = null;
           lastCheckedAt = now();
           if (hasTiDbConfig(env)) {
-            await sql(env, "INSERT INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status, last_checked_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE used_bytes=VALUES(used_bytes), max_bytes=VALUES(max_bytes), status=VALUES(status), last_checked_at=VALUES(last_checked_at), last_error=NULL", [
-              s.shardId, s.orgIndex, s.starterIndex, usedBytes, maxBytes, status, lastCheckedAt
+            await sql(env, "INSERT INTO senbet_shard_registry (shard_id, shard_index, label, org_email_or_note, org_index, starter_index, port, used_bytes, max_bytes, status, last_checked_at, created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE shard_index=VALUES(shard_index), label=VALUES(label), org_email_or_note=VALUES(org_email_or_note), port=VALUES(port), used_bytes=VALUES(used_bytes), max_bytes=VALUES(max_bytes), status=VALUES(status), last_checked_at=VALUES(last_checked_at), last_error=NULL", [
+              s.shardId, s.shardIndex || 1, s.label || s.shardId, s.orgEmailOrNote || null, s.orgIndex || 1, s.starterIndex || 1, s.port || 4000, usedBytes, maxBytes, status, lastCheckedAt, sqlDateTime(s.createdAt) || lastCheckedAt
             ]).catch(() => {});
           }
         } catch (e) {
@@ -3111,9 +4077,13 @@ async function handler(request, env, ctx) {
 
       shardResults.push({
         shardId: s.shardId,
+        shardIndex: s.shardIndex || 1,
+        label: s.label || `TiDB Shard #${s.shardIndex || 1}`,
+        orgEmailOrNote: s.orgEmailOrNote || "",
         orgIndex: s.orgIndex,
         starterIndex: s.starterIndex,
         host: s.host,
+        port: s.port || 4000,
         username: s.username,
         database: s.database,
         usedBytes,
@@ -3123,9 +4093,11 @@ async function handler(request, env, ctx) {
         source: s.source || "admin",
         passwordConfigured: Boolean(s.password),
         passwordMask: maskSecret(s.password),
+        connectionUrlConfigured: Boolean(s.password),
         status,
         latencyMs,
         lastCheckedAt,
+        createdAt: s.createdAt || null,
         error: errorMsg
       });
     }
@@ -3169,7 +4141,9 @@ async function handler(request, env, ctx) {
 
       driveResults.push({
         driveId: d.driveId,
+        accountIndex: Number(d.accountIndex || driveNumericSuffix(d.driveId) || 1),
         label: d.label,
+        ownerEmail: d.ownerEmail || q?.ownerEmail || "",
         scriptUrl: d.scriptUrl,
         folderId: d.folderId || "",
         enabled: d.enabled !== false,
@@ -3183,6 +4157,7 @@ async function handler(request, env, ctx) {
         pendingReservedUntil,
         mailRemainingQuota,
         status,
+        lastCheckedAt: q?.lastCheckedAt || d.lastCheckedAt || null,
         updatedAt: d.updatedAt || null,
         error: errorMsg
       });
@@ -3197,9 +4172,10 @@ async function handler(request, env, ctx) {
       tidb: {
         configuredCount: shardResults.length,
         activeCount: enabledShards.length,
-        maxShards: 50,
+        unlimited: true,
+        maxShards: null,
         physicalCapacityBytes: enabledShards.length * 5 * 1024 * 1024 * 1024,
-        maxPossibleBytes: 50 * 5 * 1024 * 1024 * 1024,
+        maxPossibleBytes: null,
         softCapTotalBytes: enabledShards.reduce((sum, s) => sum + s.maxBytes, 0),
         totalUsedBytes: enabledShards.reduce((sum, s) => sum + s.usedBytes, 0),
         activeWriteShardId: activeWriteShard?.shardId || null
@@ -3226,17 +4202,22 @@ async function handler(request, env, ctx) {
 
   if (path === "/api/admin/tidb-shards/test" && method === "POST") {
     if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
-    const slot = normalizeShardSlot(body);
-    let password = typeof body.password === "string" ? body.password : "";
+    if (body.connectionUrl) {
+      const parsedConn = parseTiDbConnectionUrl(body.connectionUrl);
+      if (parsedConn?.error) return err(parsedConn.error, 400);
+    }
+    const existingAll = getAllConfiguredTiDbShards(env);
+    const slot = normalizeShardSlot(body, existingAll.length);
+    let password = slot.password;
     if (!password) {
-      const existing = getAllConfiguredTiDbShards(env).find((s) => s.shardId === slot.shardId);
+      const existing = existingAll.find((s) => s.shardId === slot.shardId);
       password = existing?.password || "";
     }
     if (!isValidTiDbHost(slot.host)) {
       return err("ትክክለኛ የTiDB Cloud Hostname ያስገቡ (ለምሳሌ gateway01.us-west-2.prod.aws.tidbcloud.com)።", 400);
     }
     if (!slot.username || !password || !slot.database) {
-      return err("Username፣ Password እና Database Name መሙላት አለባቸው።", 400);
+      return err("Username፣ Password እና Database Name (ወይም Connection String) መሙላት አለባቸው።", 400);
     }
     const t0 = Date.now();
     try {
@@ -3244,7 +4225,7 @@ async function handler(request, env, ctx) {
       const rows = await execShardSql(testCfg, "SELECT COALESCE(SUM(data_length + index_length), 0) AS used_bytes FROM information_schema.tables WHERE table_schema = ?", [slot.database]);
       const latencyMs = Date.now() - t0;
       const usedBytes = Number(rows[0]?.used_bytes || 0);
-      return json({ ok: true, shardId: slot.shardId, usedBytes, maxBytes: slot.maxBytes, status: usedBytes >= slot.maxBytes ? "FULL" : "ACTIVE", latencyMs });
+      return json({ ok: true, shardId: slot.shardId, shardIndex: slot.shardIndex, usedBytes, maxBytes: slot.maxBytes, status: usedBytes >= slot.maxBytes ? "FULL" : "ACTIVE", latencyMs });
     } catch (e) {
       return err(`የTiDB ግንኙነት (${slot.shardId}) አልተሳካም: ${String(e?.message || e)}`, 502);
     }
@@ -3261,30 +4242,72 @@ async function handler(request, env, ctx) {
     return json({ ok: true, reclaimedRecords, ...snap, checkedAt: now() });
   }
 
+  if (path === "/api/admin/tidb-shards/reorder" && method === "PATCH") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const rawIds = Array.isArray(body.shardIds) ? body.shardIds : Array.isArray(body.orderedIds) ? body.orderedIds : [];
+    const orderedIds = rawIds.map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+    if (!orderedIds.length) return err("የShards ቅደም ተከተል አልተላከም።", 400);
+    const rawSaved = parsePayload(await rawKvGet(env, "meta:tidb_shards"));
+    const adminList = Array.isArray(rawSaved) ? rawSaved.map((s, idx) => normalizeShardSlot(s, idx)) : [];
+    const orderMap = new Map(orderedIds.map((id, i) => [id, i + 1]));
+    let fallbackOrd = orderedIds.length + 1;
+    const updated = adminList.map((s) => ({
+      ...s,
+      shardIndex: orderMap.get(s.shardId.toLowerCase()) || fallbackOrd++,
+      updatedAt: now(),
+      updatedBy: actor.fullName
+    }));
+    const sorted = sortShards(updated);
+    await rawKvPut(env, "meta:tidb_shards", JSON.stringify(sorted));
+    if (hasTiDbConfig(env)) {
+      for (const s of sorted) {
+        await sql(env, "UPDATE senbet_shard_registry SET shard_index = ? WHERE shard_id = ?", [s.shardIndex, s.shardId]).catch(() => {});
+      }
+    }
+    invalidateInfraCache(env);
+    await hydrateDynamicInfraCache(env, true);
+    await recordAuditLog(env, actor, "TIDB_SHARDS_REORDER", "tidb_pool", sorted.map((s) => s.shardId).join(","), "Reordered TiDB shard routing priority", traceId);
+    const snap = await collectInfrastructureSnapshot(false);
+    return json({ ok: true, ...snap });
+  }
+
   if (path === "/api/admin/tidb-shards" && method === "POST") {
     if (actor.role !== "head") return err("የTiDB Shard ማከል ወይም መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
-    const existingAll = getAllConfiguredTiDbShards(env);
-    const slot = normalizeShardSlot(body);
-    const existingShard = existingAll.find((s) => s.shardId === slot.shardId);
-    const password = (typeof body.password === "string" && body.password.trim()) ? body.password.trim() : (existingShard?.password || "");
-
-    if (!Number.isInteger(slot.orgIndex) || slot.orgIndex < 1 || slot.orgIndex > 10 || !Number.isInteger(slot.starterIndex) || slot.starterIndex < 1 || slot.starterIndex > 5) {
-      return err("Org ቁጥር (1-10) እና Starter ቁጥር (1-5) ትክክል አይደሉም።", 400);
+    if (body.connectionUrl) {
+      const parsedConn = parseTiDbConnectionUrl(body.connectionUrl);
+      if (parsedConn?.error) return err(parsedConn.error, 400);
     }
-    if (!isValidTiDbHost(slot.host)) {
+    const existingAll = getAllConfiguredTiDbShards(env);
+    const maxIdx = existingAll.reduce((m, s) => Math.max(m, Number(s.shardIndex || 0)), 0);
+    let candidate = normalizeShardSlot(body, maxIdx);
+    if (!body.shardId && !body.orgIndex && !body.starterIndex) {
+      let nextNum = maxIdx + 1;
+      let autoId = `shard_${String(nextNum).padStart(2, "0")}`;
+      while (existingAll.some((s) => s.shardId.toLowerCase() === autoId.toLowerCase())) {
+        nextNum += 1;
+        autoId = `shard_${String(nextNum).padStart(2, "0")}`;
+      }
+      candidate = { ...candidate, shardId: autoId, shardIndex: Number(body.shardIndex) > 0 ? Number(body.shardIndex) : nextNum };
+    }
+    const existingShard = existingAll.find((s) => s.shardId.toLowerCase() === candidate.shardId.toLowerCase());
+    const password = candidate.password || (existingShard?.password || "");
+
+    if (!isValidShardId(candidate.shardId)) {
+      return err("የShard መለያ ስም 2–64 ፊደላት/ቁጥሮች ወይም _ / - ብቻ መሆን አለበት።", 400);
+    }
+    if (!isValidTiDbHost(candidate.host)) {
       return err("ትክክለኛ የTiDB Cloud Hostname ያስገቡ (ለምሳሌ gateway01.us-west-2.prod.aws.tidbcloud.com)።", 400);
     }
-    if (!slot.username || !password || !slot.database) {
-      return err("Username፣ Password እና Database Name መሙላት አለባቸው።", 400);
-    }
-    if (!existingShard && existingAll.length >= 50) {
-      return err("ከፍተኛው ገደብ 50 TiDB Shards (250 GiB) ደርሷል።", 400);
+    if (!candidate.username || !password || !candidate.database) {
+      return err("Username፣ Password እና Database Name (ወይም Connection String) መሙላት አለባቸው።", 400);
     }
 
     const newShard = {
-      ...slot,
+      ...candidate,
+      shardId: existingShard ? existingShard.shardId : candidate.shardId,
       password,
       source: "admin",
+      createdAt: existingShard?.createdAt || now(),
       updatedAt: now(),
       updatedBy: actor.fullName
     };
@@ -3318,7 +4341,7 @@ async function handler(request, env, ctx) {
     }
 
     const rawSaved = parsePayload(await rawKvGet(env, "meta:tidb_shards"));
-    const nextAdminList = Array.isArray(rawSaved) ? rawSaved.filter((s) => normalizeShardSlot(s).shardId !== newShard.shardId) : [];
+    const nextAdminList = Array.isArray(rawSaved) ? rawSaved.filter((s) => normalizeShardSlot(s).shardId.toLowerCase() !== newShard.shardId.toLowerCase()) : [];
     nextAdminList.push(newShard);
     await rawKvPut(env, "meta:tidb_shards", JSON.stringify(sortShards(nextAdminList)));
 
@@ -3332,33 +4355,48 @@ async function handler(request, env, ctx) {
     if (hasTiDbConfig(env)) {
       await ensureBootstrapped(env).catch(() => {});
       await ensureFinanceSeed(env).catch(() => {});
-      await sql(env, "INSERT INTO senbet_shard_registry (shard_id, org_index, starter_index, used_bytes, max_bytes, status, last_checked_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE used_bytes=VALUES(used_bytes), max_bytes=VALUES(max_bytes), status=VALUES(status), last_checked_at=VALUES(last_checked_at), last_error=NULL", [
-        newShard.shardId, newShard.orgIndex, newShard.starterIndex, usedBytes, newShard.maxBytes, status, now()
+      await sql(env, "INSERT INTO senbet_shard_registry (shard_id, shard_index, label, org_email_or_note, org_index, starter_index, port, used_bytes, max_bytes, status, last_checked_at, created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON DUPLICATE KEY UPDATE shard_index=VALUES(shard_index), label=VALUES(label), org_email_or_note=VALUES(org_email_or_note), port=VALUES(port), used_bytes=VALUES(used_bytes), max_bytes=VALUES(max_bytes), status=VALUES(status), last_checked_at=VALUES(last_checked_at), last_error=NULL", [
+        newShard.shardId, newShard.shardIndex, newShard.label, newShard.orgEmailOrNote || null, newShard.orgIndex, newShard.starterIndex, newShard.port, usedBytes, newShard.maxBytes, status, now(), sqlDateTime(newShard.createdAt) || now()
       ]).catch(() => {});
     }
 
-    await recordAuditLog(env, actor, "TIDB_SHARD_SAVE", "tidb_shard", newShard.shardId, `Saved ${newShard.shardId} (${newShard.database})`, traceId);
+    await recordAuditLog(env, actor, "TIDB_SHARD_SAVE", "tidb_shard", newShard.shardId, `Saved ${newShard.shardId} (#${newShard.shardIndex}, ${newShard.database})`, traceId);
     const snap = await collectInfrastructureSnapshot(false);
     return json({ ok: true, shardId: newShard.shardId, latencyMs, ...snap }, 201);
   }
 
-  const shardDelMatch = path.match(/^\/api\/admin\/tidb-shards\/(org\d{2}_s[1-5])$/i);
+  const shardDelMatch = path.match(/^\/api\/admin\/tidb-shards\/([a-z0-9_-]{2,64})$/i);
   if (shardDelMatch && method === "DELETE") {
     if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
     const shardId = shardDelMatch[1].toLowerCase();
+    const existingAll = getAllConfiguredTiDbShards(env);
+    const targetShard = existingAll.find((s) => s.shardId.toLowerCase() === shardId);
+    const targetKey = targetShard?.shardId || shardId;
+    if (hasTiDbConfig(env)) {
+      try {
+        const locCountRows = await sql(env, "SELECT COUNT(*) AS cnt FROM senbet_entity_locator WHERE shard_id = ?", [targetKey]);
+        const locCount = Number(locCountRows[0]?.cnt || 0);
+        const msgCountRows = await sql(env, "SELECT COUNT(*) AS cnt FROM recipient_inbox_index WHERE message_shard_id = ?", [targetKey]).catch(() => [{ cnt: 0 }]);
+        const msgCount = Number(msgCountRows[0]?.cnt || 0);
+        if (locCount > 0 || msgCount > 0) {
+          return err(`በዚህ TiDB Shard (${targetKey}) ውስጥ ንቁ መረጃዎች (${locCount + msgCount} መዝገቦች) ስላሉ መሰረዝ አይቻልም። መጀመሪያ የማሰናከያ (Disable) ቁልፍን ይጠቀሙ።`, 409);
+        }
+      } catch {}
+    }
     const rawSaved = parsePayload(await rawKvGet(env, "meta:tidb_shards"));
     const nextAdminList = Array.isArray(rawSaved) ? rawSaved.filter((s) => normalizeShardSlot(s).shardId.toLowerCase() !== shardId) : [];
     await rawKvPut(env, "meta:tidb_shards", JSON.stringify(nextAdminList));
     const kvShardMeta = parsePayload(await rawKvGet(env, "meta:tidb_shard_status")) || {};
+    delete kvShardMeta[targetKey];
     delete kvShardMeta[shardId];
     await rawKvPut(env, "meta:tidb_shard_status", JSON.stringify(kvShardMeta));
 
     invalidateInfraCache(env);
     await hydrateDynamicInfraCache(env, true);
     if (hasTiDbConfig(env)) {
-      await sql(env, "DELETE FROM senbet_shard_registry WHERE shard_id = ?", [shardId]).catch(() => {});
+      await sql(env, "DELETE FROM senbet_shard_registry WHERE shard_id = ?", [targetKey]).catch(() => {});
     }
-    await recordAuditLog(env, actor, "TIDB_SHARD_DELETE", "tidb_shard", shardId, `Removed TiDB shard ${shardId}`, traceId);
+    await recordAuditLog(env, actor, "TIDB_SHARD_DELETE", "tidb_shard", targetKey, `Removed TiDB shard ${targetKey}`, traceId);
     const snap = await collectInfrastructureSnapshot(false);
     return json({ ok: true, ...snap });
   }
@@ -3367,22 +4405,38 @@ async function handler(request, env, ctx) {
     if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
     const scriptUrl = String(body.scriptUrl || "").trim();
     const driveId = String(body.driveId || "D_TEST").trim().toUpperCase();
+    const folderId = typeof body.folderId === "string" ? body.folderId.trim() : "";
     if (!isValidDriveScriptUrl(scriptUrl)) {
       return err("ትክክለኛ Google Apps Script Web App URL ያስገቡ (https://script.google.com/macros/s/.../exec)።", 400);
     }
-    let hmacSecret = typeof body.hmacSecret === "string" ? body.hmacSecret.trim() : "";
+    if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
+      return err("የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።", 400);
+    }
+    let hmacSecret = typeof (body.hmacSecret ?? body.gasSecretToken) === "string" ? String(body.hmacSecret ?? body.gasSecretToken).trim() : "";
     if (!hmacSecret && body.driveId) {
       const existingDrive = (await getAllDriveAccountEntries(env)).find((d) => d.driveId === driveId);
       hmacSecret = existingDrive?.hmacSecret || "";
     }
     try {
-      const quota = await callDriveScript(env, { driveId, label: driveId, scriptUrl, hmacSecret }, { action: "quota" });
+      const quota = await callDriveScript(env, { driveId, label: driveId, scriptUrl, folderId, hmacSecret }, {
+        action: "quota",
+        ...(folderId ? { folderId } : {})
+      });
       if (!quota?.ok && quota?.error) throw new Error(quota.error);
       const limitBytes = Number(quota.limitBytes || 16106127360);
       const usageBytes = Number(quota.usageBytes || 0);
       const availableBytes = Number(quota.availableBytes ?? Math.max(0, limitBytes - usageBytes - 262144000));
       const mailRemainingQuota = Number(quota.mailRemainingQuota ?? 100);
-      return json({ ok: true, driveId, limitBytes, usageBytes, availableBytes, mailRemainingQuota });
+      return json({
+        ok: true,
+        driveId,
+        folderId: quota.folderId || folderId || null,
+        tempFolderId: quota.tempFolderId || null,
+        limitBytes,
+        usageBytes,
+        availableBytes,
+        mailRemainingQuota
+      });
     } catch (e) {
       return err(`የGoogle Drive (${driveId}) ሙከራ አልተሳካም: ${String(e?.message || e)}`, 502);
     }
@@ -3397,8 +4451,8 @@ async function handler(request, env, ctx) {
       while (currentEntries.some((d) => d.driveId === `D${idx}`)) idx++;
       driveId = `D${idx}`;
     }
-    if (!/^D([1-9]\d{0,1})$/.test(driveId)) {
-      return err("የDrive መለያ ቅርጸት ትክክል አይደለም (D1, D2, D3, ...)።", 400);
+    if (!isValidDriveId(driveId)) {
+      return err("የDrive መለያ ቅርጸት ትክክል አይደለም (ለምሳሌ D1, D2, D5, MEDIA_1)።", 400);
     }
     const scriptUrl = String(body.scriptUrl || "").trim();
     if (!isValidDriveScriptUrl(scriptUrl)) {
@@ -3408,34 +4462,53 @@ async function handler(request, env, ctx) {
     if (folderId && !/^[A-Za-z0-9_-]{10,128}$/.test(folderId)) {
       return err("የGoogle Drive Folder ID ቅርጸት ትክክል አይደለም።", 400);
     }
+    const ownerEmail = typeof body.ownerEmail === "string" ? body.ownerEmail.trim().slice(0, 255) : "";
+    if (ownerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
+      return err("የGoogle Drive ባለቤት ኢሜይል ቅርጸት ትክክል አይደለም።", 400);
+    }
     const existingEntry = currentEntries.find((d) => d.driveId === driveId);
-    const hmacSecret = (typeof body.hmacSecret === "string" && body.hmacSecret.trim())
-      ? body.hmacSecret.trim()
-      : (existingEntry?.hasOwnHmacSecret ? existingEntry.hmacSecret : "");
-    const label = String(body.label || existingEntry?.label || `Drive #${driveId.slice(1)}`).trim().slice(0, 64);
+    const rawSecretInput = typeof (body.hmacSecret ?? body.gasSecretToken) === "string" ? String(body.hmacSecret ?? body.gasSecretToken).trim() : "";
+    const hmacSecret = rawSecretInput || (existingEntry?.hasOwnHmacSecret ? existingEntry.hmacSecret : "");
+    const maxIndex = currentEntries.reduce((m, d) => Math.max(m, Number(d.accountIndex || 0)), 0);
+    const parsedAccountIndex = Number(body.accountIndex);
+    const accountIndex = Number.isInteger(parsedAccountIndex) && parsedAccountIndex > 0
+      ? parsedAccountIndex
+      : (existingEntry?.accountIndex || (maxIndex + 1));
+    const label = String(body.label || existingEntry?.label || `Drive #${driveId.replace(/^D/, "") || accountIndex}`).trim().slice(0, 64);
     const enabled = body.enabled !== undefined ? Boolean(body.enabled) : true;
 
-    // Test quota on save
     let quotaRes = null;
     try {
-      quotaRes = await refreshDriveQuota(env, { driveId, label, scriptUrl, hmacSecret });
+      quotaRes = await refreshDriveQuota(env, {
+        driveId,
+        accountIndex,
+        label,
+        ownerEmail: ownerEmail || existingEntry?.ownerEmail || "",
+        folderId,
+        scriptUrl,
+        hmacSecret,
+        createdAt: existingEntry?.createdAt || now()
+      });
     } catch (e) {
       return err(`የGoogle Drive (${driveId}) ኮታ ማረጋገጫ አልተሳካም: ${String(e?.message || e)}`, 502);
     }
 
     const rawSaved = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
     const nextAdminDrives = Array.isArray(rawSaved) ? rawSaved.filter((d) => String(d.driveId || "").toUpperCase() !== driveId) : [];
-    // Ensure D1 from existing telegramConfig stays represented if editing D2+ for the first time
     if (driveId !== "D1" && !nextAdminDrives.some((d) => String(d.driveId || "").toUpperCase() === "D1")) {
       const curD1 = currentEntries.find((d) => d.driveId === "D1");
       if (curD1 && curD1.source === "admin") {
         nextAdminDrives.push({
           driveId: "D1",
+          accountIndex: curD1.accountIndex || 1,
           label: curD1.label,
+          ownerEmail: curD1.ownerEmail || "",
           scriptUrl: curD1.scriptUrl,
           folderId: curD1.folderId || "",
           hmacSecret: curD1.hasOwnHmacSecret ? curD1.hmacSecret : "",
           enabled: curD1.enabled !== false,
+          lastCheckedAt: curD1.lastCheckedAt || now(),
+          createdAt: curD1.createdAt || curD1.updatedAt || now(),
           updatedAt: curD1.updatedAt || now(),
           updatedBy: curD1.updatedBy || actor.fullName
         });
@@ -3443,18 +4516,21 @@ async function handler(request, env, ctx) {
     }
     nextAdminDrives.push({
       driveId,
+      accountIndex,
       label,
+      ownerEmail: ownerEmail || existingEntry?.ownerEmail || "",
       scriptUrl,
       folderId,
       hmacSecret,
       enabled,
+      lastCheckedAt: quotaRes.lastCheckedAt || now(),
+      createdAt: existingEntry?.createdAt || now(),
       updatedAt: now(),
       updatedBy: actor.fullName
     });
     const sortedAdminDrives = sortDriveConfigs(nextAdminDrives);
     await rawKvPut(env, "meta:drive_accounts", JSON.stringify(sortedAdminDrives));
 
-    // Sync D1 with existing drive_telegram setting seamlessly
     if (driveId === "D1") {
       const curTg = (await getDbSetting(env, "drive_telegram")) || parsePayload(await rawKvGet(env, "meta:telegram_config")) || {};
       const nextTg = {
@@ -3470,7 +4546,6 @@ async function handler(request, env, ctx) {
       ]).catch(() => {});
     }
 
-    // Push Telegram settings onto newly added Drive Code.gs if configured
     const tgCfg = await getTelegramConfig(env).catch(() => null);
     let gasSynced = false;
     if (tgCfg?.botToken && tgCfg?.chatId && enabled) {
@@ -3487,15 +4562,84 @@ async function handler(request, env, ctx) {
     invalidateInfraCache(env);
     await hydrateDynamicInfraCache(env, true);
     await syncDriveAccountsRegistry(env).catch(() => {});
-    await recordAuditLog(env, actor, "DRIVE_ACCOUNT_SAVE", "drive_account", driveId, `Saved ${driveId} (${label})`, traceId);
+    await recordAuditLog(env, actor, "DRIVE_ACCOUNT_SAVE", "drive_account", driveId, `Saved ${driveId} (#${accountIndex}, ${label})`, traceId);
     const snap = await collectInfrastructureSnapshot(false);
     return json({ ok: true, driveId, quota: quotaRes, gasSynced, ...snap }, 201);
   }
 
-  const driveDelMatch = path.match(/^\/api\/admin\/drive-accounts\/(D[1-9]\d{0,1})$/i);
+  if (path === "/api/admin/drive-accounts/reorder" && method === "PATCH") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const rawIds = Array.isArray(body.orderedDriveIds) ? body.orderedDriveIds : Array.isArray(body.orderedIds) ? body.orderedIds : [];
+    const orderedIds = rawIds.map((x) => String(x || "").trim().toUpperCase()).filter(Boolean);
+    if (!orderedIds.length) return err("የቅደም ተከተል ዝርዝር (orderedDriveIds) ያስፈልጋል።", 400);
+
+    const currentEntries = await getAllDriveAccountEntries(env);
+    const rawSaved = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
+    const byId = new Map((Array.isArray(rawSaved) ? rawSaved : []).map((d) => [String(d.driveId || "").toUpperCase(), d]));
+    for (const e of currentEntries) {
+      if (!byId.has(e.driveId)) {
+        byId.set(e.driveId, {
+          driveId: e.driveId,
+          accountIndex: e.accountIndex || 1,
+          label: e.label,
+          ownerEmail: e.ownerEmail || "",
+          scriptUrl: e.scriptUrl,
+          folderId: e.folderId || "",
+          hmacSecret: e.hasOwnHmacSecret ? e.hmacSecret : "",
+          enabled: e.enabled !== false,
+          lastCheckedAt: e.lastCheckedAt || null,
+          createdAt: e.createdAt || now(),
+          updatedAt: now(),
+          updatedBy: actor.fullName
+        });
+      }
+    }
+
+    const seen = new Set();
+    let idx = 1;
+    const updatedList = [];
+    for (const id of orderedIds) {
+      const entry = byId.get(id);
+      if (!entry || seen.has(id)) continue;
+      seen.add(id);
+      updatedList.push({ ...entry, accountIndex: idx++, updatedAt: now(), updatedBy: actor.fullName });
+    }
+    for (const entry of sortDriveConfigs([...byId.values()])) {
+      const id = String(entry.driveId || "").toUpperCase();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      updatedList.push({ ...entry, accountIndex: idx++ });
+    }
+    await rawKvPut(env, "meta:drive_accounts", JSON.stringify(updatedList));
+    invalidateInfraCache(env);
+    await hydrateDynamicInfraCache(env, true);
+    await syncDriveAccountsRegistry(env).catch(() => {});
+    await recordAuditLog(env, actor, "DRIVE_ACCOUNT_REORDER", "drive_pool", "priority", `Reordered drives: ${updatedList.map((d) => d.driveId).join(", ")}`, traceId);
+    const snap = await collectInfrastructureSnapshot(false);
+    return json({ ok: true, ...snap });
+  }
+
+  const driveDelMatch = path.match(/^\/api\/admin\/drive-accounts\/([A-Za-z0-9_-]{2,32})$/i);
   if (driveDelMatch && method === "DELETE") {
     if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
     const driveId = driveDelMatch[1].toUpperCase();
+
+    let activeRefCount = 0;
+    for (const tbl of ["resources", "materials", "reports"]) {
+      const rows = await all(env, tbl).catch(() => []);
+      for (const r of rows) {
+        if (String(r?.driveId || "").toUpperCase() === driveId) activeRefCount++;
+        else if (Array.isArray(r?.storageChunks) && r.storageChunks.some((c) => String(c?.driveId || "").toUpperCase() === driveId)) activeRefCount++;
+      }
+    }
+    if (hasTiDbConfig(env)) {
+      const partRows = await sql(env, "SELECT COUNT(*) AS cnt FROM senbet_material_parts WHERE UPPER(drive_id) = ?", [driveId]).catch(() => []);
+      activeRefCount += Number(partRows[0]?.cnt || 0);
+    }
+    if (activeRefCount > 0) {
+      return err(`ይህ Google Drive አካውንት (${driveId}) ${activeRefCount} ንቁ ፋይሎችን ስለያዘ መሰረዝ አይችልም፤ መጀመሪያ ፋይሎቹን ይሰርዙ ወይም አካውንቱን DISABLE ያድርጉት።`, 409);
+    }
+
     const rawSaved = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
     const nextAdminDrives = Array.isArray(rawSaved) ? rawSaved.filter((d) => String(d.driveId || "").toUpperCase() !== driveId) : [];
     await rawKvPut(env, "meta:drive_accounts", JSON.stringify(nextAdminDrives));
@@ -3525,6 +4669,144 @@ async function handler(request, env, ctx) {
     return json({ ok: true, ...snap });
   }
 
+  // TeleCloud (Ethio telecom S3-Compatible Object Storage) Admin Config & Live Test
+  if (path === "/api/admin/telecloud-config/test" && method === "POST") {
+    if (actor.role !== "head") return err("የTeleCloud ግንኙነት መሞከር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const existing = await getTeleCloudConfig(env);
+    const endpointUrl = String(body.endpointUrl ?? existing.endpointUrl ?? "").trim().replace(/\/+$/, "");
+    const region = String(body.region ?? existing.region ?? "af-east-1").trim() || "af-east-1";
+    const bucketName = String(body.bucketName ?? existing.bucketName ?? "").trim();
+    const accessKeyId = String(body.accessKeyId ?? "").trim() || existing.accessKeyId;
+    const secretAccessKey = String(body.secretAccessKey ?? "").trim() || existing.secretAccessKey;
+    const keyPrefix = normalizeTeleCloudPrefix(body.keyPrefix ?? existing.keyPrefix ?? "senbet/");
+
+    if (endpointUrl && !isValidTeleCloudEndpoint(endpointUrl)) {
+      return err("ትክክለኛ HTTPS የTeleCloud Endpoint URL ያስገቡ (ለምሳሌ https://obs.ethiotelecom.et)።", 400);
+    }
+    if (bucketName && !isValidTeleCloudBucketName(bucketName)) {
+      return err("የTeleCloud Bucket ስም 3–63 አነስተኛ ፊደላት/ቁጥሮች/ነጥብ/ሰረዝ ብቻ መሆን አለበት።", 400);
+    }
+
+    const probeCfg = {
+      enabled: true,
+      configured: Boolean(isValidTeleCloudEndpoint(endpointUrl) && isValidTeleCloudBucketName(bucketName) && accessKeyId && secretAccessKey),
+      endpointUrl,
+      region,
+      bucketName,
+      accessKeyId,
+      secretAccessKey,
+      keyPrefix
+    };
+    const probe = await probeTeleCloudConnection(probeCfg);
+    if (!probe.ok) {
+      await logHealthEvent(env, {
+        traceId,
+        stage: "TELECLOUD_API",
+        targetNode: bucketName || endpointUrl || "telecloud",
+        message: "TeleCloud connectivity test failed",
+        details: probe.error || probe.status,
+        statusCode: 502
+      });
+    }
+    await recordAuditLog(env, actor, "TELECLOUD_CONNECTION_TEST", "telecloud_config", bucketName || "telecloud", `ok=${probe.ok} status=${probe.status} latency=${probe.latencyMs}ms`, traceId);
+    return json({ ...probe, endpointUrl, bucketName, region, checkedAt: now() }, probe.ok ? 200 : 502);
+  }
+
+  if (path === "/api/admin/telecloud-config") {
+    if (actor.role !== "head") return err("የTeleCloud ማስተካከያዎችን ማየት የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const serializeTeleCloud = (cfg) => ({
+      enabled: Boolean(cfg.enabled),
+      configured: Boolean(cfg.configured),
+      endpointUrl: cfg.endpointUrl || "",
+      region: cfg.region || "af-east-1",
+      bucketName: cfg.bucketName || "",
+      accessKeyIdMask: maskSecret(cfg.accessKeyId),
+      secretAccessKeyConfigured: Boolean(cfg.secretAccessKey),
+      secretAccessKeyMask: maskSecret(cfg.secretAccessKey),
+      keyPrefix: cfg.keyPrefix || "senbet/",
+      permanentStorageProvider: cfg.permanentStorageProvider || "TELEGRAM",
+      source: cfg.source || "none",
+      updatedAt: cfg.updatedAt,
+      updatedBy: cfg.updatedBy
+    });
+
+    if (method === "GET") {
+      return json({ config: serializeTeleCloud(await getTeleCloudConfig(env)) });
+    }
+    if (method === "DELETE") {
+      await deleteDbSetting(env, "telecloud_config");
+      await kvDelete(env, "meta:telecloud_config");
+      const curSettings = await getSystemSettings(env);
+      const nextSettings = {
+        ...curSettings,
+        telecloud_enabled: false,
+        permanent_storage_provider: curSettings.permanent_storage_provider === "TELECLOUD" ? "TELEGRAM" : curSettings.permanent_storage_provider,
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await setDbSetting(env, "portal", nextSettings, actor.fullName);
+      await kvPut(env, "meta:system_settings", JSON.stringify(nextSettings));
+      await recordAuditLog(env, actor, "TELECLOUD_CONFIG_CLEAR", "telecloud_config", "global", "Cleared admin TeleCloud config", traceId);
+      return json({ ok: true, config: serializeTeleCloud(await getTeleCloudConfig(env)), settings: nextSettings });
+    }
+    if (method === "POST" || method === "PUT") {
+      const existing = await getTeleCloudConfig(env);
+      const enabled = body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled;
+      const endpointUrl = typeof body.endpointUrl === "string" ? body.endpointUrl.trim().replace(/\/+$/, "") : existing.endpointUrl;
+      const region = typeof body.region === "string" ? (body.region.trim() || "af-east-1") : existing.region;
+      const bucketName = typeof body.bucketName === "string" ? body.bucketName.trim() : existing.bucketName;
+      const rawKeyId = typeof body.accessKeyId === "string" ? body.accessKeyId.trim() : "";
+      const accessKeyId = rawKeyId || existing.accessKeyId;
+      const rawSecret = typeof body.secretAccessKey === "string" ? body.secretAccessKey.trim() : "";
+      const secretAccessKey = rawSecret || existing.secretAccessKey;
+      const keyPrefix = body.keyPrefix !== undefined ? normalizeTeleCloudPrefix(body.keyPrefix) : existing.keyPrefix;
+      const curSettings = await getSystemSettings(env);
+      const providerRaw = body.permanentStorageProvider ?? body.permanent_storage_provider ?? curSettings.permanent_storage_provider ?? "TELEGRAM";
+      const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "BOTH_REDUNDANT"].includes(String(providerRaw).toUpperCase())
+        ? String(providerRaw).toUpperCase()
+        : "TELEGRAM";
+
+      if (endpointUrl && !isValidTeleCloudEndpoint(endpointUrl)) {
+        return err("ትክክለኛ HTTPS የTeleCloud Endpoint URL ያስገቡ (ለምሳሌ https://obs.ethiotelecom.et)።", 400);
+      }
+      if (bucketName && !isValidTeleCloudBucketName(bucketName)) {
+        return err("የTeleCloud Bucket ስም ትክክል አይደለም (3–63 lowercase alphanumeric/dot/hyphen)።", 400);
+      }
+      if (enabled && (!endpointUrl || !bucketName || !accessKeyId || !secretAccessKey)) {
+        return err("TeleCloud ለማንቃት Endpoint URL፣ Bucket Name፣ Access Key ID እና Secret Access Key መሞላት አለባቸው።", 400);
+      }
+
+      const nextCfg = {
+        enabled,
+        endpointUrl,
+        region,
+        bucketName,
+        accessKeyId,
+        secretAccessKey,
+        keyPrefix,
+        permanentStorageProvider,
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await Promise.all([
+        setDbSetting(env, "telecloud_config", nextCfg, actor.fullName),
+        kvPut(env, "meta:telecloud_config", JSON.stringify(nextCfg))
+      ]);
+      const nextSettings = {
+        ...curSettings,
+        telecloud_enabled: enabled,
+        permanent_storage_provider: permanentStorageProvider,
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await setDbSetting(env, "portal", nextSettings, actor.fullName);
+      await kvPut(env, "meta:system_settings", JSON.stringify(nextSettings));
+
+      await recordAuditLog(env, actor, "TELECLOUD_CONFIG_UPDATE", "telecloud_config", bucketName || "telecloud", `enabled=${enabled} provider=${permanentStorageProvider}`, traceId);
+      return json({ ok: true, config: serializeTeleCloud(await getTeleCloudConfig(env)), settings: nextSettings });
+    }
+  }
+
   // Supreme Head Diagnostics & Fault Localization
   if (path === "/api/admin/diagnostics" && (method === "GET" || method === "POST")) {
     if (actor.role !== "head") return err("የስርዓት ጤና መመርመሪያን ለማየት የዋና ሀላፊ ፈቃድ ያስፈልጋል።", 403);
@@ -3534,8 +4816,9 @@ async function handler(request, env, ctx) {
     const driveResults = infraSnap.drives;
     const driveConfigs = await resolveDriveConfigs(env);
 
-    const [tgCfg, otpCfg, allResources, allMaterials, allReports] = await Promise.all([
+    const [tgCfg, tcCfg, otpCfg, allResources, allMaterials, allReports] = await Promise.all([
       getTelegramConfig(env),
+      getTeleCloudConfig(env),
       getOtpEmailConfig(env),
       all(env, "resources").catch(() => []),
       all(env, "materials").catch(() => []),
@@ -3543,6 +4826,7 @@ async function handler(request, env, ctx) {
     ]);
     const trackedRows = [...allResources, ...allMaterials, ...allReports];
     const telegramBackedUpCount = trackedRows.filter((r) => Boolean(rowTelegramFileId(r))).length;
+    const telecloudBackedUpCount = trackedRows.filter((r) => Boolean(typeof r?.telecloudObjectKey === "string" && r.telecloudObjectKey.trim())).length;
     const tgToken = tgCfg.botToken;
     const tgChatId = tgCfg.chatId;
     let telegram = {
@@ -3569,6 +4853,34 @@ async function handler(request, env, ctx) {
       }
     }
 
+    let telecloud = {
+      enabled: Boolean(tcCfg.enabled),
+      configured: Boolean(tcCfg.configured),
+      ok: false,
+      endpointUrl: tcCfg.endpointUrl || "",
+      bucketName: tcCfg.bucketName || "",
+      region: tcCfg.region || "af-east-1",
+      latencyMs: 0,
+      status: tcCfg.configured ? (tcCfg.enabled ? "CONFIGURED" : "DISABLED") : "NOT_CONFIGURED",
+      error: null,
+      backedUpCount: telecloudBackedUpCount,
+      pendingCount: Math.max(0, trackedRows.length - telecloudBackedUpCount)
+    };
+    if (tcCfg.configured && runProbe) {
+      const tcProbe = await probeTeleCloudConnection(tcCfg);
+      telecloud = { ...telecloud, ...tcProbe };
+      if (!tcProbe.ok) {
+        await logHealthEvent(env, {
+          traceId,
+          stage: "TELECLOUD_API",
+          targetNode: tcCfg.bucketName || "telecloud",
+          message: "TeleCloud diagnostics check failed",
+          details: tcProbe.error || tcProbe.status,
+          statusCode: 502
+        });
+      }
+    }
+
     const healthLogs = hasTiDbConfig(env)
       ? await sql(env, "SELECT * FROM senbet_system_health_logs ORDER BY created_at DESC LIMIT 80")
       : (parsePayload(await kvGet(env, "meta:health_logs")) || []).slice(0, 80);
@@ -3580,6 +4892,7 @@ async function handler(request, env, ctx) {
       drives: driveResults,
       pool: infraSnap.pool,
       telegram,
+      telecloud,
       resendConfigured: Boolean(otpCfg.resendApiKey),
       gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || driveConfigs.length > 0),
       tidbConfigured: hasTiDbConfig(env),
@@ -3882,16 +5195,17 @@ async function handler(request, env, ctx) {
   if (path === "/api/admin/backup-queue" && method === "GET") {
     if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
     const items = [];
-    let driveBackedUpCount = 0, telegramBackedUpCount = 0;
+    let driveBackedUpCount = 0, telegramBackedUpCount = 0, telecloudBackedUpCount = 0;
     for (const [kind, table] of [["resource", "resources"], ["material", "materials"], ["report", "reports"]]) {
       const rows = await all(env, table);
       for (const r of rows) {
         const fileName = preserveFileName(r.partFilename || r.fileName || r.pdfName || r.title || `${kind}-${r.id}`);
-        if (kind === "report" && !r.pdfName && !extractGoogleDriveFileId(r) && !rowTelegramFileId(r)) continue;
+        if (kind === "report" && !r.pdfName && !extractGoogleDriveFileId(r) && !rowTelegramFileId(r) && !r.telecloudObjectKey) continue;
         const pub = publicFileRecord(r, kind);
         const backupStatus = computeBackupStatus(r);
         if (pub.driveBackedUp) driveBackedUpCount++;
         if (pub.telegramBackedUp) telegramBackedUpCount++;
+        if (pub.telecloudBackedUp) telecloudBackedUpCount++;
         items.push({
           kind,
           id: r.id,
@@ -3910,7 +5224,8 @@ async function handler(request, env, ctx) {
         totalFiles: items.length,
         driveBackedUpCount,
         telegramBackedUpCount,
-        telegramPendingCount: Math.max(0, items.length - telegramBackedUpCount)
+        telegramPendingCount: Math.max(0, items.length - telegramBackedUpCount),
+        telecloudBackedUpCount
       },
       items
     });
@@ -3992,11 +5307,13 @@ async function handler(request, env, ctx) {
 
   // Upload Endpoints (enforces dept_permissions when department upload)
   if ((path === "/api/files/upload-session" || path === "/api/files/create-upload-session") && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    const isMsgUpload = actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1");
+    if (!UPLOADER_ROLES.includes(actor.role) && !isMsgUpload) return err("ፈቃድ የለዎትም።", 403);
     const fileName = safeName(body.fileName || body.originalFileName || body.originalName);
     const mimeType = String(body.mimeType || mimeFor(fileName) || "application/octet-stream").trim();
     const fileSize = Number(body.fileSize);
     if (!fileName || !Number.isSafeInteger(fileSize) || fileSize <= 0) return err("የፋይል መረጃው ትክክል አይደለም።", 400);
+    if (!UPLOADER_ROLES.includes(actor.role) && fileSize > 25 * 1024 * 1024) return err("ለመልእክት ማያያዣ የሚፈቀደው ፋይል መጠን እስከ 25 MB ነው።", 413);
     const validation = validateUpload(fileName, mimeType, fileSize);
     if (validation.error) return err(validation.error, 413);
 
@@ -4046,20 +5363,22 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/register-drive-upload" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return registerDriveUpload(env, actor, body, ctx);
   }
   if (path === "/api/files/relay" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
     const uploadId = String(body.uploadId || "").trim();
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
     const stageKey = "upload:" + uploadId;
     const stage = parsePayload(await kvGet(env, stageKey));
     if (!stage || stage.userId !== actor.id) return err("የመጫኛ መለያ አልተገኘም።", 404);
-    if (!stage.googleDriveFileId || !stage.driveId) return err("Google Drive ፋይሉ ገና አልተመዘገበም።", 409);
+    const hasDriveSource = Boolean(stage.googleDriveFileId && stage.driveId);
+    const hasTeleCloudSource = Boolean(stage.telecloudObjectKey);
+    if (!hasDriveSource && !hasTeleCloudSource) return err("የፋይሉ መነሻ (Google Drive ወይም TeleCloud) ገና አልተመዘገበም።", 409);
 
     const tgCfg = await getTelegramConfig(env);
-    const driveCfg = await getDriveConfigForId(env, stage.driveId);
+    const driveCfg = hasDriveSource ? await getDriveConfigForId(env, stage.driveId) : null;
     let tgFileId = stage.telegramFileId || (Array.isArray(stage.telegramParts) && stage.telegramParts[0]?.telegramFileId) || null;
     let tgMessageId = stage.telegramMessageId ?? null;
     let tgBackedUpAt = stage.telegramBackedUpAt ?? null;
@@ -4068,19 +5387,30 @@ async function handler(request, env, ctx) {
     if (!tgFileId && !(stage.telegramSegmented || stage.storageMode === "gdrive_temp" || body.skipTelegram) && tgCfg.telegramBackupEnabled && tgCfg.botToken && tgCfg.chatId) {
       if (Number(stage.fileSize || 0) <= TELEGRAM_MAX_FILE_BYTES) {
         try {
-          if (!driveCfg) throw new Error("Google Drive configuration is missing.");
-          const relay = await callDriveScript(env, driveCfg, {
-            action: "relayToTelegram",
-            fileId: stage.googleDriveFileId,
-            botToken: tgCfg.botToken,
-            chatId: tgCfg.chatId,
-            fileName: stage.originalName,
-            mimeType: stage.mimeType
-          });
-          if (!relay?.ok || !relay.telegramFileId) throw new Error(relay?.error || "Telegram did not return a file ID.");
-          tgFileId = String(relay.telegramFileId);
-          tgMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null;
-          tgBackedUpAt = relay.telegramBackedUpAt ? (sqlDateTime(relay.telegramBackedUpAt) || now()) : now();
+          if (hasDriveSource) {
+            if (!driveCfg) throw new Error("Google Drive configuration is missing.");
+            const relay = await callDriveScript(env, driveCfg, {
+              action: "relayToTelegram",
+              fileId: stage.googleDriveFileId,
+              botToken: tgCfg.botToken,
+              chatId: tgCfg.chatId,
+              fileName: stage.originalName,
+              mimeType: stage.mimeType
+            });
+            if (!relay?.ok || !relay.telegramFileId) throw new Error(relay?.error || "Telegram did not return a file ID.");
+            tgFileId = String(relay.telegramFileId);
+            tgMessageId = relay.telegramMessageId != null ? Number(relay.telegramMessageId) : null;
+            tgBackedUpAt = relay.telegramBackedUpAt ? (sqlDateTime(relay.telegramBackedUpAt) || now()) : now();
+          } else if (hasTeleCloudSource) {
+            const tcCfg = await getTeleCloudConfig(env);
+            if (!tcCfg.configured) throw new Error("TeleCloud configuration is missing.");
+            const tcRes = await teleCloudSignedFetch(tcCfg, { method: "GET", objectKey: stage.telecloudObjectKey });
+            if (!tcRes.ok) throw new Error(`TeleCloud GET failed (HTTP ${tcRes.status})`);
+            const buf = await tcRes.arrayBuffer();
+            const blob = new Blob([buf], { type: stage.mimeType || mimeFor(stage.originalName) });
+            tgFileId = await telegramStoreChunk(env, { blob, fileName: stage.originalName, mimeType: stage.mimeType });
+            tgBackedUpAt = now();
+          }
           stage.telegramParts = [{ partIndex: 0, partLabel: stage.originalName, partFilename: stage.originalName, telegramFileId: tgFileId }];
           stage.telegramPartCount = 1;
           stage.telegramFileId = tgFileId;
@@ -4090,7 +5420,7 @@ async function handler(request, env, ctx) {
           stage.telegramStatus = "sent";
         } catch (error) {
           telegramWarning = String(error?.message || error).slice(0, 500);
-          stage.telegramStatus = "failed_drive_preserved";
+          stage.telegramStatus = hasTeleCloudSource ? "failed_telecloud_preserved" : "failed_drive_preserved";
           stage.telegramStatusMessage = telegramWarning;
         }
       } else {
@@ -4115,8 +5445,9 @@ async function handler(request, env, ctx) {
     if (telegramWarning && !tgFileId) {
       return json({
         ok: false,
-        drivePreserved: true,
-        warning: "Google Drive upload succeeded, but Telegram relay failed.",
+        drivePreserved: hasDriveSource,
+        telecloudPreserved: hasTeleCloudSource,
+        warning: "Source file succeeded, but Telegram relay failed.",
         error: telegramWarning,
         backupStatus
       }, 502);
@@ -4131,19 +5462,19 @@ async function handler(request, env, ctx) {
     });
   }
   if (path === "/api/files/upload-telegram-part" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return uploadTelegramPart(env, actor, body);
   }
   if (path === "/api/files/upload-chunk" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return uploadChunkCore(env, actor, body);
   }
   if (path === "/api/files/finalize" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return finalizeUpload(env, actor, body.uploadId, body, ctx);
   }
   if (path === "/api/files/upload" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     let file = body.file;
     if (!file && typeof body.base64 === "string") {
       try { file = new Blob([bytesFromBase64(body.base64)], { type: body.mimeType || "application/octet-stream" }); } catch { return err("Base64 ፋይሉ ትክክል አይደለም።", 400); }
@@ -4158,12 +5489,197 @@ async function handler(request, env, ctx) {
     return json({ ...(await finRes.json()), fileId: chunkData.fileId, googleDriveFileId: chunkData.googleDriveFileId, driveId: chunkData.driveId, telegramFileId: chunkData.telegramFileId || null, ok: true }, 201);
   }
 
+  // TeleCloud S3 Direct Full-File Upload Endpoints (Single PUT <= 256 MiB / Multipart > 256 MiB)
+  if (path === "/api/files/telecloud/upload-init" && method === "POST") {
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    const tcCfg = await getTeleCloudConfig(env);
+    if (!tcCfg.enabled || !tcCfg.configured) {
+      return err("የEthio telecom TeleCloud ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
+    }
+    const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
+    const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName);
+    const mimeType = String(body.mimeType || mimeFor(originalName) || "application/octet-stream").trim();
+    const fileSize = Number(body.fileSize);
+    if (!originalName || !Number.isSafeInteger(fileSize) || fileSize <= 0) return err("የፋይል መረጃው ትክክል አይደለም።", 400);
+    const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTelecloud: true });
+    if (validation.error) return err(validation.error, 413);
+
+    const targetDeptId = String(body.deptId || (actor.role === "dept_head" ? actor.department : "") || "").trim();
+    if (targetDeptId) {
+      const perms = await getDeptPermission(env, targetDeptId);
+      const cat = filePermissionCategory(originalName, mimeType);
+      const allowed = cat === "pdf" ? perms.allowPdf : cat === "excel" ? perms.allowExcel : cat === "ppt" ? perms.allowPpt : cat === "audio" ? perms.allowAudio : cat === "video" ? perms.allowVideo : perms.allowDoc;
+      if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
+    }
+
+    const safeFilePart = originalName.replace(/[^A-Za-z0-9._-]/g, "_").slice(-100) || "file";
+    const ym = new Date().toISOString().slice(0, 7);
+    const objectKey = `${tcCfg.keyPrefix}${ym}/${uploadId}_${safeFilePart}`;
+    const MULTIPART_THRESHOLD = 256 * 1024 * 1024;
+    const PART_SIZE = 64 * 1024 * 1024;
+    const stageKey = "upload:" + uploadId;
+    const stageBase = {
+      uploadId,
+      userId: actor.id,
+      originalName,
+      mimeType,
+      fileSize,
+      totalChunks: 1,
+      driveId: "TELECLOUD",
+      storageMode: String(body.storageMode || "telecloud"),
+      telecloudBucket: tcCfg.bucketName,
+      telecloudObjectKey: objectKey,
+      chunks: [{ chunkIndex: 0, byteLength: fileSize, driveId: "TELECLOUD", googleDriveFileId: null, telegramFileId: null, telecloudBucket: tcCfg.bucketName, telecloudObjectKey: objectKey }],
+      telegramSegmented: Boolean(body.telegramSegmented),
+      telegramParts: [],
+      finalized: false,
+      createdAt: Date.now()
+    };
+
+    if (fileSize <= MULTIPART_THRESHOLD) {
+      const presignedUrl = await presignTeleCloudS3Url(tcCfg, { method: "PUT", objectKey, expiresSeconds: 3600 });
+      await kvPut(env, stageKey, JSON.stringify(stageBase), { expirationTtl: 86400 });
+      return json({ ok: true, mode: "single", uploadId, bucketName: tcCfg.bucketName, objectKey, presignedUrl, contentType: mimeType, expiresIn: 3600 });
+    }
+
+    const initRes = await teleCloudSignedFetch(tcCfg, { method: "POST", objectKey, queryParams: { uploads: "" }, contentType: mimeType });
+    if (!initRes.ok) {
+      const txt = await initRes.text().catch(() => "");
+      await logHealthEvent(env, { traceId, stage: "TELECLOUD_API", targetNode: "telecloud", message: "TeleCloud Multipart Init failed", details: txt.slice(0, 400), statusCode: initRes.status });
+      return err(`የTeleCloud Multipart Upload ማስጀመር አልተቻለም (HTTP ${initRes.status})።`, 502);
+    }
+    const xml = await initRes.text().catch(() => "");
+    const uidMatch = xml.match(/<UploadId>([^<]+)<\/UploadId>/i);
+    if (!uidMatch || !uidMatch[1]) {
+      return err("TeleCloud UploadId አልመለሰም።", 502);
+    }
+    const s3UploadId = uidMatch[1].trim();
+    const totalParts = Math.ceil(fileSize / PART_SIZE);
+    await kvPut(env, stageKey, JSON.stringify({ ...stageBase, s3UploadId, partSize: PART_SIZE, totalParts }), { expirationTtl: 86400 });
+    return json({ ok: true, mode: "multipart", uploadId, s3UploadId, bucketName: tcCfg.bucketName, objectKey, partSize: PART_SIZE, totalParts, contentType: mimeType });
+  }
+
+  if (path === "/api/files/telecloud/sign-part" && method === "POST") {
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    const uploadId = String(body.uploadId || "").trim();
+    const partNumber = Number(body.partNumber);
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      return err("የክፍል መረጃ ትክክል አይደለም።", 400);
+    }
+    const stage = parsePayload(await kvGet(env, "upload:" + uploadId));
+    if (!stage || stage.userId !== actor.id || !stage.s3UploadId || !stage.telecloudObjectKey) {
+      return err("የMultipart መጫኛ ክፍለ ጊዜ አልተገኘም።", 404);
+    }
+    const tcCfg = await getTeleCloudConfig(env);
+    if (!tcCfg.enabled || !tcCfg.configured) return err("TeleCloud አልተዋቀረም።", 503);
+    const presignedUrl = await presignTeleCloudS3Url(tcCfg, {
+      method: "PUT",
+      objectKey: stage.telecloudObjectKey,
+      queryParams: { partNumber: String(partNumber), uploadId: stage.s3UploadId },
+      expiresSeconds: 3600
+    });
+    return json({ ok: true, uploadId, partNumber, presignedUrl });
+  }
+
+  if (path === "/api/files/telecloud/complete" && method === "POST") {
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    const uploadId = String(body.uploadId || "").trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
+    const stageKey = "upload:" + uploadId;
+    const stage = parsePayload(await kvGet(env, stageKey));
+    if (!stage || stage.userId !== actor.id || !stage.telecloudObjectKey) {
+      return err("የTeleCloud መጫኛ ክፍለ ጊዜ አልተገኘም።", 404);
+    }
+    const tcCfg = await getTeleCloudConfig(env);
+    if (!tcCfg.configured) return err("TeleCloud አልተዋቀረም።", 503);
+
+    let etag = body.etag ? String(body.etag).replace(/^"+|"+$/g, "").trim() : null;
+    if (stage.s3UploadId) {
+      const rawParts = Array.isArray(body.parts) ? body.parts : [];
+      if (!rawParts.length) return err("የMultipart ክፍሎች ETag ዝርዝር አልተሰጠም።", 400);
+      const sortedParts = rawParts
+        .map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag || "").replace(/^"+|"+$/g, "").trim() }))
+        .filter((p) => Number.isInteger(p.partNumber) && p.partNumber >= 1 && p.etag)
+        .sort((a, b) => a.partNumber - b.partNumber);
+      if (!sortedParts.length) return err("ትክክለኛ የMultipart ETag ዝርዝር አልተገኘም።", 400);
+      const xmlBody = `<CompleteMultipartUpload>${sortedParts.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${p.etag.replace(/[<>&"]/g, "")}"</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
+      const compRes = await teleCloudSignedFetch(tcCfg, {
+        method: "POST",
+        objectKey: stage.telecloudObjectKey,
+        queryParams: { uploadId: stage.s3UploadId },
+        bodyBytes: new TextEncoder().encode(xmlBody),
+        contentType: "application/xml"
+      });
+      if (!compRes.ok) {
+        const errTxt = await compRes.text().catch(() => "");
+        return err(`የTeleCloud Multipart ማጠናቀቅ አልተቻለም (HTTP ${compRes.status}): ${errTxt.slice(0, 180)}`, 502);
+      }
+      const compXml = await compRes.text().catch(() => "");
+      const m = compXml.match(/<ETag>([^<]+)<\/ETag>/i);
+      if (m && m[1]) etag = m[1].replace(/^"+|"+$/g, "").trim();
+    }
+
+    const headRes = await teleCloudSignedFetch(tcCfg, { method: "HEAD", objectKey: stage.telecloudObjectKey }).catch(() => null);
+    if (!headRes || !headRes.ok) {
+      return err("ፋይሉ በTeleCloud Bucket ውስጥ መኖሩን ማረጋገጥ አልተቻለም።", 502);
+    }
+    const headEtag = headRes.headers.get("etag");
+    if (headEtag) etag = headEtag.replace(/^"+|"+$/g, "").trim();
+    const headLen = Number(headRes.headers.get("content-length") || stage.fileSize || 0);
+
+    stage.telecloudBucket = tcCfg.bucketName;
+    stage.telecloudEtag = etag;
+    stage.telecloudSizeBytes = headLen > 0 ? headLen : Number(stage.fileSize || 0);
+    stage.finalized = true;
+    stage.finalizedAt = Date.now();
+    stage.backupStatus = computeBackupStatus(stage);
+    await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
+
+    if (hasTiDbConfig(env)) {
+      await sql(env, `INSERT INTO senbet_material_parts (parent_kind, parent_id, part_index, part_label, part_filename, byte_length, drive_id, telecloud_bucket, telecloud_object_key, telecloud_etag, telecloud_size_bytes, storage_mode, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE telecloud_bucket=VALUES(telecloud_bucket), telecloud_object_key=VALUES(telecloud_object_key), telecloud_etag=VALUES(telecloud_etag), telecloud_size_bytes=VALUES(telecloud_size_bytes), storage_mode=VALUES(storage_mode)`, [
+        "upload", uploadId, 0, stage.originalName, stage.originalName, stage.telecloudSizeBytes, "TELECLOUD", stage.telecloudBucket, stage.telecloudObjectKey, stage.telecloudEtag, stage.telecloudSizeBytes, stage.storageMode || "telecloud", now()
+      ]).catch(() => {});
+    }
+
+    return json({
+      ok: true,
+      uploadId,
+      originalFileName: stage.originalName,
+      mimeType: stage.mimeType,
+      fileSize: stage.telecloudSizeBytes,
+      telecloudBucket: stage.telecloudBucket,
+      telecloudObjectKey: stage.telecloudObjectKey,
+      telecloudEtag: stage.telecloudEtag,
+      telecloudSizeBytes: stage.telecloudSizeBytes,
+      backupStatus: stage.backupStatus
+    }, 201);
+  }
+
   if (path === "/api/files/upload-config" && method === "GET") {
-    if (!UPLOADER_ROLES.includes(actor.role)) return json({ enabled: false, directUpload: false, telegramEnabled: false, serverMediaSplit: false, drives: [] });
+    const allowedCaller = UPLOADER_ROLES.includes(actor.role) || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
+    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, drives: [] });
     const configs = await resolveDriveConfigs(env);
     const tgCfg = await getTelegramConfig(env);
-    const hasTg = Boolean(tgCfg.botToken && tgCfg.chatId);
-    return json({ enabled: configs.length > 0, directUpload: configs.length > 0, telegramEnabled: hasTg, serverMediaSplit: false, driveCount: configs.length });
+    const tcCfg = await getTeleCloudConfig(env);
+    const settings = await getSystemSettings(env);
+    const driveEnabled = configs.length > 0;
+    const telegramEnabled = Boolean(tgCfg.botToken && tgCfg.chatId && tgCfg.telegramBackupEnabled !== false);
+    const telecloudEnabled = Boolean(tcCfg.enabled && tcCfg.configured);
+    const permanentStorageProvider = settings.permanent_storage_provider || tcCfg.permanentStorageProvider || "TELEGRAM";
+    return json({
+      enabled: driveEnabled || telecloudEnabled,
+      directUpload: driveEnabled,
+      driveEnabled,
+      telegramEnabled,
+      telecloudEnabled,
+      permanentStorageProvider,
+      telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
+      serverMediaSplit: false,
+      driveCount: configs.length
+    });
   }
 
   if (path === "/api/admin/tidb-migration" && (method === "GET" || method === "POST")) {
@@ -4289,6 +5805,7 @@ async function handler(request, env, ctx) {
       reqRow.updatedAt = now();
       await put(env, "registration_requests", reqRow);
       await recordAuditLog(env, actor, "REGISTRATION_APPROVE", "registration_request", reqRow.id, `${reqRow.fullName} -> Grade ${finalGrade}`);
+      await rebuildDirectoryCache(env).catch(() => {});
       await sendTelegramBridgeNotification(env, `አዲስ ተማሪ ጸድቋል (ACTIVE): ${reqRow.fullName} (${finalGrade}ኛ ክፍል)`);
       return json({ ok: true, request: reqRow });
     } else {
@@ -4298,6 +5815,7 @@ async function handler(request, env, ctx) {
       reqRow.updatedAt = now();
       await put(env, "registration_requests", reqRow);
       await recordAuditLog(env, actor, "REGISTRATION_REJECT", "registration_request", reqRow.id, `${reqRow.fullName}: ${reqRow.notes}`);
+      await rebuildDirectoryCache(env).catch(() => {});
       return json({ ok: true, request: reqRow });
     }
   }
@@ -4320,6 +5838,7 @@ async function handler(request, env, ctx) {
     teacher.assignedGrade = grade; teacher.subject = subject;
     await put(env, "users", teacher);
     await recordAuditLog(env, actor, "TEACHER_ASSIGN", "teacher_assignment", id, `${teacher.fullName} -> ${grade}ኛ ክፍል (${subject})`);
+    await rebuildDirectoryCache(env).catch(() => {});
     await sendTelegramBridgeNotification(env, `የመምህር ምደባ: ${teacher.fullName} ለ${grade}ኛ ክፍል (${subject}) ተመድበዋል።`);
     return json({ assignment: { ...row, teacherName: teacher.fullName } }, 201);
   }
@@ -4348,6 +5867,7 @@ async function handler(request, env, ctx) {
     student.assignedGrade = toGrade;
     await put(env, "users", student);
     await recordAuditLog(env, actor, "STUDENT_TRANSFER", "student_transfer", id, `${student.fullName}: ${fromGrade}ኛ -> ${toGrade}ኛ`);
+    await rebuildDirectoryCache(env).catch(() => {});
     return json({ transfer: { ...row, studentName: student.fullName, transferredByName: actor.fullName } }, 201);
   }
 
@@ -4412,6 +5932,7 @@ async function handler(request, env, ctx) {
     };
     await put(env, "users", u);
     await recordAuditLog(env, actor, "USER_CREATE", "user", id, `${u.fullName} (${u.role})`);
+    await rebuildDirectoryCache(env).catch(() => {});
     return json({ user: safeUser(u) }, 201);
   }
   if (idMatch && idMatch[1] === "users" && method === "PATCH") {
@@ -4441,6 +5962,7 @@ async function handler(request, env, ctx) {
       await invalidateUserSessions(env, targetId);
     }
     await put(env, "users", u);
+    await rebuildDirectoryCache(env).catch(() => {});
     return json({ user: safeUser(u) });
   }
   if (idMatch && idMatch[1] === "users" && method === "DELETE") {
@@ -4450,6 +5972,7 @@ async function handler(request, env, ctx) {
     await remove(env, "users", targetId);
     await invalidateUserSessions(env, targetId);
     await recordAuditLog(env, actor, "USER_DELETE", "user", targetId, "User deleted");
+    await rebuildDirectoryCache(env).catch(() => {});
     return json({ ok: true });
   }
 
@@ -4495,6 +6018,10 @@ async function handler(request, env, ctx) {
       telegramBackedUpAt: file.telegramBackedUpAt ?? (primaryTgId ? now() : null),
       telegramFileIds: tgParts.length ? tgParts.map((p) => p.telegramFileId || null) : (primaryTgId ? [primaryTgId] : []),
       telegramParts: tgParts, telegramPermanent: (tgParts.length > 0 && tgParts.every((p) => Boolean(p?.telegramFileId))) || Boolean(primaryTgId),
+      telecloudBucket: file.telecloudBucket ?? null,
+      telecloudObjectKey: file.telecloudObjectKey ?? null,
+      telecloudEtag: file.telecloudEtag ?? null,
+      telecloudSizeBytes: file.telecloudSizeBytes != null ? Number(file.telecloudSizeBytes) : null,
       backupStatus: file.backupStatus || computeBackupStatus({ ...file, telegramFileId: primaryTgId }),
       targetGrade: grade, targetDivision: div, uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename,
       createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
@@ -4625,6 +6152,10 @@ async function handler(request, env, ctx) {
       telegramBackedUpAt: reportUpload?.telegramBackedUpAt ?? (primaryTgRep ? now() : null),
       telegramFileIds: tgPartsRep.map((p) => p.telegramFileId || null), telegramParts: tgPartsRep,
       telegramPermanent: (tgPartsRep.length > 0 && tgPartsRep.every((p) => Boolean(p?.telegramFileId))) || Boolean(primaryTgRep),
+      telecloudBucket: reportUpload?.telecloudBucket ?? null,
+      telecloudObjectKey: reportUpload?.telecloudObjectKey ?? null,
+      telecloudEtag: reportUpload?.telecloudEtag ?? null,
+      telecloudSizeBytes: reportUpload?.telecloudSizeBytes != null ? Number(reportUpload.telecloudSizeBytes) : null,
       backupStatus: reportUpload ? (reportUpload.backupStatus || computeBackupStatus({ ...reportUpload, telegramFileId: primaryTgRep })) : "pending",
       uploadId: reportUpload?.uploadId || null, storageMode: reportUpload?.storageMode || "gdrive_perm", status: "pending", createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
     };
@@ -4673,6 +6204,10 @@ async function handler(request, env, ctx) {
   if (idMatch && idMatch[1] === "directives" && method === "PATCH") {
     const id = Number(idMatch[2]), d = await get(env, "directives", id);
     if (!d) return err("ትዕዛዙ አልተገኘም።", 404);
+    const isTargetDept = Boolean(actor.department && actor.department === d.targetDepartment && (d.targetScope === "dept_members" || actor.role === "dept_head"));
+    if (!ADMIN_STAFF_ROLES.includes(actor.role) && !isTargetDept) {
+      return err("ይህን ትዕዛዝ ለማረጋገጥ ፈቃድ የለዎትም።", 403);
+    }
     d.status = "acknowledged"; await put(env, "directives", d);
     return json({ ok: true });
   }
@@ -4716,6 +6251,10 @@ async function handler(request, env, ctx) {
       telegramBackedUpAt: f.telegramBackedUpAt ?? (primaryTgMat ? now() : null),
       telegramFileIds: tgParts.length ? tgParts.map((p) => p.telegramFileId || null) : (primaryTgMat ? [primaryTgMat] : []),
       telegramParts: tgParts, telegramPermanent: (tgParts.length > 0 && tgParts.every((p) => Boolean(p?.telegramFileId))) || Boolean(primaryTgMat),
+      telecloudBucket: f.telecloudBucket ?? null,
+      telecloudObjectKey: f.telecloudObjectKey ?? null,
+      telecloudEtag: f.telecloudEtag ?? null,
+      telecloudSizeBytes: f.telecloudSizeBytes != null ? Number(f.telecloudSizeBytes) : null,
       backupStatus: f.backupStatus || computeBackupStatus({ ...f, telegramFileId: primaryTgMat }),
       uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename, createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
     };
@@ -4731,38 +6270,412 @@ async function handler(request, env, ctx) {
     return json({ ok: true });
   }
 
-  // Targeted Messages
-  if (path === "/api/messages" && method === "GET") {
-    const users = await all(env, "users"), rows = await all(env, "messages");
-    let enrichedRows = rows.map((m) => { const u = users.find((x) => x.id === m.senderId); return { ...m, senderName: u?.fullName || "", senderRole: u?.role || "", senderDepartment: u?.department || null }; }).sort(sortNewest);
-    const can = ADMIN_STAFF_ROLES.includes(actor.role) || (["dept_head", "dept_member"].includes(actor.role) && actor.department === "member_admin");
-    if (!can) {
-      enrichedRows = enrichedRows.filter((m) => {
-        if (m.targetType === "all") return true;
-        if (actor.role === "student" && actor.assignedGrade) {
-          if (m.targetType === "grade" && Number(m.targetValue) === actor.assignedGrade) return true;
-          if (m.targetType === "division" && m.targetValue === division(actor.assignedGrade)) return true;
-        }
-        if (actor.role === "teacher") {
-          if (m.targetType === "teachers") return true;
-          if (actor.assignedGrade && m.targetType === "grade" && Number(m.targetValue) === actor.assignedGrade) return true;
-          if (actor.assignedGrade && m.targetType === "division" && m.targetValue === division(actor.assignedGrade)) return true;
-        }
-        if (["dept_head", "dept_member"].includes(actor.role) && actor.department && m.targetType === "department" && m.targetValue === actor.department) return true;
-        return false;
+  // Unified Named-Recipient Messaging & Orders + Role-Split KV Directory Cache
+  if (path === "/api/messaging/recipients" && method === "GET") {
+    if (actor.status === "PENDING") return err("መለያዎ ገና አልጸደቀም።", 403);
+    const settings = await getSystemSettings(env);
+    const q = String(url.searchParams.get("q") || "").trim();
+    const scope = String(url.searchParams.get("scope") || "").trim().toLowerCase();
+
+    // Ensure KV directory cache exists on first call (1 build, cached in KV until user approval/role change/03:00 cron)
+    let staffJson = await rawKvGet(env, "dir:staff");
+    if (!staffJson) {
+      await rebuildDirectoryCache(env);
+      staffJson = await rawKvGet(env, "dir:staff");
+    }
+
+    if (actor.role === "student") {
+      // Strictly exclude ALL students from directory responses for student callers.
+      // Return only teacher, dept_head, and optionally head/dept_member/accountant per system settings toggles.
+      const forStudentRaw = await rawKvGet(env, "dir:staff:for_student");
+      const staffAll = parsePayload(staffJson) || [];
+      const baseList = parsePayload(forStudentRaw) || staffAll.filter((u) => ["teacher", "dept_head", "head"].includes(u.role));
+      const allowedRoles = new Set(["teacher", "dept_head"]);
+      if (settings.student_can_message_head) allowedRoles.add("head");
+      if (settings.student_can_message_members) {
+        allowedRoles.add("dept_member");
+        allowedRoles.add("accountant");
+        allowedRoles.add("deputy");
+        allowedRoles.add("secretary");
+      }
+      const source = settings.student_can_message_members ? staffAll : baseList;
+      let filtered = source.filter((u) => allowedRoles.has(u.role) && String(u.id) !== String(actor.id));
+      if (q) {
+        const needle = q.toLowerCase();
+        filtered = filtered.filter((u) => String(u.fullName || "").toLowerCase().includes(needle));
+      }
+      return json({
+        recipients: filtered,
+        restrictedToStaff: true,
+        canMessageHead: Boolean(settings.student_can_message_head),
+        canMessageMembers: Boolean(settings.student_can_message_members)
       });
     }
-    return json({ messages: enrichedRows });
+
+    if (q.length >= 2 && hasTiDbConfig(env)) {
+      const rows = await sql(
+        env,
+        "SELECT id, full_name, role, department, assigned_grade, payload FROM senbet_users WHERE full_name LIKE ? LIMIT 30",
+        [`%${q}%`]
+      ).catch(() => []);
+      const activeMatches = [];
+      for (const r of rows) {
+        const p = parsePayload(r.payload) || {};
+        if (p.status === "PENDING" || p.status === "DISABLED") continue;
+        if (String(r.id) === String(actor.id)) continue;
+        activeMatches.push({
+          id: String(r.id),
+          fullName: r.full_name || p.fullName || "",
+          role: r.role || p.role || "",
+          department: r.department || p.department || null,
+          assignedGrade: r.assigned_grade ?? p.assignedGrade ?? null
+        });
+      }
+      if (activeMatches.length > 0 || scope === "search") {
+        return json({ recipients: activeMatches, restrictedToStaff: false });
+      }
+    }
+
+    const staffList = parsePayload(staffJson) || [];
+    const wetani = parsePayload(await rawKvGet(env, "dir:students:wetani")) || [];
+    const maekelawi = parsePayload(await rawKvGet(env, "dir:students:maekelawi")) || [];
+    const wetat = parsePayload(await rawKvGet(env, "dir:students:wetat")) || [];
+    let combined = [...staffList, ...wetani, ...maekelawi, ...wetat].filter((u) => String(u.id) !== String(actor.id));
+    if (q) {
+      const needle = q.toLowerCase();
+      combined = combined.filter((u) => String(u.fullName || "").toLowerCase().includes(needle));
+    }
+    return json({ recipients: combined, restrictedToStaff: false });
   }
+
+  if (path === "/api/messages/inbox" && method === "GET") {
+    if (actor.status === "PENDING") return err("መለያዎ ገና አልጸደቀም።", 403);
+    await migrateLegacyMessagingToUnifiedTables(env).catch(() => {});
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 50)));
+    const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+    const kindFilter = String(url.searchParams.get("kind") || "").toUpperCase();
+    const peek = url.searchParams.get("peek") === "1";
+    const result = await fetchUnifiedInbox(env, actor, { limit, offset, kindFilter, peek });
+    return json(result);
+  }
+
+  if (path === "/api/messages/sent" && method === "GET") {
+    if (actor.status === "PENDING") return err("መለያዎ ገና አልጸደቀም።", 403);
+    await migrateLegacyMessagingToUnifiedTables(env).catch(() => {});
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 50)));
+    const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+    const result = await fetchUnifiedSentMessages(env, actor, { limit, offset });
+    return json(result);
+  }
+
+  if (path === "/api/messages" && method === "GET") {
+    if (actor.status === "PENDING") return err("መለያዎ ገና አልጸደቀም።", 403);
+    await migrateLegacyMessagingToUnifiedTables(env).catch(() => {});
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 50)));
+    const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+    const result = await fetchUnifiedInbox(env, actor, { limit, offset, peek: url.searchParams.get("peek") === "1" });
+    return json(result);
+  }
+
   if (path === "/api/messages" && method === "POST") {
-    const can = ADMIN_STAFF_ROLES.includes(actor.role) || (["dept_head", "dept_member"].includes(actor.role) && actor.department === "member_admin");
-    if (!can) return err("ፈቃድ የለዎትም።", 403);
-    if (!body.targetType || !body.targetValue || !body.title || !body.body) return err("እባክዎ ተቀባይ ክፍል፣ ርዕስ እና መልእክት ያስገቡ።");
-    const id = await nextId(env, "messages");
-    const m = { id, senderId: actor.id, targetType: String(body.targetType), targetValue: String(body.targetValue), title: String(body.title).trim(), body: String(body.body).trim(), createdAt: now() };
-    await put(env, "messages", m);
-    await sendTelegramBridgeNotification(env, `አዲስ መልእክት (${m.targetValue}): ${m.title}`);
-    return json({ message: { ...m, senderName: actor.fullName, senderRole: actor.role, senderDepartment: actor.department || null } }, 201);
+    if (actor.status === "PENDING" || actor.status === "DISABLED") {
+      return err("ንቁ (ACTIVE) መለያ ያላቸው ተጠቃሚዎች ብቻ መልእክት መላክ ይችላሉ።", 403);
+    }
+    const settings = await getSystemSettings(env);
+    // Per-user rate limiting
+    const rateLimit = Math.max(1, Math.min(120, Number(settings.message_rate_limit_per_min || 20)));
+    const rlKey = `rl:msg:${actor.id}`;
+    const curMinute = Math.floor(Date.now() / 60000);
+    const rlRec = parsePayload(await kvGet(env, rlKey));
+    if (rlRec && rlRec.minute === curMinute && Number(rlRec.count || 0) >= rateLimit) {
+      return err("በደቂቃ ከተፈቀደው የመልእክት መላኪያ ገደብ በላይ ደርሰዋል። እባክዎ ትንሽ ቆይተው ይሞክሩ።", 429);
+    }
+
+    const msgKind = String(body.msgKind || "MESSAGE").toUpperCase() === "ORDER" ? "ORDER" : "MESSAGE";
+    let targetMode = String(body.targetMode || "").toUpperCase();
+    let targetValue = body.targetValue != null ? String(body.targetValue).trim() : null;
+    if (!targetMode && body.targetType) {
+      const legacyMap = { all: "ALL", division: "DIVISION", grade: "GRADE", department: "DEPARTMENT", teachers: "TEACHERS", direct: "DIRECT_USERS" };
+      targetMode = legacyMap[String(body.targetType).toLowerCase()] || "DIRECT_USERS";
+    }
+    if (!["DIRECT_USERS", "ALL", "DIVISION", "GRADE", "DEPARTMENT", "TEACHERS"].includes(targetMode)) {
+      targetMode = Array.isArray(body.recipientIds) && body.recipientIds.length > 0 ? "DIRECT_USERS" : "ALL";
+    }
+
+    const title = String(body.title || "").trim();
+    const msgBody = String(body.body || "").trim();
+    if (!title || !msgBody) return err("እባክዎ የመልእክቱን ርዕስ እና ዝርዝር ይዘት ያስገቡ።", 400);
+    if (title.length > 250 || msgBody.length > 20000) return err("የመልእክቱ ርዕስ ወይም ጽሑፍ ከተፈቀደው ርዝመት በላይ ነው።", 400);
+
+    const allUsers = await all(env, "users");
+    const activeUsers = allUsers.filter((u) => u.status === "ACTIVE" || (!u.status && u.role !== "student") || (u.status !== "PENDING" && u.status !== "DISABLED"));
+    const byId = new Map(activeUsers.map((u) => [String(u.id), u]));
+
+    let resolvedRecipients = [];
+    if (targetMode === "DIRECT_USERS") {
+      const ids = [...new Set((Array.isArray(body.recipientIds) ? body.recipientIds : []).map((x) => String(x).trim()).filter(Boolean))];
+      if (!ids.length) return err("እባክዎ ቢያንስ አንድ ተቀባይ ይምረጡ።", 400);
+      if (ids.length > 500) return err("በአንድ ጊዜ ከ500 በላይ ተቀባዮችን መምረጥ አይቻልም።", 400);
+      for (const rid of ids) {
+        if (rid === String(actor.id)) continue;
+        const u = allUsers.find((x) => String(x.id) === rid);
+        if (!u) return err("ከተመረጡት ተቀባዮች መካከል ያልተገኘ ተጠቃሚ አለ።", 404);
+        if (u.status === "PENDING" || u.status === "DISABLED") {
+          return err("ንቁ (ACTIVE) ያልሆነ ተጠቃሚ መምረጥ አይቻልም።", 403);
+        }
+        resolvedRecipients.push(u);
+      }
+      if (!resolvedRecipients.length) return err("እባክዎ ቢያንስ አንድ ሌላ ተቀባይ ይምረጡ።", 400);
+      targetValue = resolvedRecipients.map((u) => u.fullName).slice(0, 3).join("፣ ") + (resolvedRecipients.length > 3 ? ` (+${resolvedRecipients.length - 3})` : "");
+    } else {
+      if (targetMode === "ALL") {
+        resolvedRecipients = activeUsers.filter((u) => String(u.id) !== String(actor.id));
+        targetValue = targetValue || "all";
+      } else if (targetMode === "TEACHERS") {
+        resolvedRecipients = activeUsers.filter((u) => u.role === "teacher" && String(u.id) !== String(actor.id));
+        targetValue = targetValue || "teachers";
+      } else if (targetMode === "DIVISION") {
+        if (!targetValue) return err("ክፍለ-ደረጃ ይምረጡ።", 400);
+        resolvedRecipients = activeUsers.filter((u) => u.assignedGrade && division(u.assignedGrade) === targetValue && String(u.id) !== String(actor.id));
+      } else if (targetMode === "GRADE") {
+        const gNum = Number(targetValue);
+        if (!gNum) return err("ክፍል ይምረጡ።", 400);
+        resolvedRecipients = activeUsers.filter((u) => Number(u.assignedGrade) === gNum && String(u.id) !== String(actor.id));
+      } else if (targetMode === "DEPARTMENT") {
+        if (!targetValue) return err("የስራ ክፍል ይምረጡ።", 400);
+        resolvedRecipients = activeUsers.filter((u) => u.department === targetValue && String(u.id) !== String(actor.id));
+      }
+    }
+
+    const rbac = canMessageTarget(actor, resolvedRecipients, settings, msgKind, targetMode);
+    if (!rbac.ok) return err(rbac.error, rbac.status || 403);
+
+    // Resolve optional attachment (existing material/resource OR newly uploaded file via uploadId)
+    let attachmentMaterialId = body.attachmentMaterialId ? Number(body.attachmentMaterialId) : null;
+    let attachmentJson = null;
+    if (body.uploadId) {
+      const storedAtt = await createStoredFile(env, { ...body, uploadId: String(body.uploadId).trim() }, actor);
+      if (storedAtt) {
+        attachmentJson = {
+          fileName: storedAtt.fileName,
+          resourceType: storedAtt.resourceType,
+          uploadId: storedAtt.uploadId,
+          driveId: storedAtt.driveId,
+          storageChunks: storedAtt.storageChunks,
+          googleDriveFileIds: storedAtt.storageChunks.map((c) => c.googleDriveFileId || null),
+          telegramFileId: storedAtt.telegramFileId,
+          telegramMessageId: storedAtt.telegramMessageId,
+          telegramBackedUpAt: storedAtt.telegramBackedUpAt,
+          telegramParts: storedAtt.telegramParts,
+          telegramFileIds: (storedAtt.telegramParts || []).map((p) => p.telegramFileId || null),
+          telecloudBucket: storedAtt.telecloudBucket,
+          telecloudObjectKey: storedAtt.telecloudObjectKey,
+          telecloudEtag: storedAtt.telecloudEtag,
+          telecloudSizeBytes: storedAtt.telecloudSizeBytes,
+          backupStatus: storedAtt.backupStatus
+        };
+      }
+    } else if (attachmentMaterialId) {
+      const mat = (await get(env, "materials", attachmentMaterialId)) || (await get(env, "resources", attachmentMaterialId));
+      if (mat) {
+        attachmentJson = {
+          fileName: mat.fileName,
+          resourceType: mat.fileType || mat.resourceType || "doc",
+          uploadId: mat.uploadId || null,
+          driveId: mat.driveId || "D1",
+          storageChunks: mat.storageChunks || [],
+          googleDriveFileIds: mat.googleDriveFileIds || [],
+          telegramFileId: mat.telegramFileId || null,
+          telegramMessageId: mat.telegramMessageId || null,
+          telegramBackedUpAt: mat.telegramBackedUpAt || null,
+          telegramParts: mat.telegramParts || [],
+          telegramFileIds: mat.telegramFileIds || [],
+          telecloudBucket: mat.telecloudBucket || null,
+          telecloudObjectKey: mat.telecloudObjectKey || null,
+          telecloudEtag: mat.telecloudEtag || null,
+          telecloudSizeBytes: mat.telecloudSizeBytes ?? null,
+          backupStatus: mat.backupStatus || computeBackupStatus(mat)
+        };
+      }
+    }
+
+    const messageId = "msg_" + crypto.randomUUID().replace(/-/g, "").slice(0, 18);
+    const createdAt = now();
+    let shardId = "org01_s1";
+
+    if (hasTiDbConfig(env)) {
+      const activeShard = await selectActiveShardForInsert(env);
+      const catalogShard = getCatalogShardConfig(env);
+      shardId = activeShard.shardId;
+      await execShardSql(
+        activeShard,
+        "INSERT INTO messages (id, shard_id, msg_kind, target_mode, target_value, sender_id, sender_role, title, body, attachment_material_id, attachment_json, sender_deleted_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        [messageId, shardId, msgKind, targetMode, targetValue, String(actor.id), actor.role, title, msgBody, attachmentMaterialId, attachmentJson ? JSON.stringify(attachmentJson) : null, createdAt]
+      );
+
+      if (resolvedRecipients.length > 0) {
+        const recipValues = [];
+        const recipParams = [];
+        const idxValues = [];
+        const idxParams = [];
+        for (const r of resolvedRecipients) {
+          recipValues.push("(?, ?, ?, ?, 'UNREAD', NULL, NULL, NULL, ?)");
+          recipParams.push("mr_" + crypto.randomUUID().replace(/-/g, "").slice(0, 18), messageId, String(r.id), String(r.role), createdAt);
+          idxValues.push("(?, ?, ?, ?, ?, ?, ?, 1, NULL, ?)");
+          idxParams.push(String(r.id), messageId, shardId, msgKind, targetMode, targetValue, String(actor.id), createdAt);
+        }
+        await execShardSql(
+          activeShard,
+          `INSERT INTO message_recipients (id, message_id, recipient_id, recipient_role_snapshot, delivery_status, read_at, acknowledged_at, recipient_deleted_at, created_at) VALUES ${recipValues.join(",")}`,
+          recipParams
+        );
+        await execShardSql(
+          catalogShard,
+          `INSERT INTO recipient_inbox_index (recipient_id, message_id, message_shard_id, msg_kind, target_mode, target_value, sender_id, is_unread, recipient_deleted_at, created_at) VALUES ${idxValues.join(",")} ON DUPLICATE KEY UPDATE is_unread=VALUES(is_unread)`,
+          idxParams
+        );
+      }
+      await sql(env, "INSERT INTO senbet_entity_locator (entity_type, entity_id, shard_id) VALUES ('message', ?, ?) ON DUPLICATE KEY UPDATE shard_id=VALUES(shard_id)", [messageId, shardId]).catch(() => {});
+    } else {
+      const kvMsg = {
+        id: messageId,
+        shardId,
+        msgKind,
+        targetMode,
+        targetValue,
+        senderId: String(actor.id),
+        senderRole: actor.role,
+        title,
+        body: msgBody,
+        attachmentMaterialId,
+        attachment: attachmentJson,
+        senderDeletedAt: null,
+        createdAt,
+        recipients: resolvedRecipients.map((r) => ({
+          recipientId: String(r.id),
+          recipientName: r.fullName,
+          recipientRoleSnapshot: r.role,
+          deliveryStatus: "UNREAD",
+          readAt: null,
+          acknowledgedAt: null,
+          recipientDeletedAt: null
+        }))
+      };
+      await kvPut(env, `umsg:${messageId}`, JSON.stringify(kvMsg));
+      const idxList = parsePayload(await kvGet(env, "meta:umsg_ids")) || [];
+      idxList.unshift(messageId);
+      await kvPut(env, "meta:umsg_ids", JSON.stringify(idxList.slice(0, 2000)));
+    }
+
+    await kvPut(env, rlKey, JSON.stringify({ minute: curMinute, count: (rlRec && rlRec.minute === curMinute ? Number(rlRec.count || 0) : 0) + 1 }), { expirationTtl: 120 }).catch(() => {});
+
+    if (msgKind === "ORDER") {
+      await recordAuditLog(env, actor, "ORDER_SEND", "message", messageId, `${title} -> ${resolvedRecipients.length} recipients (${targetMode})`, traceId);
+    }
+
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(sendTelegramBridgeNotification(env, `${msgKind === "ORDER" ? "አዲስ ትእዛዝ" : "አዲስ መልእክት"} (${targetValue || resolvedRecipients.length}): ${title}`).catch(() => {}));
+    }
+
+    return json({
+      message: {
+        id: messageId,
+        shardId,
+        msgKind,
+        targetMode,
+        targetValue,
+        senderId: String(actor.id),
+        senderName: actor.fullName,
+        senderRole: actor.role,
+        senderDepartment: actor.department || null,
+        title,
+        body: msgBody,
+        attachmentMaterialId,
+        attachment: attachmentJson ? { fileName: attachmentJson.fileName, resourceType: attachmentJson.resourceType, downloadUrl: `/api/files/download?kind=message&id=${encodeURIComponent(messageId)}`, previewUrl: `/api/files/preview?kind=message&id=${encodeURIComponent(messageId)}`, backupStatus: attachmentJson.backupStatus, telecloudBackedUp: Boolean(attachmentJson.telecloudObjectKey), telegramBackedUp: Boolean(attachmentJson.telegramFileId), driveBackedUp: Boolean((attachmentJson.googleDriveFileIds || []).some(Boolean)) } : null,
+        recipientCount: resolvedRecipients.length,
+        createdAt
+      }
+    }, 201);
+  }
+
+  const msgAckMatch = path.match(/^\/api\/messages\/([A-Za-z0-9_-]+)\/ack$/);
+  if (msgAckMatch && method === "PATCH") {
+    if (actor.status === "PENDING") return err("ፈቃድ የለዎትም።", 403);
+    const msgId = msgAckMatch[1];
+    const action = String(body.action || "ACKNOWLEDGED").toUpperCase() === "READ" ? "READ" : "ACKNOWLEDGED";
+    const ts = now();
+
+    if (hasTiDbConfig(env)) {
+      const loc = await locateEntityShardRecord(env, "message", msgId);
+      const shard = loc.shard;
+      const recipRows = await execShardSql(shard, "SELECT r.delivery_status, r.read_at, m.msg_kind, m.title FROM message_recipients r INNER JOIN messages m ON m.id = r.message_id WHERE r.message_id = ? AND r.recipient_id = ? AND r.recipient_deleted_at IS NULL LIMIT 1", [msgId, String(actor.id)]);
+      if (!recipRows[0]) {
+        return err("የዚህ መልእክት ተቀባይ ስላልሆኑ ሁኔታውን መቀየር አይችሉም።", 403);
+      }
+      const nextStatus = action === "READ" && recipRows[0].delivery_status === "ACKNOWLEDGED" ? "ACKNOWLEDGED" : action;
+      const readAtVal = recipRows[0].read_at ? sqlDateTime(recipRows[0].read_at) : ts;
+      await execShardSql(
+        shard,
+        "UPDATE message_recipients SET delivery_status = ?, read_at = COALESCE(read_at, ?), acknowledged_at = CASE WHEN ? = 'ACKNOWLEDGED' THEN COALESCE(acknowledged_at, ?) ELSE acknowledged_at END WHERE message_id = ? AND recipient_id = ? AND recipient_deleted_at IS NULL",
+        [nextStatus, readAtVal, nextStatus, ts, msgId, String(actor.id)]
+      );
+      await sql(env, "UPDATE recipient_inbox_index SET is_unread = 0 WHERE recipient_id = ? AND message_id = ?", [String(actor.id), msgId]).catch(() => {});
+      if (String(recipRows[0].msg_kind) === "ORDER" && nextStatus === "ACKNOWLEDGED") {
+        await recordAuditLog(env, actor, "ORDER_ACKNOWLEDGE", "message", msgId, `Acknowledged order: ${recipRows[0].title || msgId}`, traceId);
+      }
+      return json({ ok: true, messageId: msgId, deliveryStatus: nextStatus });
+    }
+
+    const kvMsg = parsePayload(await kvGet(env, `umsg:${msgId}`));
+    if (!kvMsg) return err("መልእክቱ አልተገኘም።", 404);
+    const rec = (kvMsg.recipients || []).find((r) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
+    if (!rec) return err("የዚህ መልእክት ተቀባይ ስላልሆኑ ሁኔታውን መቀየር አይችሉም።", 403);
+    const nextStatus = action === "READ" && rec.deliveryStatus === "ACKNOWLEDGED" ? "ACKNOWLEDGED" : action;
+    rec.deliveryStatus = nextStatus;
+    if (!rec.readAt) rec.readAt = ts;
+    if (nextStatus === "ACKNOWLEDGED" && !rec.acknowledgedAt) rec.acknowledgedAt = ts;
+    await kvPut(env, `umsg:${msgId}`, JSON.stringify(kvMsg));
+    if (kvMsg.msgKind === "ORDER" && nextStatus === "ACKNOWLEDGED") {
+      await recordAuditLog(env, actor, "ORDER_ACKNOWLEDGE", "message", msgId, `Acknowledged order: ${kvMsg.title}`, traceId);
+    }
+    return json({ ok: true, messageId: msgId, deliveryStatus: nextStatus });
+  }
+
+  const msgDelMatch = path.match(/^\/api\/messages\/([A-Za-z0-9_-]+)$/);
+  if (msgDelMatch && method === "DELETE") {
+    if (actor.status === "PENDING") return err("ፈቃድ የለዎትም።", 403);
+    const msgId = msgDelMatch[1];
+    const ts = now();
+
+    if (hasTiDbConfig(env)) {
+      const loc = await locateEntityShardRecord(env, "message", msgId);
+      const shard = loc.shard;
+      const msgRows = await execShardSql(shard, "SELECT id, sender_id FROM messages WHERE id = ? LIMIT 1", [msgId]);
+      if (!msgRows[0]) return err("መልእክቱ አልተገኘም።", 404);
+      let updated = false;
+      if (String(msgRows[0].sender_id) === String(actor.id)) {
+        await execShardSql(shard, "UPDATE messages SET sender_deleted_at = COALESCE(sender_deleted_at, ?) WHERE id = ? AND sender_id = ?", [ts, msgId, String(actor.id)]);
+        updated = true;
+      }
+      const recipRows = await execShardSql(shard, "SELECT id FROM message_recipients WHERE message_id = ? AND recipient_id = ? LIMIT 1", [msgId, String(actor.id)]);
+      if (recipRows[0]) {
+        await execShardSql(shard, "UPDATE message_recipients SET recipient_deleted_at = COALESCE(recipient_deleted_at, ?) WHERE message_id = ? AND recipient_id = ?", [ts, msgId, String(actor.id)]);
+        await sql(env, "UPDATE recipient_inbox_index SET recipient_deleted_at = COALESCE(recipient_deleted_at, ?) WHERE recipient_id = ? AND message_id = ?", [ts, String(actor.id), msgId]).catch(() => {});
+        updated = true;
+      }
+      if (!updated) return err("መልእክቱን ለማጥፋት ፈቃድ የለዎትም።", 403);
+      return json({ ok: true, softDeleted: true });
+    }
+
+    const kvMsg = parsePayload(await kvGet(env, `umsg:${msgId}`));
+    if (!kvMsg) return err("መልእክቱ አልተገኘም።", 404);
+    let updated = false;
+    if (String(kvMsg.senderId) === String(actor.id)) { kvMsg.senderDeletedAt = kvMsg.senderDeletedAt || ts; updated = true; }
+    const rec = (kvMsg.recipients || []).find((r) => String(r.recipientId) === String(actor.id));
+    if (rec) { rec.recipientDeletedAt = rec.recipientDeletedAt || ts; updated = true; }
+    if (!updated) return err("መልእክቱን ለማጥፋት ፈቃድ የለዎትም።", 403);
+    await kvPut(env, `umsg:${msgId}`, JSON.stringify(kvMsg));
+    return json({ ok: true, softDeleted: true });
   }
 
   if (path.startsWith("/api/")) return err("API endpoint not found.", 404);
@@ -4795,6 +6708,7 @@ export async function scheduled(event, env, ctx) {
     for (const d of await resolveDriveConfigs(env)) {
       try { await refreshDriveQuota(env, d); } catch {}
     }
+    await rebuildDirectoryCache(env).catch(() => {});
   })());
 }
 

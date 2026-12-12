@@ -23,8 +23,17 @@ const EXECUTION_BUDGET_MS = 280 * 1000;
 const CONTINUATION_PROP_KEY = 'SENBET_CLEANUP_CONTINUATION_TOKEN';
 
 function verifySignedPostRequest(payload) {
-  var secret = PropertiesService.getScriptProperties().getProperty('GAS_HMAC_SECRET');
+  var props = PropertiesService.getScriptProperties();
+  var secret = props.getProperty('GAS_HMAC_SECRET');
   if (!secret || !String(secret).trim()) {
+    var staticToken = props.getProperty('GAS_SECRET_TOKEN');
+    if (staticToken && String(staticToken).trim()) {
+      var supplied = String((payload && (payload.token || payload.gasSecretToken)) || '').trim();
+      if (!constantTimeEquals(supplied, String(staticToken).trim())) {
+        return { ok: false, error: 'GAS_SECRET_TOKEN verification failed.' };
+      }
+      return { ok: true, signed: true };
+    }
     return { ok: true, signed: false };
   }
   var ts = Number(payload && payload.ts);
@@ -88,7 +97,7 @@ function doPost(e) {
 
     var action = String((e && e.parameter && e.parameter.action) || payload.action || '');
     if (action === 'quota') {
-      return jsonOutput(getDriveAndMailQuota());
+      return jsonOutput(getDriveAndMailQuota(payload));
     }
     if (action === 'sendOtp') {
       return jsonOutput(sendOtpEmail(payload));
@@ -185,7 +194,7 @@ function doGet(e) {
       if (secret && String(secret).trim()) {
         return jsonOutput({ ok: false, error: 'Use signed POST for quota checks when GAS_HMAC_SECRET is set.' });
       }
-      return jsonOutput(getDriveAndMailQuota());
+      return jsonOutput(getDriveAndMailQuota(params));
     }
 
     if (params.action === 'delete') {
@@ -254,7 +263,7 @@ function doGet(e) {
   }
 }
 
-function getDriveAndMailQuota() {
+function getDriveAndMailQuota(payload) {
   var limitBytes = 15 * 1024 * 1024 * 1024;
   var usageBytes = 0;
   try {
@@ -287,6 +296,22 @@ function getDriveAndMailQuota() {
       usageBytes = Number(DriveApp.getStorageUsed() || 0);
     } catch (_) {}
   }
+
+  var rootId = null;
+  var tempFolderId = null;
+  try {
+    rootId = getUploadFolderId(payload && payload.folderId);
+    var rootFolder = DriveApp.getFolderById(rootId);
+    var tempFolder = rootFolder.getName() === 'Senbet_Temp_3Weeks'
+      ? rootFolder
+      : getOrCreateChildFolder(rootFolder, 'Senbet_Temp_3Weeks');
+    tempFolderId = tempFolder.getId();
+  } catch (folderErr) {
+    if (payload && payload.folderId) {
+      throw new Error('Google Drive folder access failed: ' + String((folderErr && folderErr.message) || folderErr));
+    }
+  }
+
   var availableBytes = Math.max(0, limitBytes - usageBytes - SAFETY_BUFFER_BYTES);
   var mailRemainingQuota = 0;
   try {
@@ -295,6 +320,8 @@ function getDriveAndMailQuota() {
 
   return {
     ok: true,
+    folderId: rootId,
+    tempFolderId: tempFolderId,
     limitBytes: limitBytes,
     usageBytes: usageBytes,
     availableBytes: availableBytes,
