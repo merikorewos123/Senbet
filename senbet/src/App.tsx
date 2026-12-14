@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import { apiFetch, getStoredToken, setStoredToken } from './utils/api';
 import { getBrowserConnectionInfo } from './utils/connectionHistory';
 import { isSaveDataMode } from './utils/network';
+import { isStudentRegistrationUrl } from './utils/school';
 import type { SystemSettings, UserRecord } from './types';
 import { PublicPortal } from './components/PublicPortal';
 import { WorkspaceLayout } from './components/WorkspaceLayout';
@@ -27,6 +28,16 @@ export default function App() {
   const [showWelcomeOverlay, setShowWelcomeOverlay] = useState(false);
   const [saveData] = useState(() => isSaveDataMode());
   const [connectionInfo] = useState(() => getBrowserConnectionInfo());
+  const [forcePublicRegister, setForcePublicRegister] = useState(() => isStudentRegistrationUrl());
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      setForcePublicRegister(isStudentRegistrationUrl());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -55,7 +66,8 @@ export default function App() {
       }
     }
 
-    if (rawPath !== '/' && rawPath !== '/index.html') {
+    const normalizedLower = normalizedPath.toLowerCase();
+    if (rawPath !== '/' && rawPath !== '/index.html' && normalizedLower !== '/register' && normalizedLower !== '/signup') {
       let robotsMeta = document.querySelector('meta[name="robots"]');
       if (!robotsMeta) {
         robotsMeta = document.createElement('meta');
@@ -116,11 +128,26 @@ export default function App() {
     );
   }
 
-  if (!user) {
+  if (!user || forcePublicRegister) {
     return (
       <PublicPortal
         lastConnectionAt={connectionInfo.previousConnectionAt}
+        loggedInUser={user}
+        onExitRegistration={
+          user
+            ? () => {
+                setForcePublicRegister(false);
+                if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
+                  window.history.replaceState(null, '', '/');
+                }
+              }
+            : undefined
+        }
         onAuthenticated={(u, settings, options) => {
+          setForcePublicRegister(false);
+          if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
+            window.history.replaceState(null, '', '/');
+          }
           setShowWelcomeOverlay(Boolean(options?.isFreshLogin));
           setUser(u);
           if (settings) setSystemSettings(settings);

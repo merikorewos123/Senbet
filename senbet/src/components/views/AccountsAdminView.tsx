@@ -4,10 +4,12 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   Download,
   Edit3,
   FolderPlus,
   GraduationCap,
+  Link2,
   Plus,
   Trash2,
   UserCheck,
@@ -17,12 +19,14 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../utils/api';
 import {
+  copyTextToClipboard,
   DEFAULT_DEPARTMENTS,
   formatEthiopianDate,
   formatLastSeenLabel,
   getDepartmentLabel,
   getDivisionLabel,
   getGradeLabel,
+  getStudentRegistrationUrl,
   GRADES,
   isAdminStaff,
   isLeadershipRole,
@@ -74,6 +78,8 @@ export function AccountsAdminView({
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [exportingFormat, setExportingFormat] = useState<UniversalExportFormat | null>(null);
+  const [copiedRegLink, setCopiedRegLink] = useState(false);
+  const studentRegUrl = getStudentRegistrationUrl();
 
   // Create user form
   const [showCreate, setShowCreate] = useState(false);
@@ -1045,11 +1051,34 @@ export function AccountsAdminView({
       {/* TAB 2: REGISTRATION VETTING QUEUE */}
       {subTab === 'registrations' && (
         <div className="glass-card overflow-hidden rounded-2xl">
-          <div className="border-b border-white/15 px-5 py-4">
-            <h3 className="text-sm font-bold text-white">የአዲስ ተማሪዎች ምዝገባ ማረጋገጫ ሰንጠረዥ</h3>
-            <p className="mt-0.5 text-xs text-white/65">
-              ተማሪው እስከ አያት ስሙ መሟላቱን፣ የክፍል ምደባውንና ኢሜይሉን አረጋግጠው ያጽድቁ ወይም ለሚመለከተው መዝጋቢ ይመድቡ።
-            </p>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 px-5 py-4">
+            <div>
+              <h3 className="text-sm font-bold text-white">የአዲስ ተማሪዎች ምዝገባ ማረጋገጫ ሰንጠረዥ</h3>
+              <p className="mt-0.5 text-xs text-white/65">
+                ተማሪው እስከ አያት ስሙ መሟላቱን፣ የክፍል ምደባውንና ኢሜይሉን አረጋግጠው ያጽድቁ ወይም ለሚመለከተው መዝጋቢ ይመድቡ።
+              </p>
+            </div>
+            <div className="flex items-center gap-2 rounded-xl border border-amber-400/25 bg-white/[0.05] px-3 py-2">
+              <Link2 className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+              <span className="hidden max-w-[210px] truncate font-mono text-[11px] text-white/80 sm:inline" title={studentRegUrl}>
+                {studentRegUrl}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(studentRegUrl);
+                  if (ok) {
+                    setCopiedRegLink(true);
+                    setStatusMsg(`የአዲስ ተማሪ መመዝገቢያ ሊንክ ተቀድቷል፡ ${studentRegUrl}`);
+                    window.setTimeout(() => setCopiedRegLink(false), 2400);
+                  }
+                }}
+                className="glass-btn-secondary px-2.5 py-1 text-[11px] whitespace-nowrap"
+              >
+                {copiedRegLink ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedRegLink ? 'ተቀድቷል' : 'የምዝገባ ሊንክ ቅዳ'}</span>
+              </button>
+            </div>
           </div>
           {registrations.length === 0 ? (
             <div className="p-8 text-center text-xs text-white/65">ምንም የምዝገባ ጥያቄ የለም።</div>

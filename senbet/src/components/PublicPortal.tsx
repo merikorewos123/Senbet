@@ -3,12 +3,15 @@ import {
   ArrowLeft,
   ArrowRight,
   AtSign,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   GraduationCap,
   Hash,
   KeyRound,
+  Link2,
   Lock,
   Mail,
   Phone,
@@ -20,29 +23,43 @@ import { apiFetch, setStoredToken } from '../utils/api';
 import { isSaveDataMode } from '../utils/network';
 import {
   calculateGradeByAge,
+  copyTextToClipboard,
   formatEthiopianDateTime,
   getDivisionByGrade,
   getDivisionLabel,
   getGradeLabel,
+  getStudentRegistrationUrl,
+  isStudentRegistrationUrl,
   validateFullNameToGrandfather,
 } from '../utils/school';
 import type { SystemSettings, UserRecord } from '../types';
 
 interface PublicPortalProps {
   lastConnectionAt?: string | null;
+  loggedInUser?: UserRecord | null;
+  onExitRegistration?: () => void;
   onAuthenticated: (user: UserRecord, settings?: SystemSettings, options?: { isFreshLogin?: boolean }) => void;
 }
 
 type AuthMode = 'login' | 'register' | 'forgot';
 
-export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortalProps) {
+export function PublicPortal({
+  lastConnectionAt,
+  loggedInUser,
+  onExitRegistration,
+  onAuthenticated,
+}: PublicPortalProps) {
   const shouldReduceMotion = useReducedMotion();
   const [saveData] = useState(() => isSaveDataMode());
-  const [showAuthModal, setShowAuthModal] = useState(false);
-  const [authTab, setAuthTab] = useState<AuthMode>('login');
+  const [showAuthModal, setShowAuthModal] = useState(() => isStudentRegistrationUrl());
+  const [authTab, setAuthTab] = useState<AuthMode>(() =>
+    isStudentRegistrationUrl() ? 'register' : 'login'
+  );
   const [morphPhase, setMorphPhase] = useState<'idle' | 'closing' | 'opening'>('idle');
   const [spinStep, setSpinStep] = useState(0);
+  const [copiedRegLink, setCopiedRegLink] = useState(false);
   const morphTimersRef = useRef<number[]>([]);
+  const regLink = getStudentRegistrationUrl();
 
   // Registration form state
   const [fullName, setFullName] = useState('');
@@ -86,6 +103,51 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
     morphTimersRef.current = [];
   }
 
+  function syncRegistrationUrl(mode: AuthMode | null) {
+    if (typeof window === 'undefined') return;
+    if (mode === 'register') {
+      if (!isStudentRegistrationUrl()) {
+        window.history.replaceState(null, '', '/register');
+      }
+      return;
+    }
+    if (isStudentRegistrationUrl()) {
+      window.history.replaceState(null, '', '/');
+    }
+  }
+
+  function closeAuthModal() {
+    clearMorphTimers();
+    setMorphPhase('idle');
+    setShowAuthModal(false);
+    syncRegistrationUrl(null);
+    if (onExitRegistration) {
+      onExitRegistration();
+    }
+  }
+
+  async function handleCopyRegLink() {
+    const ok = await copyTextToClipboard(regLink);
+    if (ok) {
+      setCopiedRegLink(true);
+      window.setTimeout(() => setCopiedRegLink(false), 2400);
+    }
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      if (isStudentRegistrationUrl()) {
+        setAuthTab('register');
+        setShowAuthModal(true);
+      } else {
+        setShowAuthModal(false);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   useEffect(() => {
     return () => clearMorphTimers();
   }, []);
@@ -94,7 +156,7 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
     if (!showAuthModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setShowAuthModal(false);
+        closeAuthModal();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -112,6 +174,7 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
     setForgotSuccess('');
     setForgotStep('request');
     setShowAuthModal(true);
+    syncRegistrationUrl(initialTab);
   }
 
   function triggerModeSwitch(nextTab: AuthMode) {
@@ -127,6 +190,7 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
       setOtpNewPassword('');
       setOtpConfirmPassword('');
     }
+    syncRegistrationUrl(nextTab);
 
     if (shouldReduceMotion) {
       setAuthTab(nextTab);
@@ -194,7 +258,7 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
           password: regPassword,
         }),
       });
-      if (res.pending || !res.token) {
+      if (res.pending || !res.token || loggedInUser) {
         setRegPendingMsg(
           res.message ||
             'ምዝገባዎ በተሳካ ሁኔታ ተመዝግቧል! የአባላት አስተዳደር ክፍል መረጃዎን አረጋግጦ ሲያጸድቀው (ACTIVE) መግባት ይችላሉ።'
@@ -428,7 +492,7 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
             exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0 }}
             transition={{ duration: 0.22 }}
             onClick={(e) => {
-              if (e.target === e.currentTarget) setShowAuthModal(false);
+              if (e.target === e.currentTarget) closeAuthModal();
             }}
             className="fixed inset-0 z-50 flex overflow-y-auto p-4 sm:p-6"
             role="dialog"
@@ -454,7 +518,7 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
             {/* Close Stage Button */}
             <button
               type="button"
-              onClick={() => setShowAuthModal(false)}
+              onClick={closeAuthModal}
               className="fixed top-5 right-5 z-20 inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/30 bg-slate-900/45 text-white backdrop-blur-md transition-colors hover:bg-slate-900/70"
               aria-label="ዝጋ"
             >
@@ -628,13 +692,41 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
 
                 {authTab === 'register' && (
                   <div>
-                    <div className="mb-4">
+                    <div className="mb-3">
                       <h2 className="text-2xl font-bold tracking-tight text-white sm:text-[1.75rem]">
                         Create <span className="text-yellow-400">Account</span>
                       </h2>
                       <p className="mt-1 text-xs leading-relaxed text-zinc-400">
                         አዲስ ተማሪዎች ምዝገባ — በአባላት አስተዳደር ከጸደቀ በኋላ መግባት ይችላሉ
                       </p>
+                    </div>
+
+                    <div className="mb-4 rounded-xl border border-amber-400/25 bg-white/[0.04] p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Link2 className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold text-amber-200">
+                              ለአዲስ ተማሪ የሚላክ ቀጥታ መመዝገቢያ ሊንክ
+                            </p>
+                            <p className="truncate font-mono text-[11px] text-zinc-300" title={regLink}>
+                              {regLink}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleCopyRegLink}
+                          className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                            copiedRegLink
+                              ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
+                              : 'bg-amber-400/15 text-amber-200 ring-1 ring-amber-400/35 hover:bg-amber-400/25'
+                          }`}
+                        >
+                          {copiedRegLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                          <span>{copiedRegLink ? 'ተቀድቷል' : 'ሊንክ ቅዳ'}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {previewGrade && (
@@ -821,16 +913,27 @@ export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortal
                       <div className="h-px flex-1 bg-white/10" />
                     </div>
 
-                    <p className="mt-3.5 text-center text-xs text-zinc-400">
-                      መለያ አለዎት?{' '}
-                      <button
-                        type="button"
-                        onClick={() => triggerModeSwitch('login')}
-                        className="font-semibold text-yellow-400 transition-colors hover:text-yellow-300"
-                      >
-                        Sign in (ግባ)
-                      </button>
-                    </p>
+                    <div className="mt-3.5 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-center text-xs text-zinc-400">
+                      <span>
+                        መለያ አለዎት?{' '}
+                        <button
+                          type="button"
+                          onClick={() => triggerModeSwitch('login')}
+                          className="font-semibold text-yellow-400 transition-colors hover:text-yellow-300"
+                        >
+                          Sign in (ግባ)
+                        </button>
+                      </span>
+                      {loggedInUser && onExitRegistration && (
+                        <button
+                          type="button"
+                          onClick={closeAuthModal}
+                          className="font-semibold text-amber-200 underline underline-offset-2 transition-colors hover:text-white"
+                        >
+                          ወደ ዳሽቦርድ ተመለስ
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 

@@ -327,3 +327,55 @@ export function getRecentSundays(count = 6, anchorIso?: string): Array<{ iso: st
   }
   return sundays.reverse();
 }
+
+export function isStudentRegistrationUrl(loc?: { pathname?: string; search?: string; hash?: string }): boolean {
+  if (typeof window === 'undefined' && !loc) return false;
+  const pathname = (loc?.pathname ?? window.location.pathname ?? '/').replace(/\/+$/, '').toLowerCase();
+  const search = loc?.search ?? window.location.search ?? '';
+  const hash = (loc?.hash ?? window.location.hash ?? '').toLowerCase();
+  if (pathname === '/register' || pathname === '/signup') return true;
+  if (hash === '#register' || hash === '#signup') return true;
+  const params = new URLSearchParams(search);
+  const mode = (params.get('mode') || params.get('tab') || '').toLowerCase();
+  return (
+    params.get('register') === '1' ||
+    params.get('register') === 'true' ||
+    mode === 'register' ||
+    mode === 'signup'
+  );
+}
+
+export function getStudentRegistrationUrl(): string {
+  if (typeof window === 'undefined') return '/register';
+  return `${window.location.origin}/register`;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
