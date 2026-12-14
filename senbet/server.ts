@@ -2529,6 +2529,20 @@ async function sendOtpEmail(params: { to: string; fullName: string; otpCode: str
 }
 
 // Static SEO / Verification assets
+app.get('/google8ff405c9549570c6.html', (_req, res) => {
+  res
+    .status(200)
+    .type('text/html; charset=utf-8')
+    .send('google-site-verification: google8ff405c9549570c6.html');
+});
+
+app.get('/googleba7f61ba454e7933.html', (_req, res) => {
+  res
+    .status(200)
+    .type('text/html; charset=utf-8')
+    .send('google-site-verification: googleba7f61ba454e7933.html');
+});
+
 app.get('/favicon.png', (_req, res) => {
   const pubFav = path.join(__dirname, 'public', 'favicon.png');
   const distFav = path.join(__dirname, 'dist', 'favicon.png');

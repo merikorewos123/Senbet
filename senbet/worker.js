@@ -50,13 +50,13 @@ const SEO_TERMS = ["ደቂቀ መዊዕ","ቅዱስ መርቆሬዎስ","መጥ�
 const SEO_TITLE = "ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ | Dekike Mewie | " + SEO_TERMS.join(" | ");
 const SEO_DESCRIPTION = SEO_TERMS.join(" | ") + ". Ethiopian Orthodox Tewahedo Sunday School in Addis Ababa, Ethiopia. Official learning portal for teachers and students, lessons, educational resources, announcements, registration and school administration.";
 function buildSeoSchema(siteOrigin) {
-  const origin = String(siteOrigin || "https://kidus-merikorewos25.workers.dev").replace(/\/+$/, "");
+  const origin = String(siteOrigin || "https://kidus-merikorewos25.kidusmerikorewos.workers.dev").replace(/\/+$/, "");
   return {"@context":"https://schema.org","@type":"EducationalOrganization","name":"ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ","alternateName":SEO_TERMS,"description":SEO_DESCRIPTION,"url":origin + "/","inLanguage":["am","en"],"areaServed":[{"@type":"Country","name":"Ethiopia"},{"@type":"City","name":"Addis Ababa"}],"keywords":SEO_TERMS.join(", "),"audience":{"@type":"EducationalAudience","educationalRole":["teacher","student"]}};
 }
 
 function enhanceHtml(response, request) {
   if (!(response.headers.get("content-type") || "").includes("text/html")) return response;
-  const reqUrl = request ? new URL(request.url) : new URL("https://kidus-merikorewos25.workers.dev/");
+  const reqUrl = request ? new URL(request.url) : new URL("https://kidus-merikorewos25.kidusmerikorewos.workers.dev/");
   const origin = reqUrl.origin;
   const cleanPath = reqUrl.pathname !== "/" ? (reqUrl.pathname.replace(/\/+$/, "") || "/") : "/";
   const canonicalUrl = origin + cleanPath;
@@ -3687,6 +3687,9 @@ async function handler(request, env, ctx) {
 
   if (method === "GET" && path === "/googleba7f61ba454e7933.html") {
     return new Response("google-site-verification: googleba7f61ba454e7933.html", { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" } });
+  }
+  if (method === "GET" && path === "/google8ff405c9549570c6.html") {
+    return new Response("google-site-verification: google8ff405c9549570c6.html", { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" } });
   }
   if (method === "GET" && path === "/robots.txt") {
     return new Response(`User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${url.origin}/sitemap.xml\n`, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" } });
