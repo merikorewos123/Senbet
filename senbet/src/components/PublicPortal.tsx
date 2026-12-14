@@ -3,15 +3,12 @@ import {
   ArrowLeft,
   ArrowRight,
   AtSign,
-  Check,
   CheckCircle2,
-  Copy,
   Eye,
   EyeOff,
   GraduationCap,
   Hash,
   KeyRound,
-  Link2,
   Lock,
   Mail,
   Phone,
@@ -23,12 +20,10 @@ import { apiFetch, setStoredToken } from '../utils/api';
 import { isSaveDataMode } from '../utils/network';
 import {
   calculateGradeByAge,
-  copyTextToClipboard,
   formatEthiopianDateTime,
   getDivisionByGrade,
   getDivisionLabel,
   getGradeLabel,
-  getStudentRegistrationUrl,
   isStudentRegistrationUrl,
   validateFullNameToGrandfather,
 } from '../utils/school';
@@ -57,9 +52,7 @@ export function PublicPortal({
   );
   const [morphPhase, setMorphPhase] = useState<'idle' | 'closing' | 'opening'>('idle');
   const [spinStep, setSpinStep] = useState(0);
-  const [copiedRegLink, setCopiedRegLink] = useState(false);
   const morphTimersRef = useRef<number[]>([]);
-  const regLink = getStudentRegistrationUrl();
 
   // Registration form state
   const [fullName, setFullName] = useState('');
@@ -123,14 +116,6 @@ export function PublicPortal({
     syncRegistrationUrl(null);
     if (onExitRegistration) {
       onExitRegistration();
-    }
-  }
-
-  async function handleCopyRegLink() {
-    const ok = await copyTextToClipboard(regLink);
-    if (ok) {
-      setCopiedRegLink(true);
-      window.setTimeout(() => setCopiedRegLink(false), 2400);
     }
   }
 
@@ -692,41 +677,13 @@ export function PublicPortal({
 
                 {authTab === 'register' && (
                   <div>
-                    <div className="mb-3">
+                    <div className="mb-4">
                       <h2 className="text-2xl font-bold tracking-tight text-white sm:text-[1.75rem]">
                         Create <span className="text-yellow-400">Account</span>
                       </h2>
                       <p className="mt-1 text-xs leading-relaxed text-zinc-400">
                         አዲስ ተማሪዎች ምዝገባ — በአባላት አስተዳደር ከጸደቀ በኋላ መግባት ይችላሉ
                       </p>
-                    </div>
-
-                    <div className="mb-4 rounded-xl border border-amber-400/25 bg-white/[0.04] p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <Link2 className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-                          <div className="min-w-0">
-                            <p className="text-[11px] font-semibold text-amber-200">
-                              ለአዲስ ተማሪ የሚላክ ቀጥታ መመዝገቢያ ሊንክ
-                            </p>
-                            <p className="truncate font-mono text-[11px] text-zinc-300" title={regLink}>
-                              {regLink}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleCopyRegLink}
-                          className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                            copiedRegLink
-                              ? 'bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/40'
-                              : 'bg-amber-400/15 text-amber-200 ring-1 ring-amber-400/35 hover:bg-amber-400/25'
-                          }`}
-                        >
-                          {copiedRegLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                          <span>{copiedRegLink ? 'ተቀድቷል' : 'ሊንክ ቅዳ'}</span>
-                        </button>
-                      </div>
                     </div>
 
                     {previewGrade && (
