@@ -244,22 +244,58 @@ export function parseAppTimestamp(input?: Date | string | null): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
+const ETHIOPIA_UTC_OFFSET_MS = 3 * 60 * 60 * 1000;
+
+function toAddisAbabaShiftedDate(date: Date): Date {
+  return new Date(date.getTime() + ETHIOPIA_UTC_OFFSET_MS);
+}
+
+export function formatEthiopianTime(
+  input?: Date | string | null,
+  useEthiopian = true
+): string {
+  const parsed = parseAppTimestamp(input);
+  if (!parsed) return '—';
+  const eat = toAddisAbabaShiftedDate(parsed);
+  const eatHour = eat.getUTCHours();
+  const eatMinute = String(eat.getUTCMinutes()).padStart(2, '0');
+
+  if (!useEthiopian) {
+    const h12 = eatHour % 12 || 12;
+    const ampm = eatHour >= 12 ? 'PM' : 'AM';
+    return `${String(h12).padStart(2, '0')}:${eatMinute} ${ampm}`;
+  }
+
+  const ethHour = (eatHour + 6) % 12 || 12;
+  const period =
+    eatHour >= 6 && eatHour < 12
+      ? 'ጠዋት'
+      : eatHour >= 12 && eatHour < 18
+      ? 'ቀን'
+      : eatHour >= 18
+      ? 'ምሽት'
+      : 'ሌሊት';
+
+  return `${ethHour}:${eatMinute} ${period}`;
+}
+
 export function formatEthiopianDate(input?: Date | string | null, useEthiopian = true): string {
   if (!input) return '—';
   if (!useEthiopian) {
     if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}/.test(input)) return input.slice(0, 10);
     const d = parseAppTimestamp(input);
-    return d ? d.toISOString().slice(0, 10) : String(input);
+    return d ? toAddisAbabaShiftedDate(d).toISOString().slice(0, 10) : String(input);
   }
-  const parsed = parseAppTimestamp(input);
-  if (!parsed) return toEthiopianDate(input).formatted;
   if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
     return toEthiopianDate(input).formatted;
   }
-  const localDayNoon = new Date(
-    Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12, 0, 0)
+  const parsed = parseAppTimestamp(input);
+  if (!parsed) return toEthiopianDate(input).formatted;
+  const eat = toAddisAbabaShiftedDate(parsed);
+  const eatDayNoon = new Date(
+    Date.UTC(eat.getUTCFullYear(), eat.getUTCMonth(), eat.getUTCDate(), 12, 0, 0)
   );
-  return toEthiopianDate(localDayNoon).formatted;
+  return toEthiopianDate(eatDayNoon).formatted;
 }
 
 export function formatEthiopianDateTime(
@@ -269,20 +305,18 @@ export function formatEthiopianDateTime(
 ): string {
   const parsed = parseAppTimestamp(input);
   if (!parsed) return '—';
-  const timeLabel = parsed.toLocaleTimeString('en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const eat = toAddisAbabaShiftedDate(parsed);
+  const timeLabel = formatEthiopianTime(parsed, useEthiopian);
   if (!useEthiopian) {
-    const y = parsed.getFullYear();
-    const m = String(parsed.getMonth() + 1).padStart(2, '0');
-    const day = String(parsed.getDate()).padStart(2, '0');
+    const y = eat.getUTCFullYear();
+    const m = String(eat.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(eat.getUTCDate()).padStart(2, '0');
     return `${y}-${m}-${day} ${timeLabel}`;
   }
-  const localDayNoon = new Date(
-    Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12, 0, 0)
+  const eatDayNoon = new Date(
+    Date.UTC(eat.getUTCFullYear(), eat.getUTCMonth(), eat.getUTCDate(), 12, 0, 0)
   );
-  const et = toEthiopianDate(localDayNoon);
+  const et = toEthiopianDate(eatDayNoon);
   const dateLabel = options?.compact
     ? `${et.monthName} ${et.day}/${et.year}`
     : `${et.monthName} ${et.day} ቀን ${et.year} ዓ.ም`;
