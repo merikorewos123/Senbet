@@ -17,8 +17,10 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiFetch, setStoredToken } from '../utils/api';
+import { isSaveDataMode } from '../utils/network';
 import {
   calculateGradeByAge,
+  formatEthiopianDateTime,
   getDivisionByGrade,
   getDivisionLabel,
   getGradeLabel,
@@ -27,13 +29,15 @@ import {
 import type { SystemSettings, UserRecord } from '../types';
 
 interface PublicPortalProps {
+  lastConnectionAt?: string | null;
   onAuthenticated: (user: UserRecord, settings?: SystemSettings, options?: { isFreshLogin?: boolean }) => void;
 }
 
 type AuthMode = 'login' | 'register' | 'forgot';
 
-export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
+export function PublicPortal({ lastConnectionAt, onAuthenticated }: PublicPortalProps) {
   const shouldReduceMotion = useReducedMotion();
+  const [saveData] = useState(() => isSaveDataMode());
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authTab, setAuthTab] = useState<AuthMode>('login');
   const [morphPhase, setMorphPhase] = useState<'idle' | 'closing' | 'opening'>('idle');
@@ -299,26 +303,37 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
   }
 
   return (
-    <div className="relative flex min-h-screen flex-col text-white">
-      {/* Full-bleed background across the entire public page */}
+    <div className="relative flex min-h-screen flex-col bg-gradient-to-b from-slate-900 to-slate-950 text-white">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[60] focus:rounded-lg focus:bg-amber-400 focus:px-3 focus:py-2 focus:text-xs focus:font-bold focus:text-slate-950"
+      >
+        ወደ ዋናው ይዘት ይዝለሉ
+      </a>
+
+      {/* Full-bleed background across the entire public page (skipped under Save-Data) */}
       <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
-        <img
-          src="/assets/aistudio/images__1__1__c9cae615.jpeg"
-          alt=""
-          className="h-full w-full object-cover object-[center_22%]"
-        />
+        {!saveData && (
+          <img
+            src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
+            alt=""
+            decoding="async"
+            className="h-full w-full object-cover object-[center_28%]"
+          />
+        )}
       </div>
 
       {/* Zone 1, 2, 3 Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-white/20 bg-slate-950/45 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
           <a
-            href="#top"
+            href="#main-content"
             className="flex min-w-0 items-center gap-3 text-base font-bold tracking-tight text-white sm:text-lg"
           >
             <img
-              src="/assets/aistudio/image_a3df1258.png"
+              src="/assets/aistudio/IMG_20261214_001947_047_1__5dfcef0d.jpg"
               alt="ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ"
+              decoding="async"
               className="h-10 w-10 shrink-0 rounded-full object-cover ring-1 ring-amber-300/60"
             />
             <span className="truncate drop-shadow-sm">
@@ -331,7 +346,7 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
             whileHover={shouldReduceMotion ? undefined : { y: -1, scale: 1.02 }}
             whileTap={shouldReduceMotion ? undefined : { scale: 0.97 }}
             transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-            className="group relative inline-flex items-center gap-2.5 overflow-hidden rounded-xl bg-gradient-to-b from-zinc-800 via-zinc-900 to-zinc-950 px-5 py-2.5 text-sm font-semibold text-white ring-1 ring-amber-400/40 shadow-[0_8px_22px_-6px_rgba(24,24,27,0.55),0_2px_10px_-2px_rgba(217,119,6,0.3)] transition-shadow duration-200 hover:ring-amber-300/75 hover:shadow-[0_12px_28px_-6px_rgba(24,24,27,0.65),0_4px_14px_-2px_rgba(245,158,11,0.45)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 whitespace-nowrap shrink-0"
+            className="group relative inline-flex min-h-[40px] items-center gap-2.5 overflow-hidden rounded-xl bg-gradient-to-b from-zinc-800 via-zinc-900 to-zinc-950 px-5 py-2.5 text-sm font-semibold text-white ring-1 ring-amber-400/40 shadow-[0_8px_22px_-6px_rgba(24,24,27,0.55),0_2px_10px_-2px_rgba(217,119,6,0.3)] transition-shadow duration-200 hover:ring-amber-300/75 hover:shadow-[0_12px_28px_-6px_rgba(24,24,27,0.65),0_4px_14px_-2px_rgba(245,158,11,0.45)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950 whitespace-nowrap shrink-0"
           >
             <span
               aria-hidden="true"
@@ -351,8 +366,8 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
       </header>
 
       {/* Hero Section */}
-      <section
-        id="top"
+      <main
+        id="main-content"
         className="relative z-10 flex w-full flex-1 flex-col justify-center overflow-hidden px-6 py-16"
       >
         <div className="relative z-10 mx-auto w-full max-w-4xl rounded-3xl border border-white/25 bg-slate-950/45 p-6 shadow-[0_24px_70px_rgba(0,0,0,0.4)] backdrop-blur-xl sm:p-9">
@@ -361,8 +376,9 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
           </p>
           <h1 className="mt-3 flex items-center gap-4 text-3xl font-bold leading-tight text-white sm:gap-5 sm:text-4xl lg:text-[2.75rem] [text-wrap:balance]">
             <img
-              src="/assets/aistudio/image_a3df1258.png"
+              src="/assets/aistudio/IMG_20261214_001947_047_1__5dfcef0d.jpg"
               alt="ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ"
+              decoding="async"
               className="h-14 w-14 shrink-0 rounded-full object-cover ring-2 ring-amber-300/70 shadow-md sm:h-16 sm:w-16"
             />
             <span>ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ</span>
@@ -380,14 +396,24 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
               ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ የሰንበት ትምህርት ቤት መምህራን እና ተማሪዎች የሚጠቀሙበት የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ ሰንበት ትምህርት ቤት የትምህርት መድረክ ነው።
               Search names and transliterations: ደቂቀ መዊዕ · ቅዱስ መርቆሬዎስ · መጥምቀ መለኮት ቅዱስ ዮሐንስ · ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ · ሰንበት ትምህርት ቤት · ሰንበት · የሰንበት ትምህርት ቤት መምህራን እና ተማሪዎች · የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ ሰንበት ትምህርት ቤት · Dekike Mewi · Dekike Mewie · Dekike Mewi Kidus Merkorios · Kidus Merkorios · St. Mercurius · Saint Mercurius · Metmike Melekot Kidus Yohannes · Kidus Yohannes · St. John the Baptist · Dekike Mewi Kidus Merkorios and Metmike Melekot Kidus Yohannes Sunday School · Senbet · Senbet Timhirt Bet · Senbet Temari · Sunday School · Ethiopian Orthodox Sunday School Portal · Addis Ababa Sunday School.
             </p>
+            <p className="mt-3 text-xs text-amber-200/90 tabular-nums">
+              {lastConnectionAt
+                ? `የመጨረሻ የግንኙነት ሰዓትዎ (በዚህ ብራውዘር)፡ ${formatEthiopianDateTime(lastConnectionAt, true)}`
+                : 'የመጀመሪያ ጉብኝትዎ በዚህ ብራውዘር ውስጥ ተመዝግቧል።'}
+            </p>
           </section>
         </div>
-      </section>
+      </main>
 
       {/* Footer */}
       <footer className="relative z-10 border-t border-white/20 bg-slate-950/45 py-5 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 text-xs text-white/80">
           <span>ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ</span>
+          {lastConnectionAt && (
+            <span className="text-amber-200/90 tabular-nums">
+              የመጨረሻ ግንኙነት፡ {formatEthiopianDateTime(lastConnectionAt, true, { compact: true })}
+            </span>
+          )}
           <span>ወጣኒ (1-4) · ማእከላዊ (5-6) · ወጣት (7-12)</span>
         </div>
       </footer>
@@ -409,13 +435,20 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
             aria-modal="true"
             aria-label="Login or Register"
           >
-            {/* Full-Color Saint Mercurius Background Image */}
-            <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden="true">
-              <img
-                src="/assets/aistudio/images__1__1__c9cae615.jpeg"
-                alt=""
-                className="h-full w-full object-cover object-[center_22%]"
-              />
+            {/* Full-Color Saint Mercurius Background Image (skipped under Save-Data) */}
+            <div
+              className="pointer-events-none fixed inset-0 overflow-hidden bg-slate-950/90"
+              aria-hidden="true"
+            >
+              {!saveData && (
+                <img
+                  src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  className="h-full w-full object-cover object-[center_28%]"
+                />
+              )}
             </div>
 
             {/* Close Stage Button */}
@@ -463,8 +496,10 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
               >
                 <div className="flex h-16 w-16 -rotate-45 items-center justify-center rounded-2xl border border-yellow-400/35 bg-white/10 shadow-inner">
                   <img
-                    src="/assets/aistudio/image_a3df1258.png"
+                    src="/assets/aistudio/IMG_20261214_001947_047_1__5dfcef0d.jpg"
                     alt=""
+                    loading="lazy"
+                    decoding="async"
                     className="h-11 w-11 rounded-full object-cover"
                   />
                 </div>
@@ -891,6 +926,7 @@ export function PublicPortal({ onAuthenticated }: PublicPortalProps) {
                               type="button"
                               onClick={() => setShowOtpPwd((v) => !v)}
                               className="absolute inset-y-0 right-3 flex items-center text-zinc-400 hover:text-white"
+                              aria-label="የይለፍ ቃል አሳይ"
                             >
                               {showOtpPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                             </button>

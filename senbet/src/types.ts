@@ -66,6 +66,7 @@ export interface UserRecord {
   subDeptId?: string | null;
   subject: string | null;
   phone: string | null;
+  lastSeenAt?: string | null;
   createdAt: string;
 }
 
@@ -282,6 +283,7 @@ export interface DirectoryRecipient {
   role: UserRole;
   department: DepartmentId | null;
   assignedGrade: number | null;
+  lastSeenAt?: string | null;
 }
 
 export interface MessageRecipientStatus {
@@ -290,6 +292,7 @@ export interface MessageRecipientStatus {
   recipientRole: UserRole | string;
   recipientDepartment?: DepartmentId | null;
   recipientGrade?: number | null;
+  recipientLastSeenAt?: string | null;
   deliveryStatus: DeliveryStatus;
   readAt?: string | null;
   acknowledgedAt?: string | null;
@@ -314,6 +317,7 @@ export interface DirectMessageRecord {
   senderName: string;
   senderRole: UserRole;
   senderDepartment: DepartmentId | null;
+  senderLastSeenAt?: string | null;
   title: string;
   body: string;
   attachmentMaterialId?: number | null;

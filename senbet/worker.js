@@ -30,7 +30,7 @@ const DOC_LIMIT_BYTES = 70 * 1024 * 1024;
 const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
 const TELECLOUD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB unsplit object limit for TeleCloud
 const DOC_EXT = new Set(["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "odt", "ods", "odp", "png", "jpg", "jpeg", "gif", "webp", "svg"]);
-const AUDIO_EXT = new Set(["mp3", "wav", "m4a", "ogg", "aac", "flac"]);
+const AUDIO_EXT = new Set(["mp3", "wav", "m4a", "ogg", "aac", "flac", "opus", "weba"]);
 const VIDEO_EXT = new Set(["mp4", "webm", "mov", "mkv", "avi"]);
 const BLOCKED_EXT = new Set(["html", "htm", "js", "mjs", "cjs", "exe", "msi", "bat", "cmd", "sh", "php", "jsp", "asp", "aspx", "dll", "so"]);
 
@@ -49,26 +49,48 @@ const now = () => new Date().toISOString().replace("T", " ").slice(0, 19);
 const SEO_TERMS = ["ደቂቀ መዊዕ","ቅዱስ መርቆሬዎስ","መጥምቀ መለኮት ቅዱስ ዮሐንስ","ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ","ሰንበት ትምህርት ቤት","ሰንበት","የሰንበት ትምህርት ቤት መምህራን እና ተማሪዎች","የኢትዮጵያ ኦርቶዶክስ ተዋሕዶ ሰንበት ትምህርት ቤት","Dekike Mewi","Dekike Mewie","Dekike Mewi Kidus Merkorios","Kidus Merkorios","St. Mercurius","Saint Mercurius","Metmike Melekot Kidus Yohannes","Kidus Yohannes","St. John the Baptist","Dekike Mewi Kidus Merkorios and Metmike Melekot Kidus Yohannes Sunday School","Senbet","Senbet Timhirt Bet","Senbet Temari","Sunday School","Ethiopian Orthodox Sunday School Portal","Addis Ababa Sunday School"];
 const SEO_TITLE = "ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ | Dekike Mewie | " + SEO_TERMS.join(" | ");
 const SEO_DESCRIPTION = SEO_TERMS.join(" | ") + ". Ethiopian Orthodox Tewahedo Sunday School in Addis Ababa, Ethiopia. Official learning portal for teachers and students, lessons, educational resources, announcements, registration and school administration.";
-const SEO_SCHEMA = {"@context":"https://schema.org","@type":"EducationalOrganization","name":"ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ","alternateName":SEO_TERMS,"description":SEO_DESCRIPTION,"url":"https://senbet.1surapro25.workers.dev/","inLanguage":["am","en"],"areaServed":[{"@type":"Country","name":"Ethiopia"},{"@type":"City","name":"Addis Ababa"}],"keywords":SEO_TERMS.join(", "),"audience":{"@type":"EducationalAudience","educationalRole":["teacher","student"]}};
+function buildSeoSchema(siteOrigin) {
+  const origin = String(siteOrigin || "https://kidus-merikorewos25.workers.dev").replace(/\/+$/, "");
+  return {"@context":"https://schema.org","@type":"EducationalOrganization","name":"ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ","alternateName":SEO_TERMS,"description":SEO_DESCRIPTION,"url":origin + "/","inLanguage":["am","en"],"areaServed":[{"@type":"Country","name":"Ethiopia"},{"@type":"City","name":"Addis Ababa"}],"keywords":SEO_TERMS.join(", "),"audience":{"@type":"EducationalAudience","educationalRole":["teacher","student"]}};
+}
 
-function enhanceHtml(response) {
+function enhanceHtml(response, request) {
   if (!(response.headers.get("content-type") || "").includes("text/html")) return response;
+  const reqUrl = request ? new URL(request.url) : new URL("https://kidus-merikorewos25.workers.dev/");
+  const origin = reqUrl.origin;
+  const cleanPath = reqUrl.pathname !== "/" ? (reqUrl.pathname.replace(/\/+$/, "") || "/") : "/";
+  const canonicalUrl = origin + cleanPath;
+  const isSaveData = request?.headers?.get("Save-Data") === "on";
+
+  const headers = new Headers(response.headers);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("X-Frame-Options", "SAMEORIGIN");
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  headers.append("Vary", "Save-Data");
+  const baseRes = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  if (typeof HTMLRewriter === "undefined") return baseRes;
+
   return new HTMLRewriter()
     .on("title", { element(e) { e.setInnerContent(SEO_TITLE); } })
     .on('meta[name="description"]', { element(e) { e.setAttribute("content", SEO_DESCRIPTION); } })
     .on('meta[name="keywords"]', { element(e) { e.setAttribute("content", SEO_TERMS.join(", ")); } })
     .on('meta[property="og:title"]', { element(e) { e.setAttribute("content", SEO_TITLE); } })
     .on('meta[property="og:description"]', { element(e) { e.setAttribute("content", SEO_DESCRIPTION); } })
+    .on('meta[property="og:url"]', { element(e) { e.setAttribute("content", canonicalUrl); } })
     .on('meta[property="og:site_name"]', { element(e) { e.setAttribute("content", SEO_TERMS[3]); } })
-    .on('link[rel="canonical"]', { element(e) { e.setAttribute("href", "https://senbet.1surapro25.workers.dev/"); } })
+    .on('link[rel="canonical"]', { element(e) { e.setAttribute("href", canonicalUrl); } })
     .on('meta[property^="og:image"], meta[name^="twitter:image"]', { element(e) { e.remove(); } })
     .on('meta[name="twitter:card"]', { element(e) { e.setAttribute("content", "summary"); } })
+    .on('script[type="application/ld+json"]', { element(e) { e.remove(); } })
     .on("head", {
       element(e) {
-        e.append('<script type="application/ld+json">' + JSON.stringify(SEO_SCHEMA) + '</script>', { html: true });
+        if (isSaveData) {
+          e.append('<meta name="save-data" content="on">', { html: true });
+        }
+        e.append('<script type="application/ld+json">' + JSON.stringify(buildSeoSchema(origin)) + '</script>', { html: true });
       }
     })
-    .transform(response);
+    .transform(baseRes);
 }
 
 // ---------------- Multi-Shard TiDB Engine & Optional KV Fallback ----------------
@@ -1262,7 +1284,7 @@ async function getDriveConfigForId(env, driveId) {
 // ---------------- Auth, Security, Hashing & Permissions ----------------
 const sortNewest = (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")) || Number(b.id) - Number(a.id);
 const sortName = (a, b) => String(a.fullName || "").localeCompare(String(b.fullName || ""));
-const safeUser = (u) => {
+const safeUser = (u, presenceMap = null) => {
   if (!u) return null;
   const { password, passwordHash, passwordSalt, ...rest } = u;
   return {
@@ -1271,9 +1293,35 @@ const safeUser = (u) => {
     status: rest.status || "ACTIVE",
     mustChangePassword: Boolean(rest.mustChangePassword),
     tokenVersion: Number(rest.tokenVersion || 1),
-    subDeptId: rest.subDeptId || null
+    subDeptId: rest.subDeptId || null,
+    lastSeenAt: presenceMap?.[String(u.id)] || rest.lastSeenAt || null
   };
 };
+
+async function getPresenceMap(env) {
+  return parsePayload(await kvGet(env, "meta:user_presence")) || {};
+}
+
+async function touchUserPresence(env, user, force = false) {
+  if (!user || user.id == null) return {};
+  const uid = String(user.id);
+  const map = await getPresenceMap(env);
+  const prevRaw = map[uid] || user.lastSeenAt || null;
+  const prevMs = prevRaw ? new Date(prevRaw).getTime() : 0;
+  const nowMs = Date.now();
+  if (!force && Number.isFinite(prevMs) && nowMs - prevMs < 60_000) {
+    return map;
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  map[uid] = nowIso;
+  await kvPut(env, "meta:user_presence", JSON.stringify(map)).catch(() => {});
+  const userLastMs = user.lastSeenAt ? new Date(user.lastSeenAt).getTime() : 0;
+  if (force || !Number.isFinite(userLastMs) || nowMs - userLastMs >= 15 * 60_000) {
+    user.lastSeenAt = nowIso;
+    await put(env, "users", user).catch(() => {});
+  }
+  return map;
+}
 
 function division(grade) { return grade >= 1 && grade <= 4 ? "wetani" : grade <= 6 ? "maekelawi" : "wetat"; }
 function gradeByAge(age) { return age <= 10 ? 1 : age <= 14 ? 3 : age <= 17 ? 5 : 7; }
@@ -1424,7 +1472,7 @@ function mimeFor(name) {
     pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     txt: "text/plain",
     csv: "text/csv",
-    mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", aac: "audio/mp4", flac: "audio/flac",
+    mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", opus: "audio/ogg", weba: "audio/webm", m4a: "audio/mp4", aac: "audio/mp4", flac: "audio/flac",
     mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", avi: "video/x-msvideo", mkv: "video/x-matroska",
     png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml"
   })[e] || "application/octet-stream";
@@ -1433,7 +1481,7 @@ function mimeFor(name) {
 function resourceType(name, mime, explicit) {
   const n = (name || "").toLowerCase(), m = (mime || "").toLowerCase();
   if (m === "application/pdf" || n.endsWith(".pdf")) return "pdf";
-  if (m.startsWith("audio/") || /\.(mp3|wav|ogg|m4a|aac|flac)$/.test(n)) return "audio";
+  if (m.startsWith("audio/") || /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba)$/.test(n)) return "audio";
   if (m.startsWith("video/") || /\.(mp4|webm|mov|mkv|avi)$/.test(n)) return "video";
   if (DOC_EXT.has((n.split(".").pop() || "").toLowerCase())) return "doc";
   return ["pdf", "audio", "video", "doc"].includes(explicit) ? explicit : null;
@@ -3197,7 +3245,8 @@ async function rebuildDirectoryCache(env) {
     fullName: String(u.fullName || ""),
     role: String(u.role || ""),
     department: u.department || null,
-    assignedGrade: u.assignedGrade ?? null
+    assignedGrade: u.assignedGrade ?? null,
+    lastSeenAt: u.lastSeenAt || null
   });
   const staff = [];
   const forStudent = [];
@@ -3395,18 +3444,23 @@ async function findUnifiedMessageForActor(env, msgId, actor) {
 }
 
 async function fetchUnifiedInbox(env, actor, { limit = 50, offset = 0, kindFilter = "" } = {}) {
-  const users = await all(env, "users");
+  const [users, presenceMap] = await Promise.all([
+    all(env, "users"),
+    touchUserPresence(env, actor, false).catch(() => getPresenceMap(env))
+  ]);
   const userById = new Map(users.map((u) => [String(u.id), u]));
 
   if (!hasTiDbConfig(env)) {
     const idList = parsePayload(await kvGet(env, "meta:umsg_ids")) || [];
     const items = [];
+    let totalUnreadAll = 0;
     for (const msgId of idList) {
       const m = parsePayload(await kvGet(env, `umsg:${msgId}`));
       if (!m) continue;
-      if (kindFilter && kindFilter !== "ALL" && m.msgKind !== kindFilter) continue;
       const rec = (m.recipients || []).find((r) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
       if (!rec) continue;
+      if ((rec.deliveryStatus || "UNREAD") === "UNREAD") totalUnreadAll++;
+      if (kindFilter && kindFilter !== "ALL" && m.msgKind !== kindFilter) continue;
       const sender = userById.get(String(m.senderId));
       items.push({
         id: m.id,
@@ -3418,6 +3472,7 @@ async function fetchUnifiedInbox(env, actor, { limit = 50, offset = 0, kindFilte
         senderName: sender?.fullName || "",
         senderRole: sender?.role || m.senderRole || "",
         senderDepartment: sender?.department || null,
+        senderLastSeenAt: presenceMap?.[String(m.senderId)] || sender?.lastSeenAt || null,
         title: m.title,
         body: m.body,
         attachmentMaterialId: m.attachmentMaterialId ?? null,
@@ -3428,9 +3483,8 @@ async function fetchUnifiedInbox(env, actor, { limit = 50, offset = 0, kindFilte
         createdAt: m.createdAt
       });
     }
-    const unreadCount = items.filter((x) => x.deliveryStatus === "UNREAD").length;
     const paged = items.slice(offset, offset + limit);
-    return { messages: paged, unreadCount, total: items.length };
+    return { messages: paged, unreadCount: totalUnreadAll, total: items.length };
   }
 
   const countRows = await sql(
@@ -3487,6 +3541,7 @@ async function fetchUnifiedInbox(env, actor, { limit = 50, offset = 0, kindFilte
       senderName: sender?.fullName || "",
       senderRole: sender?.role || m.sender_role || "",
       senderDepartment: sender?.department || null,
+      senderLastSeenAt: presenceMap?.[String(m.sender_id)] || sender?.lastSeenAt || null,
       title: m.title,
       body: m.body,
       attachmentMaterialId: m.attachment_material_id != null ? Number(m.attachment_material_id) : null,
@@ -3506,7 +3561,10 @@ async function fetchUnifiedInbox(env, actor, { limit = 50, offset = 0, kindFilte
 }
 
 async function fetchUnifiedSentMessages(env, actor, { limit = 50, offset = 0 } = {}) {
-  const users = await all(env, "users");
+  const [users, presenceMap] = await Promise.all([
+    all(env, "users"),
+    touchUserPresence(env, actor, false).catch(() => getPresenceMap(env))
+  ]);
   const userById = new Map(users.map((u) => [String(u.id), u]));
 
   if (!hasTiDbConfig(env)) {
@@ -3515,14 +3573,18 @@ async function fetchUnifiedSentMessages(env, actor, { limit = 50, offset = 0 } =
     for (const msgId of idList) {
       const m = parsePayload(await kvGet(env, `umsg:${msgId}`));
       if (!m || m.senderDeletedAt || String(m.senderId) !== String(actor.id)) continue;
-      const recipients = (m.recipients || []).map((r) => ({
-        recipientId: String(r.recipientId),
-        recipientName: userById.get(String(r.recipientId))?.fullName || r.recipientName || "",
-        recipientRoleSnapshot: r.recipientRoleSnapshot || "",
-        deliveryStatus: r.deliveryStatus || "UNREAD",
-        readAt: r.readAt || null,
-        acknowledgedAt: r.acknowledgedAt || null
-      }));
+      const recipients = (m.recipients || []).map((r) => {
+        const recUser = userById.get(String(r.recipientId));
+        return {
+          recipientId: String(r.recipientId),
+          recipientName: recUser?.fullName || r.recipientName || "",
+          recipientRoleSnapshot: r.recipientRoleSnapshot || "",
+          recipientLastSeenAt: presenceMap?.[String(r.recipientId)] || recUser?.lastSeenAt || null,
+          deliveryStatus: r.deliveryStatus || "UNREAD",
+          readAt: r.readAt || null,
+          acknowledgedAt: r.acknowledgedAt || null
+        };
+      });
       sent.push({
         id: m.id,
         shardId: m.shardId,
@@ -3578,11 +3640,13 @@ async function fetchUnifiedSentMessages(env, actor, { limit = 50, offset = 0 } =
     ).catch(() => []);
     for (const rr of recRows) {
       const k = String(rr.message_id);
+      const recUser = userById.get(String(rr.recipient_id));
       if (!recipByMsg.has(k)) recipByMsg.set(k, []);
       recipByMsg.get(k).push({
         recipientId: String(rr.recipient_id),
-        recipientName: userById.get(String(rr.recipient_id))?.fullName || "",
+        recipientName: recUser?.fullName || "",
         recipientRoleSnapshot: rr.recipient_role_snapshot || "",
+        recipientLastSeenAt: presenceMap?.[String(rr.recipient_id)] || recUser?.lastSeenAt || null,
         deliveryStatus: rr.delivery_status || "UNREAD",
         readAt: rr.read_at || null,
         acknowledgedAt: rr.acknowledged_at || null
@@ -3625,15 +3689,24 @@ async function handler(request, env, ctx) {
     return new Response("google-site-verification: googleba7f61ba454e7933.html", { status: 200, headers: { "content-type": "text/html; charset=utf-8", "x-content-type-options": "nosniff" } });
   }
   if (method === "GET" && path === "/robots.txt") {
-    return new Response("User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: https://senbet.1surapro25.workers.dev/sitemap.xml\n", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    return new Response(`User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${url.origin}/sitemap.xml\n`, { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=3600" } });
   }
   if (method === "GET" && path === "/sitemap.xml") {
-    return new Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://senbet.1surapro25.workers.dev/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>', { headers: { "content-type": "application/xml; charset=utf-8" } });
+    return new Response(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${url.origin}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>`, { headers: { "content-type": "application/xml; charset=utf-8", "cache-control": "public, max-age=3600" } });
   }
 
-  if (path.startsWith("/api/")) {
-    await hydrateDynamicInfraCache(env);
+  if (!path.startsWith("/api/")) {
+    if (env.ASSETS) {
+      const asset = await env.ASSETS.fetch(request);
+      if (asset.status !== 404) return enhanceHtml(asset, request);
+      const index = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url), request));
+      if (index.ok) return enhanceHtml(index, request);
+      return asset;
+    }
+    return new Response("Frontend assets binding ASSETS is unavailable.", { status: 500 });
   }
+
+  await hydrateDynamicInfraCache(env);
 
   // Lightweight read-only migration status: do not run schema setup or KV migration here.
   // Those operations can exceed the per-invocation Cloudflare subrequest budget.
@@ -3846,8 +3919,12 @@ async function handler(request, env, ctx) {
     if (!u || !(await verifyPassword(env, u, String(body.password)))) return err("የመግቢያ ስም ወይም የይለፍ ቃል ትክክል አይደለም።", 401);
     if (u.status === "PENDING") return err("መለያዎ በመጠባበቅ ላይ (PENDING) ነው፤ እባክዎ የአባላት አስተዳደር ክፍል እስኪያጸድቀው ይጠብቁ።", 403);
     if (u.status === "DISABLED") return err("ይህ መለያ በአስተዳደር ታግዷል።", 403);
-    const [token, settings] = await Promise.all([makeToken(env, u), getSystemSettings(env)]);
-    return json({ token, user: safeUser(u), settings });
+    const [token, settings, presenceMap] = await Promise.all([
+      makeToken(env, u),
+      getSystemSettings(env),
+      touchUserPresence(env, u, true).catch(() => ({}))
+    ]);
+    return json({ token, user: safeUser(u, presenceMap), settings });
   }
 
   if (path === "/api/auth/forgot-password" && method === "POST") {
@@ -3973,7 +4050,13 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/auth/logout" && method === "POST") { await remove(env, "sessions", a.token); return json({ ok: true }); }
-  if (path === "/api/auth/me" && method === "GET") return json({ user: safeUser(actor), settings: await getSystemSettings(env) });
+  if (path === "/api/auth/me" && method === "GET") {
+    const [settings, presenceMap] = await Promise.all([
+      getSystemSettings(env),
+      touchUserPresence(env, actor, false).catch(() => ({}))
+    ]);
+    return json({ user: safeUser(actor, presenceMap), settings });
+  }
 
   // System Settings & Feature Toggles
   if (path === "/api/system-settings" && method === "GET") {
@@ -5893,12 +5976,16 @@ async function handler(request, env, ctx) {
   // Users CRUD
   const idMatch = path.match(/^\/api\/(users|resources|exams|reports|directives|dept-materials|departments\/materials|departments\/reports)\/(\d+)$/);
   if (path === "/api/users" && method === "GET") {
-    const users = await all(env, "users");
-    if (ADMIN_STAFF_ROLES.includes(actor.role)) return json({ users: users.sort((x, y) => String(x.role).localeCompare(String(y.role)) || (x.assignedGrade || 0) - (y.assignedGrade || 0) || y.id - x.id).map(safeUser) });
-    if (actor.role === "teacher") return json({ users: actor.assignedGrade ? users.filter((u) => u.role === "student" && u.status !== "PENDING" && u.assignedGrade === actor.assignedGrade).sort(sortName).map(safeUser) : [] });
+    const [users, presenceMap] = await Promise.all([
+      all(env, "users"),
+      touchUserPresence(env, actor, false).catch(() => getPresenceMap(env))
+    ]);
+    const mapSafe = (u) => safeUser(u, presenceMap);
+    if (ADMIN_STAFF_ROLES.includes(actor.role)) return json({ users: users.sort((x, y) => String(x.role).localeCompare(String(y.role)) || (x.assignedGrade || 0) - (y.assignedGrade || 0) || y.id - x.id).map(mapSafe) });
+    if (actor.role === "teacher") return json({ users: actor.assignedGrade ? users.filter((u) => u.role === "student" && u.status !== "PENDING" && u.assignedGrade === actor.assignedGrade).sort(sortName).map(mapSafe) : [] });
     if (actor.role === "dept_head") {
-      if (actor.department === "member_admin") return json({ users: users.sort(sortName).map(safeUser) });
-      return json({ users: actor.department ? users.filter((u) => u.department === actor.department && ["dept_head", "dept_member"].includes(u.role)).sort(sortName).map(safeUser) : [] });
+      if (actor.department === "member_admin") return json({ users: users.sort(sortName).map(mapSafe) });
+      return json({ users: actor.department ? users.filter((u) => u.department === actor.department && ["dept_head", "dept_member"].includes(u.role)).sort(sortName).map(mapSafe) : [] });
     }
     return err("ይህን መረጃ ለማየት ፈቃድ የለዎትም።", 403);
   }
@@ -6273,7 +6360,14 @@ async function handler(request, env, ctx) {
   // Unified Named-Recipient Messaging & Orders + Role-Split KV Directory Cache
   if (path === "/api/messaging/recipients" && method === "GET") {
     if (actor.status === "PENDING") return err("መለያዎ ገና አልጸደቀም።", 403);
-    const settings = await getSystemSettings(env);
+    const [settings, presenceMap] = await Promise.all([
+      getSystemSettings(env),
+      touchUserPresence(env, actor, false).catch(() => getPresenceMap(env))
+    ]);
+    const withLastSeen = (u) => ({
+      ...u,
+      lastSeenAt: presenceMap?.[String(u.id)] || u.lastSeenAt || null
+    });
     const q = String(url.searchParams.get("q") || "").trim();
     const scope = String(url.searchParams.get("scope") || "").trim().toLowerCase();
 
@@ -6305,7 +6399,7 @@ async function handler(request, env, ctx) {
         filtered = filtered.filter((u) => String(u.fullName || "").toLowerCase().includes(needle));
       }
       return json({
-        recipients: filtered,
+        recipients: filtered.map(withLastSeen),
         restrictedToStaff: true,
         canMessageHead: Boolean(settings.student_can_message_head),
         canMessageMembers: Boolean(settings.student_can_message_members)
@@ -6328,7 +6422,8 @@ async function handler(request, env, ctx) {
           fullName: r.full_name || p.fullName || "",
           role: r.role || p.role || "",
           department: r.department || p.department || null,
-          assignedGrade: r.assigned_grade ?? p.assignedGrade ?? null
+          assignedGrade: r.assigned_grade ?? p.assignedGrade ?? null,
+          lastSeenAt: presenceMap?.[String(r.id)] || p.lastSeenAt || null
         });
       }
       if (activeMatches.length > 0 || scope === "search") {
@@ -6345,7 +6440,7 @@ async function handler(request, env, ctx) {
       const needle = q.toLowerCase();
       combined = combined.filter((u) => String(u.fullName || "").toLowerCase().includes(needle));
     }
-    return json({ recipients: combined, restrictedToStaff: false });
+    return json({ recipients: combined.map(withLastSeen), restrictedToStaff: false });
   }
 
   if (path === "/api/messages/inbox" && method === "GET") {
@@ -6608,12 +6703,13 @@ async function handler(request, env, ctx) {
     if (hasTiDbConfig(env)) {
       const loc = await locateEntityShardRecord(env, "message", msgId);
       const shard = loc.shard;
-      const recipRows = await execShardSql(shard, "SELECT r.delivery_status, r.read_at, m.msg_kind, m.title FROM message_recipients r INNER JOIN messages m ON m.id = r.message_id WHERE r.message_id = ? AND r.recipient_id = ? AND r.recipient_deleted_at IS NULL LIMIT 1", [msgId, String(actor.id)]);
+      const recipRows = await execShardSql(shard, "SELECT r.delivery_status, r.read_at, r.acknowledged_at, m.msg_kind, m.title FROM message_recipients r INNER JOIN messages m ON m.id = r.message_id WHERE r.message_id = ? AND r.recipient_id = ? AND r.recipient_deleted_at IS NULL LIMIT 1", [msgId, String(actor.id)]);
       if (!recipRows[0]) {
         return err("የዚህ መልእክት ተቀባይ ስላልሆኑ ሁኔታውን መቀየር አይችሉም።", 403);
       }
       const nextStatus = action === "READ" && recipRows[0].delivery_status === "ACKNOWLEDGED" ? "ACKNOWLEDGED" : action;
       const readAtVal = recipRows[0].read_at ? sqlDateTime(recipRows[0].read_at) : ts;
+      const ackAtVal = recipRows[0].acknowledged_at ? sqlDateTime(recipRows[0].acknowledged_at) : (nextStatus === "ACKNOWLEDGED" ? ts : null);
       await execShardSql(
         shard,
         "UPDATE message_recipients SET delivery_status = ?, read_at = COALESCE(read_at, ?), acknowledged_at = CASE WHEN ? = 'ACKNOWLEDGED' THEN COALESCE(acknowledged_at, ?) ELSE acknowledged_at END WHERE message_id = ? AND recipient_id = ? AND recipient_deleted_at IS NULL",
@@ -6623,7 +6719,7 @@ async function handler(request, env, ctx) {
       if (String(recipRows[0].msg_kind) === "ORDER" && nextStatus === "ACKNOWLEDGED") {
         await recordAuditLog(env, actor, "ORDER_ACKNOWLEDGE", "message", msgId, `Acknowledged order: ${recipRows[0].title || msgId}`, traceId);
       }
-      return json({ ok: true, messageId: msgId, deliveryStatus: nextStatus });
+      return json({ ok: true, messageId: msgId, deliveryStatus: nextStatus, readAt: readAtVal, acknowledgedAt: ackAtVal });
     }
 
     const kvMsg = parsePayload(await kvGet(env, `umsg:${msgId}`));
@@ -6638,7 +6734,7 @@ async function handler(request, env, ctx) {
     if (kvMsg.msgKind === "ORDER" && nextStatus === "ACKNOWLEDGED") {
       await recordAuditLog(env, actor, "ORDER_ACKNOWLEDGE", "message", msgId, `Acknowledged order: ${kvMsg.title}`, traceId);
     }
-    return json({ ok: true, messageId: msgId, deliveryStatus: nextStatus });
+    return json({ ok: true, messageId: msgId, deliveryStatus: nextStatus, readAt: rec.readAt, acknowledgedAt: rec.acknowledgedAt || null });
   }
 
   const msgDelMatch = path.match(/^\/api\/messages\/([A-Za-z0-9_-]+)$/);
@@ -6678,15 +6774,7 @@ async function handler(request, env, ctx) {
     return json({ ok: true, softDeleted: true });
   }
 
-  if (path.startsWith("/api/")) return err("API endpoint not found.", 404);
-  if (env.ASSETS) {
-    const asset = await env.ASSETS.fetch(request);
-    if (asset.status !== 404) return enhanceHtml(asset);
-    const index = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url), request));
-    if (index.ok) return enhanceHtml(index);
-    return asset;
-  }
-  return new Response("Frontend assets binding ASSETS is unavailable.", { status: 500 });
+  return err("API endpoint not found.", 404);
 }
 
 export async function scheduled(event, env, ctx) {

@@ -19,6 +19,7 @@ import { apiFetch } from '../../utils/api';
 import {
   DEFAULT_DEPARTMENTS,
   formatEthiopianDate,
+  formatLastSeenLabel,
   getDepartmentLabel,
   getDivisionLabel,
   getGradeLabel,
@@ -989,6 +990,18 @@ export function AccountsAdminView({
                             >
                               {STATUS_LABELS[st]}
                             </span>
+                            {u.lastSeenAt && (() => {
+                              const seen = formatLastSeenLabel(u.lastSeenAt, systemSettings?.ethiopian_calendar !== false);
+                              return (
+                                <p
+                                  className={`mt-0.5 text-[10px] tabular-nums ${
+                                    seen.isOnline ? 'text-emerald-200' : 'text-white/60'
+                                  }`}
+                                >
+                                  {seen.isOnline ? seen.label : `የመጨረሻ ጉብኝት፡ ${seen.label}`}
+                                </p>
+                              );
+                            })()}
                           </td>
                           {isAdmin && (
                             <td className="px-4 py-3 text-right">

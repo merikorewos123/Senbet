@@ -18,8 +18,10 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiFetch, fetchMessageInbox } from '../utils/api';
+import { isSaveDataMode } from '../utils/network';
 import {
   formatEthiopianDate,
+  formatEthiopianDateTime,
   getDepartmentLabel,
   getGradeLabel,
   isAdminStaff,
@@ -130,6 +132,7 @@ function getNavItems(user: UserRecord): NavItem[] {
 interface WorkspaceLayoutProps {
   currentUser: UserRecord;
   systemSettings: SystemSettings;
+  lastConnectionAt?: string | null;
   onSettingsUpdated: (settings: SystemSettings) => void;
   onUserUpdated: (user: UserRecord) => void;
   onLogout: () => void;
@@ -138,11 +141,13 @@ interface WorkspaceLayoutProps {
 export function WorkspaceLayout({
   currentUser,
   systemSettings,
+  lastConnectionAt,
   onSettingsUpdated,
   onUserUpdated,
   onLogout,
 }: WorkspaceLayoutProps) {
   const shouldReduceMotion = useReducedMotion();
+  const [saveData] = useState(() => isSaveDataMode());
   const navItems = getNavItems(currentUser);
   const [activeTab, setActiveTab] = useState<WorkspaceTabId>(navItems[0].id);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -223,13 +228,16 @@ export function WorkspaceLayout({
   const workspaceMobileNav = filteredMobileNav.filter((i) => i.group === 'workspace');
 
   return (
-    <div className="relative flex min-h-screen flex-col text-white">
-      <img
-        src="/assets/aistudio/images__1__1__c9cae615.jpeg"
-        alt=""
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 h-full w-full object-cover object-[center_22%]"
-      />
+    <div className="relative flex min-h-screen flex-col bg-slate-950 text-white">
+      {!saveData && (
+        <img
+          src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          className="pointer-events-none fixed inset-0 h-full w-full object-cover object-[center_28%]"
+        />
+      )}
 
       {/* Mobile Glassy SideBar */}
       <AnimatePresence>
@@ -261,7 +269,7 @@ export function WorkspaceLayout({
               <button
                 type="button"
                 onClick={() => setMobileSidebarExpanded((v) => !v)}
-                className="absolute top-6 -right-3 z-30 flex h-7 w-7 items-center justify-center rounded-full border border-white/40 bg-white/90 text-zinc-900 shadow-lg backdrop-blur-md transition-transform hover:scale-105"
+                className="absolute top-6 -right-4 z-30 flex min-h-[36px] min-w-[36px] h-9 w-9 items-center justify-center rounded-full border border-white/40 bg-white/90 text-zinc-900 shadow-lg backdrop-blur-md transition-transform hover:scale-105"
                 aria-label={mobileSidebarExpanded ? 'ጎን ምናሌ ሰብስብ' : 'ጎን ምናሌ ዘርጋ'}
               >
                 {mobileSidebarExpanded ? (
@@ -275,8 +283,10 @@ export function WorkspaceLayout({
                 <div className={`flex items-center ${mobileSidebarExpanded ? 'justify-between gap-2' : 'justify-center'}`}>
                   <div className="flex min-w-0 items-center gap-2.5">
                     <img
-                      src="/assets/aistudio/image_a3df1258.png"
+                      src="/assets/aistudio/IMG_20261214_001947_047_1__5dfcef0d.jpg"
                       alt="ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ"
+                      loading="lazy"
+                      decoding="async"
                       className="h-10 w-10 shrink-0 rounded-full object-cover ring-2 ring-amber-300/75 shadow-md"
                     />
                     {mobileSidebarExpanded && (
@@ -293,7 +303,7 @@ export function WorkspaceLayout({
                     <button
                       type="button"
                       onClick={() => setMobileMenuOpen(false)}
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/20 bg-white/10 text-white/80 transition-colors hover:bg-white/20 hover:text-white"
+                      className="inline-flex min-h-[36px] min-w-[36px] h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/20 bg-white/10 text-white/80 transition-colors hover:bg-white/20 hover:text-white"
                       aria-label="ዝጋ"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -507,16 +517,20 @@ export function WorkspaceLayout({
 
             <div className="glass-dock flex min-w-0 items-center gap-3 rounded-full py-1.5 pr-4 pl-2">
               <img
-                src="/assets/aistudio/image_a3df1258.png"
+                src="/assets/aistudio/IMG_20261214_001947_047_1__5dfcef0d.jpg"
                 alt="ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ"
+                decoding="async"
                 className="h-9 w-9 shrink-0 rounded-full object-cover ring-2 ring-amber-300/60"
               />
               <div className="min-w-0">
                 <p className="truncate text-xs font-bold text-white sm:text-sm">
                   እንኳን ደህና መጡ፣ {currentUser.fullName}
                 </p>
-                <p className="truncate text-[11px] text-white/75">
+                <p className="truncate text-[11px] text-white/75 tabular-nums">
                   {ROLE_LABELS[currentUser.role]} · {roleScopeText} · {todayEtLabel}
+                  {lastConnectionAt
+                    ? ` · የመጨረሻ ግንኙነት፡ ${formatEthiopianDateTime(lastConnectionAt, systemSettings.ethiopian_calendar, { compact: true })}`
+                    : ''}
                 </p>
               </div>
             </div>

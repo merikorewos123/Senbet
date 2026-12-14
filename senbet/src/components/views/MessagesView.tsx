@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCheck,
+  Clock,
   Download,
   Eye,
   Inbox,
@@ -9,21 +10,26 @@ import {
   MessageSquare,
   Paperclip,
   PenSquare,
+  Play,
   RefreshCw,
   Search,
   Send,
   ShieldAlert,
   Trash2,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
   acknowledgeMessage,
   apiFetch,
+  downloadAuthenticatedFile,
   fetchMessageInbox,
   fetchMessagingRecipients,
   fetchSentMessages,
   getEntityDownloadUrl,
+  getEntityPreviewUrl,
+  getStoredToken,
   getUploadConfig,
   sendDirectMessage,
   softDeleteMessage,
@@ -36,6 +42,8 @@ import {
   DEFAULT_DEPARTMENTS,
   DIVISIONS,
   formatEthiopianDate,
+  formatEthiopianDateTime,
+  formatLastSeenLabel,
   formatMessageTarget,
   getDepartmentLabel,
   getGradeLabel,
@@ -117,6 +125,86 @@ function getDeliveryBadge(status?: string) {
   };
 }
 
+function isAudioAttachment(
+  att?: { resourceType?: string | null; fileType?: string | null; fileName?: string | null } | null
+): boolean {
+  if (!att) return false;
+  const rt = (att.resourceType || att.fileType || '').toLowerCase();
+  if (rt === 'audio') return true;
+  const ext = (att.fileName || '').toLowerCase().split('.').pop() || '';
+  return ['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac', 'opus', 'weba'].includes(ext);
+}
+
+function AudioAttachmentPlayer({
+  messageId,
+  fileName,
+  previewUrl,
+}: {
+  messageId: string;
+  fileName: string;
+  previewUrl?: string | null;
+}) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const blobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, [messageId]);
+
+  async function handleLoadAndPlay() {
+    if (blobUrl || loading) return;
+    setLoading(true);
+    setError('');
+    try {
+      const targetUrl = getEntityPreviewUrl('message', messageId, previewUrl || '');
+      const token = getStoredToken();
+      const res = await fetch(targetUrl, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const nextUrl = URL.createObjectURL(blob);
+      blobUrlRef.current = nextUrl;
+      setBlobUrl(nextUrl);
+    } catch {
+      setError('የድምጽ ፋይሉን ማጫወት አልተቻለም። «አውርድ» ይጠቀሙ።');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      {blobUrl ? (
+        <audio controls autoPlay src={blobUrl} className="h-9 w-full max-w-md" />
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleLoadAndPlay}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-amber-300/45 bg-amber-400/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-400/30 disabled:opacity-60"
+          >
+            {loading ? <Volume2 className="h-3.5 w-3.5 animate-pulse" /> : <Play className="h-3.5 w-3.5" />}
+            <span>{loading ? 'በመጫን ላይ...' : 'ድምጽ አጫውት'}</span>
+          </button>
+          <span className="truncate text-[11px] text-white/60">{fileName}</span>
+        </div>
+      )}
+      {error && <p className="text-[11px] text-rose-200">{error}</p>}
+    </div>
+  );
+}
+
 export function MessagesView({ currentUser, systemSettings }: MessagesViewProps) {
   const isStudent = currentUser.role === 'student';
   const isLeadership = isAdminStaff(currentUser.role) || currentUser.role === 'dept_head';
@@ -156,6 +244,11 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
   const [uploadStatusText, setUploadStatusText] = useState('');
   const [sending, setSending] = useState(false);
 
+  // Per-message receiver viewport read-receipt tracking
+  const inboxCardRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const markedReadInFlightRef = useRef<Set<string>>(new Set());
+  const visibilityTimersRef = useRef<Map<string, number>>(new Map());
+
   // Interaction & feedback state
   const [busyMsgId, setBusyMsgId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -178,12 +271,20 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
     window.dispatchEvent(new Event('senbet:messages-updated'));
   }
 
+  useEffect(() => {
+    return () => {
+      visibilityTimersRef.current.forEach((tid) => window.clearTimeout(tid));
+      visibilityTimersRef.current.clear();
+    };
+  }, []);
+
   async function loadInbox(activeKindFilter: 'ALL' | MessageKind = kindFilter) {
     setLoadingInbox(true);
     try {
       const res = await fetchMessageInbox({ limit: 80, kind: activeKindFilter });
       setInbox(res.messages || []);
       setUnreadCount(Number(res.unreadCount || 0));
+      notifyHeaderBadge();
     } catch (err: any) {
       setErrorMsg(err?.message || 'ገቢ መልእክቶችን መጫን አልተቻለም።');
     } finally {
@@ -229,18 +330,99 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
   }
 
   useEffect(() => {
-    loadInbox(kindFilter);
-  }, [kindFilter]);
+    if (subTab === 'inbox') {
+      loadInbox(kindFilter);
+    } else if (subTab === 'sent') {
+      loadSent();
+    }
+  }, [subTab, kindFilter]);
 
   useEffect(() => {
     loadDirectoryAndMeta();
   }, []);
 
+  const markReceiverMessageSeen = useCallback(
+    async (msg: DirectMessageRecord) => {
+      if (msg.deliveryStatus !== 'UNREAD') return;
+      if (String(msg.senderId) === String(currentUser.id)) return;
+      if (markedReadInFlightRef.current.has(msg.id)) return;
+      markedReadInFlightRef.current.add(msg.id);
+
+      try {
+        const res = await acknowledgeMessage(msg.id, 'READ');
+        const nowIso = new Date().toISOString();
+        setInbox((prev) =>
+          prev.map((m) =>
+            m.id === msg.id
+              ? {
+                  ...m,
+                  deliveryStatus: res.deliveryStatus,
+                  readAt: res.readAt || m.readAt || nowIso,
+                  acknowledgedAt: res.acknowledgedAt ?? m.acknowledgedAt,
+                }
+              : m
+          )
+        );
+        setUnreadCount((c) => Math.max(0, c - 1));
+        notifyHeaderBadge();
+      } catch {
+        markedReadInFlightRef.current.delete(msg.id);
+      }
+    },
+    [currentUser.id]
+  );
+
+  // Only mark UNREAD inbox messages as READ when the receiver actually sees them on screen
   useEffect(() => {
-    if (subTab === 'sent') {
-      loadSent();
+    if (subTab !== 'inbox' || typeof IntersectionObserver === 'undefined') return;
+
+    const unreadReceiverMsgs = inbox.filter(
+      (m) => m.deliveryStatus === 'UNREAD' && String(m.senderId) !== String(currentUser.id)
+    );
+    if (unreadReceiverMsgs.length === 0) return;
+
+    const byId = new Map(unreadReceiverMsgs.map((m) => [m.id, m]));
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const msgId = el.dataset.msgId;
+          if (!msgId) continue;
+          const msg = byId.get(msgId);
+          if (!msg) continue;
+
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.35) {
+            if (!visibilityTimersRef.current.has(msgId) && !markedReadInFlightRef.current.has(msgId)) {
+              const timerId = window.setTimeout(() => {
+                visibilityTimersRef.current.delete(msgId);
+                markReceiverMessageSeen(msg);
+              }, 350);
+              visibilityTimersRef.current.set(msgId, timerId);
+            }
+          } else {
+            const pendingTimer = visibilityTimersRef.current.get(msgId);
+            if (pendingTimer !== undefined) {
+              window.clearTimeout(pendingTimer);
+              visibilityTimersRef.current.delete(msgId);
+            }
+          }
+        }
+      },
+      { threshold: 0.35 }
+    );
+
+    for (const msg of unreadReceiverMsgs) {
+      const el = inboxCardRefs.current.get(msg.id);
+      if (el) observer.observe(el);
     }
-  }, [subTab]);
+
+    return () => {
+      observer.disconnect();
+      visibilityTimersRef.current.forEach((tid) => window.clearTimeout(tid));
+      visibilityTimersRef.current.clear();
+    };
+  }, [subTab, inbox, currentUser.id, markReceiverMessageSeen]);
 
   useEffect(() => {
     if (!canSendOrder && msgKind === 'ORDER') {
@@ -400,8 +582,9 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
             ? {
                 ...m,
                 deliveryStatus: res.deliveryStatus,
-                readAt: m.readAt || nowIso,
-                acknowledgedAt: action === 'ACKNOWLEDGED' ? nowIso : m.acknowledgedAt,
+                readAt: res.readAt || m.readAt || nowIso,
+                acknowledgedAt:
+                  res.acknowledgedAt || (action === 'ACKNOWLEDGED' ? nowIso : m.acknowledgedAt),
               }
             : m
         )
@@ -472,7 +655,7 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
         title: isSent ? 'የተላኩ መልእክቶችና ትእዛዞች ዝርዝር' : 'ገቢ መልእክቶችና ትእዛዞች ዝርዝር',
         meta: `ተጠቃሚ፡ ${currentUser.fullName} · ቀን፡ ${formatEthiopianDate(today, useEthiopian)}`,
         headers: isSent
-          ? ['ዓይነት', 'ርዕስ', 'ተቀባይ', 'ተነቧል/ተቀብሏል', 'ቀን']
+          ? ['ዓይነት', 'ርዕስ', 'ተቀባይ', 'ተነቧል/ተቀብሏል', 'የተነበበበት ሰዓት', 'የተላከበት']
           : ['ዓይነት', 'ላኪ', 'ርዕስ', 'ሁኔታ', 'ቀን'],
         rows: visibleFeed.map((m) =>
           isSent
@@ -481,14 +664,25 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                 m.title,
                 formatMessageTargetDisplay(m.targetMode, m.targetValue),
                 `${m.readCount ?? 0}/${m.acknowledgedCount ?? 0}/${m.recipientCount ?? 0}`,
-                formatEthiopianDate(m.createdAt.slice(0, 10), useEthiopian),
+                (m.recipients || [])
+                  .filter((r) => r.readAt)
+                  .map(
+                    (r) =>
+                      `${r.recipientName || `#${r.recipientId}`}: ${formatEthiopianDateTime(
+                        r.readAt,
+                        useEthiopian,
+                        { compact: true }
+                      )}`
+                  )
+                  .join(' | ') || 'ገና አልተነበበም',
+                formatEthiopianDateTime(m.createdAt, useEthiopian, { compact: true }),
               ]
             : [
                 m.msgKind === 'ORDER' ? 'ትእዛዝ' : 'መልእክት',
                 `${m.senderName} (${ROLE_LABELS[m.senderRole] || m.senderRole})`,
                 m.title,
                 getDeliveryBadge(m.deliveryStatus).label,
-                formatEthiopianDate(m.createdAt.slice(0, 10), useEthiopian),
+                formatEthiopianDateTime(m.createdAt, useEthiopian, { compact: true }),
               ]
         ),
         filenameBase: `senbet-messages-${isSent ? 'sent' : 'inbox'}-${today}`,
@@ -839,6 +1033,7 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                 ) : (
                   recipientSearchResult.matches.slice(0, 60).map((r) => {
                     const isSelected = selectedRecipients.some((x) => String(x.id) === String(r.id));
+                    const seenInfo = r.lastSeenAt ? formatLastSeenLabel(r.lastSeenAt, useEthiopian) : null;
                     return (
                       <button
                         key={r.id}
@@ -849,7 +1044,27 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                         }`}
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-semibold">{r.fullName}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="truncate font-semibold">{r.fullName}</p>
+                            {seenInfo && (
+                              <span
+                                className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
+                                  seenInfo.isOnline
+                                    ? 'bg-emerald-500/20 text-emerald-200'
+                                    : 'bg-white/10 text-white/70'
+                                }`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${
+                                    seenInfo.isOnline ? 'bg-emerald-400' : 'bg-white/40'
+                                  }`}
+                                />
+                                <span>
+                                  {seenInfo.isOnline ? seenInfo.label : `የመጨረሻ ጉብኝት፡ ${seenInfo.label}`}
+                                </span>
+                              </span>
+                            )}
+                          </div>
                           <p className="truncate text-[11px] text-white/60">
                             {ROLE_LABELS[r.role] || r.role}
                             {r.department ? ` · ${getDepartmentLabel(r.department)}` : ''}
@@ -901,12 +1116,9 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
             </div>
 
             {/* Optional Attachment */}
-            <div className="rounded-xl border border-white/15 bg-white/[0.03] p-3.5 space-y-2">
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
-                <Paperclip className="h-3.5 w-3.5 text-sky-300" />
-                <span>ፋይል አያይዝ (አማራጭ — PDF / Word / ምስል / ድምጽ / ቪዲዮ)</span>
-              </label>
-              <div className="flex flex-wrap items-center gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-white/85">ፋይል አያይዝ (ከተፈለገ)</label>
+              <div className="mt-1 flex flex-wrap items-center gap-3">
                 <input
                   type="file"
                   onChange={handleAttachmentSelect}
@@ -923,7 +1135,7 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                 )}
               </div>
               {sending && attachmentFile && (
-                <div className="space-y-1 pt-1">
+                <div className="mt-2 space-y-1">
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
                     <div
                       className="h-full rounded-full bg-sky-400 transition-all"
@@ -1002,6 +1214,14 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
               return (
                 <article
                   key={msg.id}
+                  data-msg-id={msg.id}
+                  ref={(el) => {
+                    if (el && !isSentTab) {
+                      inboxCardRefs.current.set(msg.id, el);
+                    } else {
+                      inboxCardRefs.current.delete(msg.id);
+                    }
+                  }}
                   className={`glass-card rounded-2xl p-5 space-y-3 ${
                     !isSentTab && msg.deliveryStatus === 'UNREAD' ? 'border-amber-400/45 bg-amber-950/15' : ''
                   }`}
@@ -1017,25 +1237,48 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                       >
                         {msg.msgKind === 'ORDER' ? 'ትእዛዝ (ORDER)' : 'መልእክት'}
                       </span>
-                      <span className="font-semibold text-amber-200">
-                        {formatMessageTargetDisplay(msg.targetMode, msg.targetValue)}
-                      </span>
-                      <span aria-hidden="true">·</span>
                       <span>
                         {isSentTab
                           ? `ተቀባዮች፡ ${msg.recipientCount ?? recipientList.length}`
                           : `ላኪ፡ ${msg.senderName} (${ROLE_LABELS[msg.senderRole] || msg.senderRole})`}
                       </span>
+                      {!isSentTab && msg.senderLastSeenAt && (() => {
+                        const senderSeen = formatLastSeenLabel(msg.senderLastSeenAt, useEthiopian);
+                        return (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={`inline-flex items-center gap-1 text-[11px] tabular-nums ${
+                                senderSeen.isOnline ? 'text-emerald-200' : 'text-white/65'
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  senderSeen.isOnline ? 'bg-emerald-400' : 'bg-white/40'
+                                }`}
+                              />
+                              <span>
+                                {senderSeen.isOnline
+                                  ? senderSeen.label
+                                  : `የላኪው የመጨረሻ ጉብኝት፡ ${senderSeen.label}`}
+                              </span>
+                            </span>
+                          </>
+                        );
+                      })()}
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">
-                        {formatEthiopianDate(msg.createdAt.slice(0, 10), useEthiopian)}
+                        {formatEthiopianDateTime(msg.createdAt, useEthiopian, { compact: true })}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {!isSentTab ? (
                         <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badge.className}`}>
                           {badge.label}
+                          {msg.readAt
+                            ? ` · ${formatEthiopianDateTime(msg.readAt, useEthiopian, { compact: true })}`
+                            : ''}
                         </span>
                       ) : (
                         <span className="rounded-full border border-white/15 bg-white/10 px-2.5 py-0.5 font-mono text-[10px] text-white/85">
@@ -1055,38 +1298,56 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
 
                   {/* Attachment */}
                   {att && att.fileName && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/15 bg-white/[0.04] px-3.5 py-2.5 text-xs">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-                        <span className="truncate font-medium text-white">{att.fileName}</span>
+                    <div className="space-y-2.5 rounded-xl border border-white/15 bg-white/[0.04] px-3.5 py-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          {isAudioAttachment(att) ? (
+                            <Volume2 className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          ) : (
+                            <Paperclip className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          )}
+                          <span className="truncate font-medium text-white">{att.fileName}</span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewTarget({
+                                id: msg.id,
+                                title: msg.title,
+                                description: msg.body,
+                                fileType: ((att as any).resourceType || att.fileType || (isAudioAttachment(att) ? 'audio' : 'doc')) as ResourceType,
+                                fileName: att.fileName || 'attachment',
+                                fileUrl: att.previewUrl || '',
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>ክፈት</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadAuthenticatedFile(
+                                getEntityDownloadUrl('message', msg.id, att.downloadUrl || '', att.fileName),
+                                att.fileName || 'attachment'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/25"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>አውርድ</span>
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewTarget({
-                              id: msg.id,
-                              title: msg.title,
-                              description: msg.body,
-                              fileType: ((att as any).resourceType || att.fileType || 'doc') as ResourceType,
-                              fileName: att.fileName || 'attachment',
-                              fileUrl: att.previewUrl || '',
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
-                        >
-                          <Eye className="h-3 w-3" />
-                          <span>ክፈት</span>
-                        </button>
-                        <a
-                          href={getEntityDownloadUrl('message', msg.id, att.downloadUrl || '', att.fileName)}
-                          download={att.fileName}
-                          className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/25"
-                        >
-                          <Download className="h-3 w-3" />
-                          <span>አውርድ</span>
-                        </a>
-                      </div>
+                      {isAudioAttachment(att) && (
+                        <AudioAttachmentPlayer
+                          messageId={msg.id}
+                          fileName={att.fileName}
+                          previewUrl={att.previewUrl}
+                        />
+                      )}
                     </div>
                   )}
 
@@ -1113,16 +1374,64 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                         {(expandedSentId === msg.id ? recipientList : recipientList.slice(0, 6)).map((r) => {
                           const recRole = (r.recipientRole || (r as any).recipientRoleSnapshot || '') as UserRole;
                           const recBadge = getDeliveryBadge(r.deliveryStatus);
+                          const readWhen = r.readAt
+                            ? formatEthiopianDateTime(r.readAt, useEthiopian, { compact: true })
+                            : null;
+                          const ackWhen =
+                            r.acknowledgedAt && r.acknowledgedAt !== r.readAt
+                              ? formatEthiopianDateTime(r.acknowledgedAt, useEthiopian, { compact: true })
+                              : null;
+                          const seenInfo = r.recipientLastSeenAt
+                            ? formatLastSeenLabel(r.recipientLastSeenAt, useEthiopian)
+                            : null;
                           return (
                             <span
                               key={String(r.recipientId)}
-                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${recBadge.className}`}
+                              title={
+                                `${
+                                  readWhen
+                                    ? `ተነቧል፡ ${formatEthiopianDateTime(r.readAt, useEthiopian)}${
+                                        r.acknowledgedAt
+                                          ? ` | ተቀብሏል፡ ${formatEthiopianDateTime(r.acknowledgedAt, useEthiopian)}`
+                                          : ''
+                                      }`
+                                    : 'ገና አልተነበበም'
+                                }${
+                                  seenInfo
+                                    ? ` | የመጨረሻ ጉብኝት፡ ${
+                                        seenInfo.isOnline
+                                          ? seenInfo.label
+                                          : formatEthiopianDateTime(r.recipientLastSeenAt, useEthiopian)
+                                      }`
+                                    : ''
+                                }`
+                              }
+                              className={`inline-flex flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] ${recBadge.className}`}
                             >
                               <span className="font-semibold">{r.recipientName || `#${r.recipientId}`}</span>
                               {recRole && (
                                 <span className="opacity-75">({ROLE_LABELS[recRole] || recRole})</span>
                               )}
                               <span className="font-mono text-[10px]">· {recBadge.label}</span>
+                              {readWhen && (
+                                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-white/90 tabular-nums">
+                                  <Clock className="h-2.5 w-2.5 shrink-0 opacity-85" />
+                                  <span>ተነቧል፡ {readWhen}</span>
+                                  {ackWhen && <span>· ተቀብሏል፡ {ackWhen}</span>}
+                                </span>
+                              )}
+                              {seenInfo && (
+                                <span
+                                  className={`inline-flex items-center gap-1 font-mono text-[10px] tabular-nums ${
+                                    seenInfo.isOnline ? 'text-emerald-200' : 'text-white/75'
+                                  }`}
+                                >
+                                  <span>·</span>
+                                  <span>
+                                    {seenInfo.isOnline ? seenInfo.label : `ጉብኝት፡ ${seenInfo.label}`}
+                                  </span>
+                                </span>
+                              )}
                             </span>
                           );
                         })}
@@ -1134,17 +1443,6 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5">
                     {!isSentTab ? (
                       <div className="flex flex-wrap items-center gap-2">
-                        {msg.deliveryStatus === 'UNREAD' && (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleAck(msg, 'READ')}
-                            className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            <span>አንብቤዋለሁ (Mark Read)</span>
-                          </button>
-                        )}
                         {msg.deliveryStatus !== 'ACKNOWLEDGED' && (
                           <button
                             type="button"

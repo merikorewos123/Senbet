@@ -235,7 +235,7 @@ export const FILE_LIMITS = {
   video: MEDIA_LIMIT_BYTES,
 } as const;
 
-const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac']);
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac', 'opus', 'weba']);
 const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi']);
 const DOC_EXTENSIONS = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf', 'odt', 'ods', 'odp', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
 const BLOCKED_EXTENSIONS = new Set(['html', 'htm', 'js', 'mjs', 'cjs', 'exe', 'msi', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx', 'dll', 'so']);
@@ -1289,7 +1289,13 @@ export async function fetchSentMessages(params?: {
 export async function acknowledgeMessage(
   id: string | number,
   action: 'READ' | 'ACKNOWLEDGED'
-): Promise<{ ok: boolean; messageId: string; deliveryStatus: DeliveryStatus }> {
+): Promise<{
+  ok: boolean;
+  messageId: string;
+  deliveryStatus: DeliveryStatus;
+  readAt?: string | null;
+  acknowledgedAt?: string | null;
+}> {
   return apiFetch(`/api/messages/${encodeURIComponent(String(id))}/ack`, {
     method: 'PATCH',
     body: JSON.stringify({ action }),

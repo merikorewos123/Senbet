@@ -5,6 +5,8 @@
 
 import { useEffect, useState } from 'react';
 import { apiFetch, getStoredToken, setStoredToken } from './utils/api';
+import { getBrowserConnectionInfo } from './utils/connectionHistory';
+import { isSaveDataMode } from './utils/network';
 import type { SystemSettings, UserRecord } from './types';
 import { PublicPortal } from './components/PublicPortal';
 import { WorkspaceLayout } from './components/WorkspaceLayout';
@@ -23,6 +25,46 @@ export default function App() {
   const [systemSettings, setSystemSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [showWelcomeOverlay, setShowWelcomeOverlay] = useState(false);
+  const [saveData] = useState(() => isSaveDataMode());
+  const [connectionInfo] = useState(() => getBrowserConnectionInfo());
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const rawPath = window.location.pathname || '/';
+    const normalizedPath = rawPath === '/' ? '/' : rawPath.replace(/\/+$/, '') || '/';
+    const canonicalHref = `${window.location.origin}${normalizedPath}`;
+
+    const canonicalEl = document.querySelector('link[rel="canonical"]');
+    if (canonicalEl) {
+      canonicalEl.setAttribute('href', canonicalHref);
+    }
+
+    const ogUrlEl = document.querySelector('meta[property="og:url"]');
+    if (ogUrlEl) {
+      ogUrlEl.setAttribute('content', canonicalHref);
+    }
+
+    const ldScript = document.querySelector('script[type="application/ld+json"]');
+    if (ldScript?.textContent) {
+      try {
+        const schema = JSON.parse(ldScript.textContent);
+        schema.url = `${window.location.origin}/`;
+        ldScript.textContent = JSON.stringify(schema);
+      } catch {
+        // Ignore malformed inline JSON-LD
+      }
+    }
+
+    if (rawPath !== '/' && rawPath !== '/index.html') {
+      let robotsMeta = document.querySelector('meta[name="robots"]');
+      if (!robotsMeta) {
+        robotsMeta = document.createElement('meta');
+        robotsMeta.setAttribute('name', 'robots');
+        document.head.appendChild(robotsMeta);
+      }
+      robotsMeta.setAttribute('content', 'noindex');
+    }
+  }, []);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -56,13 +98,17 @@ export default function App() {
 
   if (checkingAuth) {
     return (
-      <div className="relative flex min-h-screen items-center justify-center overflow-hidden p-6">
-        <img
-          src="/assets/aistudio/images__1__1__c9cae615.jpeg"
-          alt=""
-          aria-hidden="true"
-          className="pointer-events-none fixed inset-0 h-full w-full object-cover object-[center_22%]"
-        />
+      <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 to-slate-950 p-6">
+        {!saveData && (
+          <img
+            src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
+            alt=""
+            aria-hidden="true"
+            loading="eager"
+            decoding="async"
+            className="pointer-events-none fixed inset-0 h-full w-full object-cover object-[center_28%]"
+          />
+        )}
         <div className="glass-card relative z-10 rounded-2xl px-6 py-4 text-sm font-semibold text-white">
           የሰንበት ትምህርት ቤት መድረክ በመከፈት ላይ ነው...
         </div>
@@ -73,6 +119,7 @@ export default function App() {
   if (!user) {
     return (
       <PublicPortal
+        lastConnectionAt={connectionInfo.previousConnectionAt}
         onAuthenticated={(u, settings, options) => {
           setShowWelcomeOverlay(Boolean(options?.isFreshLogin));
           setUser(u);
@@ -87,6 +134,7 @@ export default function App() {
       <WorkspaceLayout
         currentUser={user}
         systemSettings={systemSettings}
+        lastConnectionAt={connectionInfo.previousConnectionAt}
         onSettingsUpdated={(s) => setSystemSettings(s)}
         onUserUpdated={(u) => setUser(u)}
         onLogout={handleLogout}

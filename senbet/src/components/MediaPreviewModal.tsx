@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Download, FileSpreadsheet, FileText, Headphones, Video, X } from 'lucide-react';
-import { getEntityDownloadUrl, getEntityPreviewUrl, getFileDownloadUrl, type FileEntityKind } from '../utils/api';
+import {
+  downloadAuthenticatedFile,
+  getEntityDownloadUrl,
+  getEntityPreviewUrl,
+  getFileDownloadUrl,
+  getStoredToken,
+  type FileEntityKind,
+} from '../utils/api';
 import type { ResourceType, TelegramPartInfo } from '../types';
 
 interface MediaPreviewPart {
@@ -45,12 +52,13 @@ export function MediaPreviewModal({
   onSelectPart,
 }: MediaPreviewModalProps) {
   const [selectedTgPart, setSelectedTgPart] = useState<number | null>(null);
+  const [authBlobUrl, setAuthBlobUrl] = useState<string>('');
+  const [authMediaLoading, setAuthMediaLoading] = useState(false);
+  const [authMediaError, setAuthMediaError] = useState('');
 
   useEffect(() => {
     setSelectedTgPart(null);
   }, [entityId, fileUrl]);
-
-  if (!isOpen) return null;
 
   const hasTelegramParts = !parts && Array.isArray(telegramParts) && telegramParts.length > 0;
   const activeTgPart =
@@ -64,10 +72,53 @@ export function MediaPreviewModal({
     : entityKind && entityId
     ? getEntityDownloadUrl(entityKind, entityId, fileUrl, fileName)
     : getFileDownloadUrl(fileUrl, fileName);
-  const previewSrc = activeTgPart
+  const rawPreviewSrc = activeTgPart
     ? activeTgPart.previewUrl
     : getEntityPreviewUrl(entityKind, entityId, fileUrl);
 
+  const requiresBearerPreview = isOpen && entityKind === 'message' && Boolean(rawPreviewSrc);
+
+  useEffect(() => {
+    if (!requiresBearerPreview) {
+      setAuthBlobUrl('');
+      setAuthMediaLoading(false);
+      setAuthMediaError('');
+      return;
+    }
+
+    let cancelled = false;
+    let createdUrl = '';
+    setAuthMediaLoading(true);
+    setAuthMediaError('');
+    setAuthBlobUrl('');
+
+    const token = getStoredToken();
+    fetch(rawPreviewSrc, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (cancelled) return;
+        createdUrl = URL.createObjectURL(blob);
+        setAuthBlobUrl(createdUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthMediaError('ፋይሉን መጫን አልተቻለም። እባክዎ «አውርድ» ይጠቀሙ።');
+      })
+      .finally(() => {
+        if (!cancelled) setAuthMediaLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [requiresBearerPreview, rawPreviewSrc]);
+
+  if (!isOpen) return null;
+
+  const previewSrc = requiresBearerPreview ? authBlobUrl : rawPreviewSrc;
   const isDocImage = fileType === 'doc' && isImageFileName(activeFileName);
 
   return (
@@ -92,14 +143,25 @@ export function MediaPreviewModal({
             <h3 className="mt-0.5 truncate text-lg font-semibold text-white">{title}</h3>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <a
-              href={downloadHref}
-              download={activeFileName}
-              className="glass-btn-secondary px-3.5 py-2"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>አውርድ</span>
-            </a>
+            {entityKind === 'message' ? (
+              <button
+                type="button"
+                onClick={() => downloadAuthenticatedFile(downloadHref, activeFileName)}
+                className="glass-btn-secondary px-3.5 py-2"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>አውርድ</span>
+              </button>
+            ) : (
+              <a
+                href={downloadHref}
+                download={activeFileName}
+                className="glass-btn-secondary px-3.5 py-2"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>አውርድ</span>
+              </a>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -173,7 +235,19 @@ export function MediaPreviewModal({
             </div>
           )}
 
-          {fileType === 'pdf' && (
+          {requiresBearerPreview && authMediaLoading && (
+            <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/75">
+              ፋይሉ በመጫን ላይ ነው...
+            </div>
+          )}
+
+          {requiresBearerPreview && authMediaError && (
+            <div className="rounded-2xl border border-rose-400/35 bg-rose-950/55 p-6 text-center text-xs text-rose-100">
+              {authMediaError}
+            </div>
+          )}
+
+          {fileType === 'pdf' && (!requiresBearerPreview || Boolean(previewSrc)) && (
             <div className="overflow-hidden rounded-2xl border border-white/20 bg-white">
               <iframe
                 key={previewSrc}
@@ -185,11 +259,13 @@ export function MediaPreviewModal({
             </div>
           )}
 
-          {fileType === 'doc' && isDocImage && (
+          {fileType === 'doc' && isDocImage && (!requiresBearerPreview || Boolean(previewSrc)) && (
             <div className="flex justify-center overflow-hidden rounded-2xl border border-white/20 bg-slate-950/60 p-4">
               <img
                 src={previewSrc}
                 alt={activeFileName}
+                loading="lazy"
+                decoding="async"
                 className="max-h-[60vh] rounded-xl object-contain"
               />
             </div>
@@ -204,18 +280,29 @@ export function MediaPreviewModal({
               <p className="mt-1 max-w-md text-xs text-white/70">
                 ይህ የWord / Excel / PowerPoint ሰነድ በGoogle Drive እና በTelegram ተቀምጧል። በመሳሪያዎ ላይ ለመክፈት ከዚህ በታች ያለውን «አውርድ» ይጫኑ።
               </p>
-              <a
-                href={downloadHref}
-                download={activeFileName}
-                className="glass-btn-primary mt-5 px-5"
-              >
-                <Download className="h-4 w-4" />
-                <span>ሰነዱን አውርድ ({activeFileName})</span>
-              </a>
+              {entityKind === 'message' ? (
+                <button
+                  type="button"
+                  onClick={() => downloadAuthenticatedFile(downloadHref, activeFileName)}
+                  className="glass-btn-primary mt-5 px-5"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>ሰነዱን አውርድ ({activeFileName})</span>
+                </button>
+              ) : (
+                <a
+                  href={downloadHref}
+                  download={activeFileName}
+                  className="glass-btn-primary mt-5 px-5"
+                >
+                  <Download className="h-4 w-4" />
+                  <span>ሰነዱን አውርድ ({activeFileName})</span>
+                </a>
+              )}
             </div>
           )}
 
-          {fileType === 'audio' && (
+          {fileType === 'audio' && (!requiresBearerPreview || Boolean(previewSrc)) && (
             <div className="glass-card flex flex-col items-center justify-center rounded-2xl px-6 py-12">
               <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-full border border-amber-300/30 bg-amber-400/20 text-amber-200">
                 <Headphones className="h-7 w-7" />
@@ -230,7 +317,7 @@ export function MediaPreviewModal({
             </div>
           )}
 
-          {fileType === 'video' && (
+          {fileType === 'video' && (!requiresBearerPreview || Boolean(previewSrc)) && (
             <div className="overflow-hidden rounded-2xl border border-white/20 bg-zinc-950">
               <video
                 key={previewSrc}

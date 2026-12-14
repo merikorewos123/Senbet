@@ -28,6 +28,7 @@ import {
   isAdminStaff,
   isLeadershipRole,
 } from '../../utils/school';
+import { EthiopianDateInput } from '../EthiopianDateInput';
 import type {
   AbsenceAlert,
   AttendanceRecord,
@@ -837,12 +838,11 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="date"
+                  <EthiopianDateInput
                     value={attDate}
-                    onChange={(e) => setAttDate(e.target.value)}
-                    aria-label="መነሻ ቀን"
-                    className="glass-input px-3 py-1.5 font-mono text-xs [color-scheme:dark]"
+                    onChange={(newIso: string) => setAttDate(newIso)}
+                    ariaLabel="መነሻ ቀን"
+                    className="glass-input px-2 py-1"
                   />
 
                   <input

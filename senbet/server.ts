@@ -40,7 +40,7 @@ const DOC_LIMIT_BYTES = 70 * 1024 * 1024;
 const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
 const FILE_LIMITS = { pdf: DOC_LIMIT_BYTES, doc: DOC_LIMIT_BYTES, audio: MEDIA_LIMIT_BYTES, video: MEDIA_LIMIT_BYTES } as const;
 const DOC_EXT = new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf', 'odt', 'ods', 'odp', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
-const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac']);
+const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac', 'opus', 'weba']);
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi']);
 const BLOCKED_EXT = new Set(['html', 'htm', 'js', 'mjs', 'cjs', 'exe', 'msi', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx', 'dll', 'so']);
 
@@ -67,6 +67,8 @@ function mimeFor(name: string): string {
     mp3: 'audio/mpeg',
     wav: 'audio/wav',
     ogg: 'audio/ogg',
+    opus: 'audio/ogg',
+    weba: 'audio/webm',
     m4a: 'audio/mp4',
     aac: 'audio/mp4',
     flac: 'audio/flac',
@@ -89,7 +91,7 @@ function resourceType(name: string, mime: string, explicit?: string): 'pdf' | 'a
   const n = (name || '').toLowerCase();
   const m = (mime || '').toLowerCase();
   if (m === 'application/pdf' || n.endsWith('.pdf')) return 'pdf';
-  if (m.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|aac|flac)$/.test(n)) return 'audio';
+  if (m.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba)$/.test(n)) return 'audio';
   if (m.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi)$/.test(n)) return 'video';
   if (DOC_EXT.has((n.split('.').pop() || '').toLowerCase())) return 'doc';
   if (explicit === 'pdf' || explicit === 'audio' || explicit === 'video' || explicit === 'doc') return explicit;
@@ -1313,6 +1315,15 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
 }
 
+function touchUserPresenceServer(u: any, force = false) {
+  if (!u || u.id == null) return;
+  const nowMs = Date.now();
+  const prevMs = u.lastSeenAt ? new Date(u.lastSeenAt).getTime() : 0;
+  if (!force && Number.isFinite(prevMs) && nowMs - prevMs < 60_000) return;
+  u.lastSeenAt = new Date(nowMs).toISOString();
+  store.users.set(Number(u.id), u);
+}
+
 function safeUser(u: any) {
   if (!u) return null;
   const { password: _p, passwordHash: _ph, passwordSalt: _ps, peppered: _pep, ...rest } = u;
@@ -1323,6 +1334,7 @@ function safeUser(u: any) {
     mustChangePassword: Boolean(rest.mustChangePassword),
     tokenVersion: Number(rest.tokenVersion || 1),
     subDeptId: rest.subDeptId || null,
+    lastSeenAt: rest.lastSeenAt || null,
   };
 }
 
@@ -2682,6 +2694,7 @@ app.post('/api/auth/login', asyncHandler(async (req, res) => {
     res.status(403).json({ error: 'ይህ መለያ በአስተዳደር ታግዷል።' });
     return;
   }
+  touchUserPresenceServer(u, true);
   res.json({ token: makeToken(u), user: safeUser(u) });
 }));
 
@@ -2847,6 +2860,7 @@ app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  touchUserPresenceServer(req.actor, false);
   res.json({ user: safeUser(req.actor), settings: store.systemSettings });
 });
 
@@ -6361,6 +6375,7 @@ app.get('/api/admin/stats', requireAuth, asyncHandler(async (req: AuthedRequest,
 // Users
 app.get('/api/users', requireAuth, (req: AuthedRequest, res) => {
   const actor = req.actor;
+  touchUserPresenceServer(actor, false);
   const users = Array.from(store.users.values());
   if (ADMIN_STAFF_ROLES.includes(actor.role)) {
     res.json({
@@ -7282,10 +7297,11 @@ app.get('/api/messaging/recipients', requireAuth, (req: AuthedRequest, res) => {
     res.status(403).json({ error: 'መለያዎ ገና አልጸደቀም።' });
     return;
   }
+  touchUserPresenceServer(actor, false);
   const settings = store.systemSettings;
   const q = String(req.query.q || '').trim().toLowerCase();
   const activeUsers = Array.from(store.users.values()).filter((u) => u && u.status !== 'PENDING' && u.status !== 'DISABLED' && String(u.id) !== String(actor.id));
-  const slim = (u: any) => ({ id: String(u.id), fullName: String(u.fullName || ''), role: u.role, department: u.department || null, assignedGrade: u.assignedGrade ?? null });
+  const slim = (u: any) => ({ id: String(u.id), fullName: String(u.fullName || ''), role: u.role, department: u.department || null, assignedGrade: u.assignedGrade ?? null, lastSeenAt: u.lastSeenAt || null });
 
   if (actor.role === 'student') {
     const allowedRoles = new Set(['teacher', 'dept_head']);
@@ -7310,11 +7326,15 @@ app.get('/api/messaging/recipients', requireAuth, (req: AuthedRequest, res) => {
 });
 
 function buildServerInboxResponse(actor: any, kindFilter = '') {
+  touchUserPresenceServer(actor, false);
   const items: any[] = [];
+  let totalUnreadAll = 0;
   for (const m of store.directMessages.values()) {
-    if (kindFilter && kindFilter !== 'ALL' && m.msgKind !== kindFilter) continue;
     const rec = (m.recipients || []).find((r: any) => String(r.recipientId) === String(actor.id) && !r.recipientDeletedAt);
     if (!rec) continue;
+    const matchesFilter = !kindFilter || kindFilter === 'ALL' || m.msgKind === kindFilter;
+    if ((rec.deliveryStatus || 'UNREAD') === 'UNREAD') totalUnreadAll++;
+    if (!matchesFilter) continue;
     const sender = store.users.get(Number(m.senderId));
     items.push({
       id: m.id,
@@ -7326,6 +7346,7 @@ function buildServerInboxResponse(actor: any, kindFilter = '') {
       senderName: sender?.fullName || m.senderName || '',
       senderRole: sender?.role || m.senderRole || '',
       senderDepartment: sender?.department || null,
+      senderLastSeenAt: sender?.lastSeenAt || null,
       title: m.title,
       body: m.body,
       attachmentMaterialId: m.attachmentMaterialId ?? null,
@@ -7337,7 +7358,7 @@ function buildServerInboxResponse(actor: any, kindFilter = '') {
     });
   }
   items.sort(sortNewest);
-  return { messages: items, unreadCount: items.filter((x) => x.deliveryStatus === 'UNREAD').length, total: items.length };
+  return { messages: items, unreadCount: totalUnreadAll, total: items.length };
 }
 
 app.get('/api/messages/inbox', requireAuth, (req: AuthedRequest, res) => {
@@ -7348,17 +7369,22 @@ app.get('/api/messages/inbox', requireAuth, (req: AuthedRequest, res) => {
 
 app.get('/api/messages/sent', requireAuth, (req: AuthedRequest, res) => {
   if (req.actor.status === 'PENDING') { res.status(403).json({ error: 'መለያዎ ገና አልጸደቀም።' }); return; }
+  touchUserPresenceServer(req.actor, false);
   const sent: any[] = [];
   for (const m of store.directMessages.values()) {
     if (m.senderDeletedAt || String(m.senderId) !== String(req.actor.id)) continue;
-    const recipients = (m.recipients || []).map((r: any) => ({
-      recipientId: String(r.recipientId),
-      recipientName: store.users.get(Number(r.recipientId))?.fullName || r.recipientName || '',
-      recipientRoleSnapshot: r.recipientRoleSnapshot || '',
-      deliveryStatus: r.deliveryStatus || 'UNREAD',
-      readAt: r.readAt || null,
-      acknowledgedAt: r.acknowledgedAt || null,
-    }));
+    const recipients = (m.recipients || []).map((r: any) => {
+      const recUser = store.users.get(Number(r.recipientId));
+      return {
+        recipientId: String(r.recipientId),
+        recipientName: recUser?.fullName || r.recipientName || '',
+        recipientRoleSnapshot: r.recipientRoleSnapshot || '',
+        recipientLastSeenAt: recUser?.lastSeenAt || null,
+        deliveryStatus: r.deliveryStatus || 'UNREAD',
+        readAt: r.readAt || null,
+        acknowledgedAt: r.acknowledgedAt || null,
+      };
+    });
     sent.push({
       id: m.id,
       shardId: m.shardId || 'org01_s1',
@@ -7544,7 +7570,13 @@ app.patch('/api/messages/:id/ack', requireAuth, (req: AuthedRequest, res) => {
   if (m.msgKind === 'ORDER' && nextStatus === 'ACKNOWLEDGED') {
     recordAuditLog(actor, 'ORDER_ACKNOWLEDGE', 'message', msgId, `Acknowledged order: ${m.title}`);
   }
-  res.json({ ok: true, messageId: msgId, deliveryStatus: nextStatus });
+  res.json({
+    ok: true,
+    messageId: msgId,
+    deliveryStatus: nextStatus,
+    readAt: rec.readAt || null,
+    acknowledgedAt: rec.acknowledgedAt || null,
+  });
 });
 
 app.delete('/api/messages/:id', requireAuth, (req: AuthedRequest, res) => {

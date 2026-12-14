@@ -230,14 +230,79 @@ export function toEthiopianDate(input?: Date | string | null): EthiopianDatePart
   };
 }
 
+export function parseAppTimestamp(input?: Date | string | null): Date | null {
+  if (!input) return null;
+  if (input instanceof Date) {
+    return Number.isNaN(input.getTime()) ? null : input;
+  }
+  const raw = String(input).trim();
+  if (!raw) return null;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? raw.replace(' ', 'T') + 'Z'
+    : raw;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
 export function formatEthiopianDate(input?: Date | string | null, useEthiopian = true): string {
   if (!input) return '—';
   if (!useEthiopian) {
     if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}/.test(input)) return input.slice(0, 10);
-    const d = new Date(input);
-    return Number.isNaN(d.getTime()) ? String(input) : d.toISOString().slice(0, 10);
+    const d = parseAppTimestamp(input);
+    return d ? d.toISOString().slice(0, 10) : String(input);
   }
-  return toEthiopianDate(input).formatted;
+  const parsed = parseAppTimestamp(input);
+  if (!parsed) return toEthiopianDate(input).formatted;
+  if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
+    return toEthiopianDate(input).formatted;
+  }
+  const localDayNoon = new Date(
+    Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12, 0, 0)
+  );
+  return toEthiopianDate(localDayNoon).formatted;
+}
+
+export function formatEthiopianDateTime(
+  input?: Date | string | null,
+  useEthiopian = true,
+  options?: { compact?: boolean }
+): string {
+  const parsed = parseAppTimestamp(input);
+  if (!parsed) return '—';
+  const timeLabel = parsed.toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  if (!useEthiopian) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const day = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day} ${timeLabel}`;
+  }
+  const localDayNoon = new Date(
+    Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 12, 0, 0)
+  );
+  const et = toEthiopianDate(localDayNoon);
+  const dateLabel = options?.compact
+    ? `${et.monthName} ${et.day}/${et.year}`
+    : `${et.monthName} ${et.day} ቀን ${et.year} ዓ.ም`;
+  return `${dateLabel} · ${timeLabel}`;
+}
+
+export function formatLastSeenLabel(
+  input?: Date | string | null,
+  useEthiopian = true
+): { label: string; isOnline: boolean } {
+  const parsed = parseAppTimestamp(input);
+  if (!parsed) return { label: 'ገና አልታየም', isOnline: false };
+  const diffMs = Date.now() - parsed.getTime();
+  if (diffMs >= -30_000 && diffMs <= 3 * 60 * 1000) {
+    return { label: 'አሁን በመስመር ላይ', isOnline: true };
+  }
+  return {
+    label: formatEthiopianDateTime(parsed, useEthiopian, { compact: true }),
+    isOnline: false,
+  };
 }
 
 export function getRecentSundays(count = 6, anchorIso?: string): Array<{ iso: string; ethiopian: string; shortEt: string }> {
@@ -256,8 +321,8 @@ export function getRecentSundays(count = 6, anchorIso?: string): Array<{ iso: st
     const et = toEthiopianDate(dt);
     sundays.push({
       iso,
-      ethiopian: `${et.monthName} ${et.day} (${et.year})`,
-      shortEt: `${et.monthName.slice(0, 4)} ${et.day}`,
+      ethiopian: `${et.day}/${et.month}/${et.year}`,
+      shortEt: `${et.day}/${et.month}/${et.year}`,
     });
   }
   return sundays.reverse();
