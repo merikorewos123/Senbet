@@ -70,7 +70,9 @@ export interface UserRecord {
   createdAt: string;
 }
 
-export type PermanentStorageProvider = 'TELEGRAM' | 'TELECLOUD' | 'BOTH_REDUNDANT';
+export type PermanentStorageProvider = 'TELEGRAM' | 'TELECLOUD' | 'TELEDRIVE' | 'BOTH_REDUNDANT';
+export type RetentionPolicy = 'TEMP_21_DAYS' | 'UNTIL_UPLOADER_DELETED';
+export type TeleDriveEdition = 'senapati484' | 'teldrive';
 
 export interface SystemSettings {
   ethiopian_calendar: boolean;
@@ -84,6 +86,7 @@ export interface SystemSettings {
   message_rate_limit_per_min?: number;
   permanent_storage_provider?: PermanentStorageProvider;
   telecloud_enabled?: boolean;
+  teledrive_enabled?: boolean;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -154,6 +157,7 @@ export type FileBackupStatus =
   | 'complete'
   | 'telegram_backed_up'
   | 'telecloud_backed_up'
+  | 'teledrive_backed_up'
   | 'both_redundant'
   | 'drive_only'
   | 'pending';
@@ -168,6 +172,16 @@ export interface FileBackupMetadata {
   telecloudObjectKey?: string | null;
   telecloudEtag?: string | null;
   telecloudSizeBytes?: number | null;
+  teledriveBackedUp?: boolean;
+  teledriveFileId?: string | null;
+  providerId?: string;
+  providerEdition?: string | null;
+  storageMode?: string;
+  retentionPolicy?: RetentionPolicy;
+  expiresAt?: number | string | null;
+  remoteChannelId?: string | null;
+  remoteMsgId?: number | null;
+  sha256Hash?: string | null;
   backupStatus?: FileBackupStatus;
   restoreUrl?: string | null;
 }
@@ -536,6 +550,74 @@ export interface TeleCloudDiagnostics {
   pendingCount?: number;
 }
 
+export interface TeleDriveConfig {
+  enabled: boolean;
+  configured: boolean;
+  edition: TeleDriveEdition;
+  endpointUrl: string;
+  apiTokenConfigured: boolean;
+  apiTokenMask: string;
+  botTokenConfigured: boolean;
+  botTokenMask: string;
+  channelId: string;
+  apiIdConfigured?: boolean;
+  apiId?: string;
+  apiHashConfigured?: boolean;
+  apiHashMask?: string;
+  phoneNumber?: string;
+  mtprotoConnected?: boolean;
+  accountName?: string | null;
+  accountUsername?: string | null;
+  isPremiumTelegram?: boolean;
+  maxFileBytes?: number;
+  maxFileLabel?: string;
+  permanentStorageProvider: PermanentStorageProvider;
+  source?: 'admin' | 'env' | 'none';
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface TeleDriveAuthSendCodeResult {
+  ok: boolean;
+  authSessionId: string;
+  phoneNumber: string;
+  message?: string;
+}
+
+export interface TeleDriveAuthVerifyResult {
+  ok: boolean;
+  needsPassword?: boolean;
+  authSessionId?: string;
+  generatedApiToken?: string;
+  endpointUrl?: string;
+  channelId?: string;
+  account?: {
+    id: string;
+    phone: string;
+    username: string | null;
+    name: string;
+    premium: boolean;
+  };
+  config?: TeleDriveConfig;
+  settings?: SystemSettings;
+}
+
+export interface TeleDriveDiagnostics {
+  enabled: boolean;
+  configured: boolean;
+  ok: boolean;
+  edition?: TeleDriveEdition;
+  endpointUrl?: string;
+  channelId?: string;
+  mtprotoConnected?: boolean;
+  accountLabel?: string | null;
+  maxFileBytes?: number;
+  latencyMs?: number;
+  status?: string;
+  error?: string | null;
+  backedUpCount?: number;
+}
+
 export interface DiagnosticsReport {
   shards: InfrastructureShardItem[];
   drives: InfrastructureDriveItem[];
@@ -553,6 +635,7 @@ export interface DiagnosticsReport {
     pendingCount?: number;
   };
   telecloud?: TeleCloudDiagnostics;
+  teledrive?: TeleDriveDiagnostics;
   resendConfigured: boolean;
   gasOtpConfigured?: boolean;
   tidbConfigured?: boolean;

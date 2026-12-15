@@ -480,13 +480,19 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
       setAttachmentFile(null);
       return;
     }
+    const allowLargeTeledrive = Boolean(
+      uploadConfig?.teledriveEnabled &&
+        (uploadConfig.permanentStorageProvider === 'TELEDRIVE' ||
+          (!uploadConfig.driveEnabled && !uploadConfig.telecloudEnabled))
+    );
     const allowLargeTelecloud = Boolean(
-      uploadConfig?.telecloudEnabled &&
+      !allowLargeTeledrive &&
+        uploadConfig?.telecloudEnabled &&
         (uploadConfig.permanentStorageProvider === 'TELECLOUD' ||
           uploadConfig.permanentStorageProvider === 'BOTH_REDUNDANT' ||
           !uploadConfig.driveEnabled)
     );
-    const err = validateUploadFile(file, { allowLargeTelecloud });
+    const err = validateUploadFile(file, { allowLargeTelecloud, allowLargeTeledrive });
     if (err) {
       setErrorMsg(err);
       setAttachmentFile(null);

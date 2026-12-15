@@ -4,6 +4,22 @@
  * + Telegram Permanent Storage & Re-hydration + Unified Named-Recipient Messaging & Orders
  */
 import { connect } from "@tidbcloud/serverless";
+import {
+  TELEDRIVE_MAX_FILE_BYTES,
+  TELEDRIVE_TG_PART_BYTES,
+  TELEDRIVE_HTTP_CHUNK_BYTES,
+  TELEDRIVE_BIG_FILE_THRESHOLD,
+  randomTelegramFileIdString,
+  parseMtprotoFileRef,
+  mtprotoSendLoginCode,
+  mtprotoVerifyLoginCode,
+  mtprotoGetStatus,
+  mtprotoSaveFileChunkParts,
+  mtprotoCompleteFileUpload,
+  mtprotoUploadSingleBuffer,
+  mtprotoDeleteMessage,
+  mtprotoOpenDownloadStream
+} from "./teledriveMtproto.js";
 
 const TABLES = [
   "users", "sessions", "departments", "resources", "exams", "attendance",
@@ -349,7 +365,9 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS senbet_system_health_logs (id VARCHAR(64) NOT NULL PRIMARY KEY, trace_id VARCHAR(64) NOT NULL, stage VARCHAR(48) NOT NULL, target_node VARCHAR(64) NOT NULL, message TEXT NOT NULL, details TEXT NULL, status_code INT NOT NULL DEFAULT 500, created_at BIGINT NOT NULL, KEY idx_sshl_created (created_at), KEY idx_sshl_stage (stage)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS messages (id VARCHAR(64) NOT NULL PRIMARY KEY, shard_id VARCHAR(64) NOT NULL, msg_kind VARCHAR(16) NOT NULL DEFAULT 'MESSAGE', target_mode VARCHAR(24) NOT NULL DEFAULT 'DIRECT_USERS', target_value VARCHAR(255) NULL, sender_id VARCHAR(64) NOT NULL, sender_role VARCHAR(32) NOT NULL, title VARCHAR(255) NOT NULL, body TEXT NOT NULL, attachment_material_id BIGINT NULL, attachment_json LONGTEXT NULL, sender_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, INDEX idx_sender_created (sender_id, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS message_recipients (id VARCHAR(64) NOT NULL PRIMARY KEY, message_id VARCHAR(64) NOT NULL, recipient_id VARCHAR(64) NOT NULL, recipient_role_snapshot VARCHAR(32) NOT NULL, delivery_status VARCHAR(20) NOT NULL DEFAULT 'UNREAD', read_at DATETIME NULL, acknowledged_at DATETIME NULL, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, UNIQUE KEY uq_msg_recip (message_id, recipient_id), INDEX idx_recip_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS recipient_inbox_index (recipient_id VARCHAR(64) NOT NULL, message_id VARCHAR(64) NOT NULL, message_shard_id VARCHAR(64) NOT NULL, msg_kind VARCHAR(16) NOT NULL DEFAULT 'MESSAGE', target_mode VARCHAR(24) NOT NULL DEFAULT 'DIRECT_USERS', target_value VARCHAR(255) NULL, sender_id VARCHAR(64) NOT NULL, is_unread TINYINT(1) NOT NULL DEFAULT 1, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, PRIMARY KEY (recipient_id, message_id), INDEX idx_rii_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  "CREATE TABLE IF NOT EXISTS recipient_inbox_index (recipient_id VARCHAR(64) NOT NULL, message_id VARCHAR(64) NOT NULL, message_shard_id VARCHAR(64) NOT NULL, msg_kind VARCHAR(16) NOT NULL DEFAULT 'MESSAGE', target_mode VARCHAR(24) NOT NULL DEFAULT 'DIRECT_USERS', target_value VARCHAR(255) NULL, sender_id VARCHAR(64) NOT NULL, is_unread TINYINT(1) NOT NULL DEFAULT 1, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, PRIMARY KEY (recipient_id, message_id), INDEX idx_rii_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS storage_providers (id VARCHAR(32) NOT NULL PRIMARY KEY, display_name VARCHAR(128) NOT NULL, is_enabled TINYINT(1) NOT NULL DEFAULT 1, is_default TINYINT(1) NOT NULL DEFAULT 0, priority_order INT NOT NULL DEFAULT 10, max_file_bytes BIGINT NOT NULL DEFAULT 73400320, retention_policy VARCHAR(32) NOT NULL DEFAULT 'TEMP_21_DAYS', endpoint_url VARCHAR(512) NULL, config_enc LONGTEXT NULL, updated_by VARCHAR(191) NULL, updated_at DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS dept_storage_permissions (dept_id VARCHAR(64) NOT NULL, provider_id VARCHAR(32) NOT NULL, allowed TINYINT(1) NOT NULL DEFAULT 1, updated_at DATETIME NULL, PRIMARY KEY (dept_id, provider_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
 ];
 
 const SHARD_DDL = [DDL[0], DDL[1], DDL[2], DDL[3], DDL[4], DDL[20], DDL[21]];
@@ -379,6 +397,13 @@ const BACKUP_COLUMN_MIGRATIONS = [
   "telecloud_object_key VARCHAR(512) NULL",
   "telecloud_etag VARCHAR(128) NULL",
   "telecloud_size_bytes BIGINT NULL",
+  "teledrive_file_id VARCHAR(191) NULL",
+  "provider_id VARCHAR(32) NULL",
+  "provider_edition VARCHAR(32) NULL",
+  "retention_policy VARCHAR(32) NULL",
+  "remote_channel_id VARCHAR(128) NULL",
+  "remote_msg_id BIGINT NULL",
+  "sha256_hash VARCHAR(64) NULL",
   "backup_status VARCHAR(32) NULL"
 ];
 
@@ -417,6 +442,14 @@ async function ensureSchema(env) {
       await sql(env, "ALTER TABLE messages MODIFY COLUMN shard_id VARCHAR(64) NOT NULL").catch(() => {});
       await sql(env, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachment_json LONGTEXT NULL").catch(() => {});
       await sql(env, "ALTER TABLE recipient_inbox_index MODIFY COLUMN message_shard_id VARCHAR(64) NOT NULL").catch(() => {});
+      for (const seed of [
+        ["DRIVE", "Google Drive (21-Day Temp)", 1, 1, 10, 73400320, "TEMP_21_DAYS"],
+        ["TELEGRAM_BOT", "Telegram Bot Permanent Vault", 1, 0, 20, 20971520, "UNTIL_UPLOADER_DELETED"],
+        ["TELECLOUD", "Ethio telecom TeleCloud S3", 0, 0, 30, 2147483648, "UNTIL_UPLOADER_DELETED"],
+        ["TELEDRIVE", "TeleDrive (Permanent Uploader-Owned)", 0, 0, 40, 2147483648, "UNTIL_UPLOADER_DELETED"]
+      ]) {
+        await sql(env, "INSERT IGNORE INTO storage_providers (id, display_name, is_enabled, is_default, priority_order, max_file_bytes, retention_policy, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'system', ?)", [...seed, now()]).catch(() => {});
+      }
       const shards = parseTiDbShards(env);
       const catalog = getCatalogShardConfig(env);
       for (const s of shards) {
@@ -1408,6 +1441,7 @@ function defaultSystemSettings() {
     message_rate_limit_per_min: 20,
     permanent_storage_provider: "TELEGRAM",
     telecloud_enabled: false,
+    teledrive_enabled: false,
     updatedAt: now(),
     updatedBy: "system"
   };
@@ -1514,10 +1548,14 @@ function validateUpload(name, mime, size, options = {}) {
   }
   const kind = fileClass(name, mime);
   if (!kind) return { error: "የተፈቀዱት የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች፣ Audio እና Video ናቸው።" };
-  const limit = options?.allowLargeTelecloud
+  const allowLarge = Boolean(options?.allowLargeTelecloud || options?.allowLargeTeledrive);
+  const limit = allowLarge
     ? TELECLOUD_MAX_FILE_BYTES
     : (kind === "audio" || kind === "video" ? MEDIA_LIMIT_BYTES : DOC_LIMIT_BYTES);
   if (size > limit) {
+    if (options?.allowLargeTeledrive) {
+      return { error: "ለTeleDrive ነጠላ ፋይል ከፍተኛው ገደብ 2 GB ነው።" };
+    }
     if (options?.allowLargeTelecloud) {
       return { error: "ለTeleCloud ነጠላ ፋይል ከፍተኛው ገደብ 2 GB ነው።" };
     }
@@ -1759,7 +1797,20 @@ function expirationTime(row) {
   return null;
 }
 function isExpired(row, at = Date.now()) {
-  if (!row || row.storageMode === "telegram_perm" || row.storageMode === "gdrive_perm" || row.storageMode === "telecloud" || row.storageMode === "both_redundant" || Boolean(row.telecloudObjectKey) || (Array.isArray(row.telegramParts) && row.telegramParts.length > 0 && row.telegramPermanent)) {
+  if (
+    !row ||
+    row.expiresAt === null ||
+    row.retentionPolicy === "UNTIL_UPLOADER_DELETED" ||
+    row.providerId === "TELEDRIVE" ||
+    row.storageMode === "teledrive" ||
+    row.storageMode === "telegram_perm" ||
+    row.storageMode === "gdrive_perm" ||
+    row.storageMode === "telecloud" ||
+    row.storageMode === "both_redundant" ||
+    Boolean(row.telecloudObjectKey) ||
+    Boolean(row.teledriveFileId) ||
+    (Array.isArray(row.telegramParts) && row.telegramParts.length > 0 && row.telegramPermanent)
+  ) {
     return false;
   }
   const expires = expirationTime(row);
@@ -1912,7 +1963,9 @@ function computeBackupStatus(row) {
   );
   const hasTg = Boolean(rowTelegramFileId(row));
   const hasTc = Boolean(typeof row?.telecloudObjectKey === "string" && row.telecloudObjectKey.trim());
+  const hasTd = Boolean(row?.teledriveFileId || row?.providerId === "TELEDRIVE" || row?.storageMode === "teledrive");
   if (hasTc && hasTg) return "both_redundant";
+  if (hasTd) return "teledrive_backed_up";
   if (hasTc) return "telecloud_backed_up";
   if (hasTg) return "telegram_backed_up";
   if (hasDrive) return "drive_only";
@@ -1967,7 +2020,7 @@ async function getTeleCloudConfig(env) {
     : Boolean(settings.telecloud_enabled || (endpointUrl && bucketName && accessKeyId && secretAccessKey));
   const configured = Boolean(isValidTeleCloudEndpoint(endpointUrl) && isValidTeleCloudBucketName(bucketName) && accessKeyId && secretAccessKey);
   const providerRaw = String(saved?.permanentStorageProvider || settings.permanent_storage_provider || "TELEGRAM").toUpperCase();
-  const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
+  const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "TELEDRIVE", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
   const source = saved && (saved.endpointUrl || saved.bucketName || saved.accessKeyId)
     ? "admin"
     : (env?.TELECLOUD_ENDPOINT_URL && env?.TELECLOUD_BUCKET ? "env" : "none");
@@ -2161,6 +2214,393 @@ async function deleteTeleCloudObject(env, row) {
   if (!cfg || !cfg.configured) return;
   const targetCfg = row?.telecloudBucket ? { ...cfg, bucketName: String(row.telecloudBucket) } : cfg;
   await teleCloudSignedFetch(targetCfg, { method: "DELETE", objectKey }).catch(() => null);
+}
+
+// ---------------- TeleDrive (Permanent Uploader-Owned Storage Alongside Google Drive) ----------------
+function generateTeleDriveBearerToken() {
+  const raw = crypto.getRandomValues(new Uint8Array(32));
+  const hex = Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `td_live_${hex}`;
+}
+
+function constantTimeStringEqual(a, b) {
+  const strA = String(a || "");
+  const strB = String(b || "");
+  if (!strA || strA.length !== strB.length) return false;
+  let diff = 0;
+  for (let i = 0; i < strA.length; i++) {
+    diff |= strA.charCodeAt(i) ^ strB.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function isBuiltInTeleDriveEndpoint(endpointUrl, requestOrigin = "") {
+  const clean = String(endpointUrl || "").trim().replace(/\/+$/, "");
+  if (!clean) return false;
+  if (clean === "/api/teledrive" || clean.startsWith("/api/teledrive/")) return true;
+  try {
+    const parsed = new URL(clean);
+    const sameOrigin = requestOrigin && parsed.origin === requestOrigin;
+    return Boolean(sameOrigin && parsed.pathname.startsWith("/api/teledrive"));
+  } catch {
+    return false;
+  }
+}
+
+function isValidTeleDriveEndpointOrBuiltIn(endpointUrl, requestOrigin = "") {
+  const clean = String(endpointUrl || "").trim();
+  if (!clean) return true;
+  if (isBuiltInTeleDriveEndpoint(clean, requestOrigin)) return true;
+  return isValidTeleCloudEndpoint(clean);
+}
+
+async function getTeleDriveConfig(env) {
+  let saved = null;
+  try { saved = await getDbSetting(env, "teledrive_config"); } catch {}
+  if (!saved) {
+    try { saved = parsePayload(await kvGet(env, "meta:teledrive_config")); } catch {}
+  }
+  const settings = await getSystemSettings(env).catch(() => defaultSystemSettings());
+  const tgCfg = await getTelegramConfig(env).catch(() => ({ botToken: "", chatId: "" }));
+  const editionRaw = String(saved?.edition || env?.TELEDRIVE_EDITION || "senapati484").toLowerCase();
+  const edition = editionRaw === "teldrive" ? "teldrive" : "senapati484";
+  const endpointUrl = String(saved?.endpointUrl || env?.TELEDRIVE_ENDPOINT_URL || "").trim().replace(/\/+$/, "");
+  const apiToken = String(saved?.apiToken || env?.TELEDRIVE_API_TOKEN || "").trim();
+  const botToken = String(saved?.botToken || env?.TELEDRIVE_BOT_TOKEN || tgCfg.botToken || "").trim();
+  const channelId = String(saved?.channelId || env?.TELEDRIVE_CHANNEL_ID || tgCfg.chatId || "").trim();
+  const apiId = String(saved?.apiId || env?.TELEDRIVE_API_ID || "").trim();
+  const apiHash = String(saved?.apiHash || env?.TELEDRIVE_API_HASH || "").trim();
+  const phoneNumber = String(saved?.phoneNumber || env?.TELEDRIVE_PHONE || "").trim();
+  const sessionString = String(saved?.sessionString || env?.TELEDRIVE_SESSION || "").trim();
+  const accountName = saved?.accountName ? String(saved.accountName) : null;
+  const accountUsername = saved?.accountUsername ? String(saved.accountUsername) : null;
+  const isPremiumTelegram = Boolean(saved?.isPremiumTelegram);
+  const hasMtproto = Boolean(apiId && apiHash && sessionString);
+  const hasApi = Boolean(endpointUrl && apiToken);
+  const hasChannel = Boolean(botToken && channelId);
+  const enabled = saved?.enabled !== undefined
+    ? Boolean(saved.enabled)
+    : Boolean(settings.teledrive_enabled || settings.permanent_storage_provider === "TELEDRIVE");
+  const configured = hasMtproto || hasApi || hasChannel;
+  const providerRaw = String(saved?.permanentStorageProvider || settings.permanent_storage_provider || "TELEGRAM").toUpperCase();
+  const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "TELEDRIVE", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
+  const source = saved && (saved.sessionString || saved.endpointUrl || saved.channelId || saved.apiToken || saved.botToken)
+    ? "admin"
+    : (env?.TELEDRIVE_SESSION || env?.TELEDRIVE_ENDPOINT_URL || env?.TELEDRIVE_CHANNEL_ID ? "env" : "none");
+  return {
+    enabled,
+    configured,
+    edition,
+    endpointUrl,
+    apiToken,
+    botToken,
+    channelId,
+    apiId,
+    apiHash,
+    phoneNumber,
+    sessionString,
+    accountName,
+    accountUsername,
+    isPremiumTelegram,
+    hasMtproto,
+    permanentStorageProvider,
+    source,
+    updatedAt: saved?.updatedAt || null,
+    updatedBy: saved?.updatedBy || null
+  };
+}
+
+function isTeleDriveOwnedRecord(row) {
+  return Boolean(
+    row &&
+      (row.providerId === "TELEDRIVE" ||
+        row.storageMode === "teledrive" ||
+        (typeof row.teledriveFileId === "string" && row.teledriveFileId.trim()))
+  );
+}
+
+async function probeTeleDriveConnection(env, cfg, requestOrigin = "") {
+  const t0 = Date.now();
+  if (!cfg || !cfg.configured) {
+    return {
+      ok: false,
+      status: "NOT_CONFIGURED",
+      latencyMs: 0,
+      error: "የTelegram API ID + API Hash + ስልክ ቁጥር በመጠቀም TeleDriveን ያገናኙ ወይም የBot/Endpoint መረጃ ያስገቡ።"
+    };
+  }
+
+  let mtprotoOk = false;
+  let mtprotoErr = "";
+  if (cfg.apiId && cfg.apiHash && cfg.sessionString) {
+    try {
+      const st = await mtprotoGetStatus({
+        apiId: cfg.apiId,
+        apiHash: cfg.apiHash,
+        sessionString: cfg.sessionString,
+        channelId: cfg.channelId || "me"
+      });
+      mtprotoOk = Boolean(st?.ok);
+    } catch (e) {
+      mtprotoErr = String(e?.message || e);
+    }
+  }
+
+  let apiOk = false;
+  let apiErr = "";
+  const isBuiltIn = isBuiltInTeleDriveEndpoint(cfg.endpointUrl, requestOrigin);
+  if (cfg.endpointUrl && cfg.apiToken) {
+    if (isBuiltIn) {
+      apiOk = Boolean(cfg.apiToken && mtprotoOk);
+      if (!mtprotoOk && !apiErr) apiErr = mtprotoErr || "MTProto session is not connected.";
+    } else if (!isValidTeleCloudEndpoint(cfg.endpointUrl)) {
+      return { ok: false, status: "INVALID_URL", latencyMs: 0, error: "የTeleDrive Endpoint URL ትክክለኛ HTTPS መሆን አለበት።" };
+    } else {
+      const probePath = cfg.edition === "teldrive" ? "/api/auth/session" : "/api/v1/users/me";
+      try {
+        const res = await fetch(`${cfg.endpointUrl}${probePath}`, {
+          headers: { Authorization: `Bearer ${cfg.apiToken}`, Accept: "application/json" }
+        });
+        if (res.ok) apiOk = true;
+        else apiErr = `TeleDrive API HTTP ${res.status}`;
+      } catch (e) {
+        apiErr = String(e?.message || e);
+      }
+    }
+  }
+
+  let channelOk = false;
+  let channelErr = "";
+  if (cfg.botToken && cfg.channelId && cfg.channelId !== "me") {
+    try {
+      const chatRes = await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.botToken)}/getChat?chat_id=${encodeURIComponent(cfg.channelId)}`);
+      const chatData = await chatRes.json().catch(() => null);
+      if (chatRes.ok && chatData?.ok) channelOk = true;
+      else channelErr = chatData?.description || `Telegram Chat HTTP ${chatRes.status}`;
+    } catch (e) {
+      channelErr = String(e?.message || e);
+    }
+  }
+
+  const ok = Boolean(mtprotoOk || apiOk || channelOk);
+  return {
+    ok,
+    status: ok ? "HEALTHY" : "ERROR",
+    latencyMs: Date.now() - t0,
+    error: ok ? null : [mtprotoErr, apiErr, channelErr].filter(Boolean).join(" · ") || "TeleDrive verification failed."
+  };
+}
+
+async function telegramDeleteChannelMessage(botToken, chatId, messageId) {
+  if (!botToken || !chatId || messageId == null) return false;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/deleteMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: Number(messageId) })
+    });
+    const data = await res.json().catch(() => null);
+    return Boolean(res.ok && data?.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function deleteTeleDriveRemoteObject(env, row) {
+  if (!row) return;
+  const tdCfg = await getTeleDriveConfig(env).catch(() => null);
+  const tgCfg = await getTelegramConfig(env).catch(() => null);
+  const remoteFileId = String(row.teledriveFileId || "").trim();
+  const mtRef = parseMtprotoFileRef(remoteFileId);
+  if (mtRef && tdCfg?.hasMtproto) {
+    await mtprotoDeleteMessage({
+      apiId: tdCfg.apiId,
+      apiHash: tdCfg.apiHash,
+      sessionString: tdCfg.sessionString,
+      channelId: mtRef.channelId,
+      msgId: mtRef.msgId
+    }).catch(() => false);
+    return;
+  }
+  if (remoteFileId && !remoteFileId.startsWith("tgmsg:") && tdCfg?.endpointUrl && tdCfg?.apiToken && !isBuiltInTeleDriveEndpoint(tdCfg.endpointUrl) && isValidTeleCloudEndpoint(tdCfg.endpointUrl)) {
+    const delUrl = tdCfg.edition === "teldrive"
+      ? `${tdCfg.endpointUrl}/api/files/delete`
+      : `${tdCfg.endpointUrl}/api/v1/files/${encodeURIComponent(remoteFileId)}`;
+    try {
+      await fetch(delUrl, {
+        method: tdCfg.edition === "teldrive" ? "POST" : "DELETE",
+        headers: {
+          Authorization: `Bearer ${tdCfg.apiToken}`,
+          ...(tdCfg.edition === "teldrive" ? { "content-type": "application/json" } : {})
+        },
+        ...(tdCfg.edition === "teldrive" ? { body: JSON.stringify({ ids: [remoteFileId] }) } : {})
+      });
+    } catch {}
+  }
+  const msgId = row.remoteMsgId ?? row.telegramMessageId;
+  const chId = row.remoteChannelId || tdCfg?.channelId || tgCfg?.chatId;
+  const token = tdCfg?.botToken || tgCfg?.botToken;
+  if (token && chId && msgId != null) {
+    await telegramDeleteChannelMessage(token, chId, msgId);
+  }
+}
+
+async function uploadToTeleDriveStorage(env, tdCfg, { blob, fileName, mimeType, sha256Hash }, requestOrigin = "") {
+  let teledriveFileId = null;
+  let telegramFileId = null;
+  let remoteMsgId = null;
+  let remoteChannelId = tdCfg.channelId || null;
+
+  const useInternalMtproto = Boolean(
+    tdCfg.apiId &&
+      tdCfg.apiHash &&
+      tdCfg.sessionString &&
+      (!tdCfg.endpointUrl || isBuiltInTeleDriveEndpoint(tdCfg.endpointUrl, requestOrigin))
+  );
+
+  if (useInternalMtproto) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const mt = await mtprotoUploadSingleBuffer({
+      apiId: tdCfg.apiId,
+      apiHash: tdCfg.apiHash,
+      sessionString: tdCfg.sessionString,
+      channelId: tdCfg.channelId || "me",
+      buffer: bytes,
+      fileName,
+      mimeType,
+      caption: `${String(fileName || "").slice(0, 900)} | sha256:${String(sha256Hash || "").slice(0, 16)}`
+    });
+    teledriveFileId = mt.teledriveFileId;
+    remoteChannelId = mt.remoteChannelId;
+    remoteMsgId = mt.remoteMsgId;
+    return { teledriveFileId, telegramFileId, remoteChannelId, remoteMsgId, sha256Hash };
+  }
+
+  if (tdCfg.endpointUrl && tdCfg.apiToken && !isBuiltInTeleDriveEndpoint(tdCfg.endpointUrl, requestOrigin) && isValidTeleCloudEndpoint(tdCfg.endpointUrl)) {
+    try {
+      const form = new FormData();
+      form.append("file", blob, fileName);
+      form.append("name", fileName);
+      const endpoint = tdCfg.edition === "teldrive"
+        ? `${tdCfg.endpointUrl}/api/uploads/${encodeURIComponent(crypto.randomUUID())}?fileName=${encodeURIComponent(fileName)}&partName=${encodeURIComponent(fileName)}&partNo=1&totalParts=1`
+        : `${tdCfg.endpointUrl}/api/v1/files/upload`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tdCfg.apiToken}` },
+        body: form
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && (data?.id || data?.file?.id || data?.fileId)) {
+        teledriveFileId = String(data?.id || data?.file?.id || data?.fileId);
+      }
+    } catch {}
+  }
+
+  if (tdCfg.botToken && tdCfg.channelId && blob.size <= TELEGRAM_MAX_FILE_BYTES) {
+    const primaryMethod = detectTelegramUploadMethod(fileName, mimeType, blob.size);
+    const methods = primaryMethod.endpoint === "sendDocument" ? [primaryMethod] : [primaryMethod, { endpoint: "sendDocument", field: "document" }];
+    for (const methodCfg of methods) {
+      const form = new FormData();
+      form.append("chat_id", tdCfg.channelId);
+      form.append("caption", `${String(fileName || "").slice(0, 900)} | sha256:${String(sha256Hash || "").slice(0, 16)}`);
+      form.append(methodCfg.field, blob, fileName);
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tdCfg.botToken)}/${methodCfg.endpoint}`, {
+        method: "POST",
+        body: form
+      });
+      const data = await res.json().catch(() => null);
+      const fid = extractTelegramFileId(data?.result);
+      if (res.ok && data?.ok && fid) {
+        telegramFileId = String(fid);
+        remoteMsgId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
+        if (!teledriveFileId) teledriveFileId = `tgmsg:${remoteMsgId || telegramFileId}`;
+        break;
+      }
+    }
+  }
+
+  if (!teledriveFileId && !telegramFileId) {
+    throw new Error("ወደ TeleDrive ማስቀመጥ አልተቻለም። የTelegram MTProto Session ወይም የTeleDrive API Token ያረጋግጡ።");
+  }
+  return { teledriveFileId, telegramFileId, remoteChannelId, remoteMsgId, sha256Hash };
+}
+
+async function streamTeleDriveResponse(request, env, target, type, filename, requestOrigin = "") {
+  const fileId = String(target?.teledriveFileId || "").trim();
+  const tdCfg = await getTeleDriveConfig(env).catch(() => null);
+  const contentType = target?.mimeType || mimeFor(filename);
+
+  const mtRef = parseMtprotoFileRef(fileId) ||
+    (tdCfg?.hasMtproto && target?.remoteMsgId && (target?.remoteChannelId || tdCfg.channelId)
+      ? { channelId: String(target.remoteChannelId || tdCfg.channelId), msgId: Number(target.remoteMsgId) }
+      : null);
+
+  if (mtRef && tdCfg?.hasMtproto) {
+    const rangeHeader = request.headers.get("range");
+    let rangeStart = null;
+    let rangeEnd = null;
+    if (rangeHeader) {
+      const m = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+      if (m) {
+        rangeStart = m[1] ? Number(m[1]) : 0;
+        rangeEnd = m[2] ? Number(m[2]) : null;
+      }
+    }
+    const mtStream = await mtprotoOpenDownloadStream({
+      apiId: tdCfg.apiId,
+      apiHash: tdCfg.apiHash,
+      sessionString: tdCfg.sessionString,
+      channelId: mtRef.channelId,
+      msgId: mtRef.msgId,
+      rangeStart,
+      rangeEnd
+    });
+    const headers = new Headers();
+    headers.set("content-type", contentType || mtStream.mimeType);
+    headers.set("content-disposition", disposition(type, filename));
+    headers.set("cache-control", "private, no-store");
+    headers.set("x-content-type-options", "nosniff");
+    headers.set("content-security-policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'");
+    headers.set("accept-ranges", "bytes");
+    headers.set("content-length", String(mtStream.end - mtStream.start + 1));
+    if (mtStream.isPartial) {
+      headers.set("content-range", `bytes ${mtStream.start}-${mtStream.end}/${mtStream.totalSize}`);
+    }
+    return new Response(mtStream.stream, { status: mtStream.isPartial ? 206 : 200, headers });
+  }
+
+  if (fileId && !fileId.startsWith("tgmsg:") && !fileId.startsWith("mtproto:") && tdCfg?.endpointUrl && tdCfg?.apiToken && !isBuiltInTeleDriveEndpoint(tdCfg.endpointUrl, requestOrigin) && isValidTeleCloudEndpoint(tdCfg.endpointUrl)) {
+    const dlUrl = tdCfg.edition === "teldrive"
+      ? `${tdCfg.endpointUrl}/api/files/${encodeURIComponent(fileId)}/stream/${encodeURIComponent(filename)}`
+      : `${tdCfg.endpointUrl}/api/v1/files/download/${encodeURIComponent(fileId)}`;
+    const rangeHeader = request.headers.get("range");
+    const upstream = await fetch(dlUrl, {
+      headers: {
+        Authorization: `Bearer ${tdCfg.apiToken}`,
+        ...(rangeHeader ? { Range: rangeHeader } : {})
+      }
+    }).catch(() => null);
+    if (upstream && (upstream.ok || upstream.status === 206) && upstream.body) {
+      const headers = new Headers();
+      headers.set("content-type", upstream.headers.get("content-type") || contentType);
+      headers.set("content-disposition", disposition(type, filename));
+      headers.set("cache-control", "private, no-store");
+      headers.set("x-content-type-options", "nosniff");
+      headers.set("content-security-policy", "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'");
+      headers.set("accept-ranges", upstream.headers.get("accept-ranges") || "bytes");
+      const len = upstream.headers.get("content-length");
+      if (len) headers.set("content-length", len);
+      const cr = upstream.headers.get("content-range");
+      if (cr) headers.set("content-range", cr);
+      return new Response(upstream.body, { status: upstream.status, headers });
+    }
+  }
+  const tgId = rowTelegramFileId(target);
+  if (tgId) {
+    const bytes = await telegramChunkBytes(env, tgId, isPdfMimeOrName(filename, contentType));
+    return bytesRangeResponse(request, bytes, contentType, disposition(type, filename));
+  }
+  return null;
 }
 
 async function telegramChunkBytes(env, fileId, expectPdf = false) {
@@ -2555,10 +2995,18 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
     }
   }
 
+  const preferTeleDrive = isTeleDriveOwnedRecord(target) || url.searchParams.get("source") === "teledrive";
   const preferTeleCloud = url.searchParams.get("source") === "telecloud" || Boolean(target.telecloudObjectKey);
   const driveIds = [...new Set([...(Array.isArray(target.storageChunks) ? target.storageChunks.map((c) => c?.googleDriveFileId).filter(Boolean) : []), ...(Array.isArray(target.googleDriveFileIds) ? target.googleDriveFileIds.filter(Boolean) : []), extractGoogleDriveFileId(target)].filter(Boolean))];
   const contentType = target.mimeType || mimeFor(filename);
   const expectPdf = isPdfMimeOrName(filename, contentType);
+
+  if (preferTeleDrive) {
+    try {
+      const tdRes = await streamTeleDriveResponse(request, env, target, type, filename, url.origin);
+      if (tdRes) return tdRes;
+    } catch {}
+  }
 
   if (preferTeleCloud && (!driveIds.length || url.searchParams.get("source") === "telecloud")) {
     try {
@@ -2573,6 +3021,9 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
         const tcRes = await streamTeleCloudResponse(request, env, target, type, filename);
         if (tcRes) return tcRes;
       } catch {}
+    }
+    if (isTeleDriveOwnedRecord(target)) {
+      return err("ይህ TeleDrive ፋይል አልተገኘም።", 404);
     }
     // Attempt Telegram-to-Drive Re-hydration if permanent Telegram parts exist
     try {
@@ -2625,6 +3076,9 @@ function publicFileRecord(row, kind) {
   const resolvedTgId = rowTelegramFileId(row);
   const hasTelegram = Boolean(resolvedTgId);
   const hasTeleCloud = Boolean(typeof row.telecloudObjectKey === "string" && row.telecloudObjectKey.trim());
+  const hasTeleDrive = isTeleDriveOwnedRecord(row);
+  const providerId = row.providerId || (hasTeleDrive ? "TELEDRIVE" : hasTeleCloud ? "TELECLOUD" : hasDrive ? "DRIVE" : hasTelegram ? "TELEGRAM_BOT" : "DRIVE");
+  const retentionPolicy = row.retentionPolicy || (hasTeleDrive || hasTeleCloud || row.storageMode === "telegram_perm" || row.storageMode === "both_redundant" || row.expiresAt === null ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS");
   const backupMeta = {
     driveBackedUp: hasDrive,
     telegramBackedUp: hasTelegram,
@@ -2635,6 +3089,16 @@ function publicFileRecord(row, kind) {
     telecloudObjectKey: row.telecloudObjectKey || null,
     telecloudEtag: row.telecloudEtag || null,
     telecloudSizeBytes: row.telecloudSizeBytes != null ? Number(row.telecloudSizeBytes) : null,
+    teledriveBackedUp: hasTeleDrive,
+    teledriveFileId: row.teledriveFileId || null,
+    providerId,
+    providerEdition: row.providerEdition || null,
+    storageMode: row.storageMode || null,
+    retentionPolicy,
+    expiresAt: retentionPolicy === "UNTIL_UPLOADER_DELETED" ? null : (row.expiresAt ?? null),
+    remoteChannelId: row.remoteChannelId || null,
+    remoteMsgId: row.remoteMsgId != null ? Number(row.remoteMsgId) : null,
+    sha256Hash: row.sha256Hash || null,
     backupStatus: computeBackupStatus(row),
     restoreUrl: hasTelegram ? `/api/files/telegram-restore?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(row.id)}` : null
   };
@@ -2658,7 +3122,7 @@ async function createStoredFile(env, body, actor) {
     const name = safeName(body.originalFileName || "");
     if (!name || !drive) return null;
     const mime = body.mimeType || mimeFor(name);
-    return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: [{ chunkIndex: 0, byteLength: 0, telegramFileId: null, googleDriveFileId: drive }], telegramParts: [], telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null, telecloudBucket: null, telecloudObjectKey: null, telecloudEtag: null, telecloudSizeBytes: null, backupStatus: "drive_only", uploadId: null, driveId: body.driveId || "D1", storageMode: body.storageMode || "dual" };
+    return { fileUrl: "", fileName: name, resourceType: resourceType(name, mime, body.resourceType || body.fileType), storageChunks: [{ chunkIndex: 0, byteLength: 0, telegramFileId: null, googleDriveFileId: drive }], telegramParts: [], telegramFileId: null, telegramMessageId: null, telegramBackedUpAt: null, telecloudBucket: null, telecloudObjectKey: null, telecloudEtag: null, telecloudSizeBytes: null, teledriveFileId: null, providerId: "DRIVE", providerEdition: null, retentionPolicy: "TEMP_21_DAYS", remoteChannelId: null, remoteMsgId: null, sha256Hash: null, backupStatus: "drive_only", uploadId: null, driveId: body.driveId || "D1", storageMode: body.storageMode || "dual" };
   }
   const raw = await kvGet(env, "upload:" + uploadId);
   const stage = parsePayload(raw);
@@ -2675,6 +3139,9 @@ async function createStoredFile(env, body, actor) {
   }
   const name = preserveFileName(stage.originalName), mime = stage.mimeType || mimeFor(name);
   const primaryTgId = stage.telegramFileId || telegramParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
+  const resolvedMode = stage.storageMode || body.storageMode || "dual";
+  const resolvedProviderId = stage.providerId || (resolvedMode === "teledrive" ? "TELEDRIVE" : stage.telecloudObjectKey ? "TELECLOUD" : "DRIVE");
+  const resolvedRetention = stage.retentionPolicy || (resolvedProviderId === "TELEDRIVE" || resolvedMode === "teledrive" || resolvedMode === "telecloud" || resolvedMode === "both_redundant" || resolvedMode === "telegram_perm" || Boolean(stage.telecloudObjectKey) ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS");
   return {
     fileUrl: "",
     fileName: name,
@@ -2688,10 +3155,17 @@ async function createStoredFile(env, body, actor) {
     telecloudObjectKey: stage.telecloudObjectKey ?? null,
     telecloudEtag: stage.telecloudEtag ?? null,
     telecloudSizeBytes: stage.telecloudSizeBytes != null ? Number(stage.telecloudSizeBytes) : null,
+    teledriveFileId: stage.teledriveFileId ?? null,
+    providerId: resolvedProviderId,
+    providerEdition: stage.providerEdition ?? null,
+    retentionPolicy: resolvedRetention,
+    remoteChannelId: stage.remoteChannelId ?? null,
+    remoteMsgId: stage.remoteMsgId ?? null,
+    sha256Hash: stage.sha256Hash ?? null,
     backupStatus: computeBackupStatus({ ...stage, telegramFileId: primaryTgId }),
     uploadId,
-    driveId: stage.driveId || (stage.telecloudObjectKey ? "TELECLOUD" : "D1"),
-    storageMode: stage.storageMode || body.storageMode || "dual"
+    driveId: stage.driveId || (resolvedProviderId === "TELEDRIVE" ? "TELEDRIVE" : stage.telecloudObjectKey ? "TELECLOUD" : "D1"),
+    storageMode: resolvedMode
   };
 }
 
@@ -3812,6 +4286,84 @@ async function handler(request, env, ctx) {
     }
   }
 
+  // Built-in TeleDrive Bearer API routes (/api/teledrive/...)
+  if (path.startsWith("/api/teledrive/")) {
+    const tdCfg = await getTeleDriveConfig(env);
+    const authHdr = request.headers.get("authorization") || "";
+    const bearer = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+    if (!tdCfg.apiToken || !bearer || !constantTimeStringEqual(bearer, tdCfg.apiToken)) {
+      return err("Invalid or missing TeleDrive Bearer Token.", 401);
+    }
+    const subPath = path.slice("/api/teledrive".length);
+    if ((subPath === "/api/v1/users/me" || subPath === "/v1/users/me" || subPath === "/api/auth/session") && method === "GET") {
+      if (!tdCfg.hasMtproto) {
+        return err("Telegram MTProto session is not connected yet.", 503);
+      }
+      try {
+        const st = await mtprotoGetStatus({
+          apiId: tdCfg.apiId,
+          apiHash: tdCfg.apiHash,
+          sessionString: tdCfg.sessionString,
+          channelId: tdCfg.channelId || "me"
+        });
+        return json({ ok: true, id: st.account.id, phone: st.account.phone, username: st.account.username, name: st.account.name, channelId: st.channelId, maxFileBytes: TELEDRIVE_MAX_FILE_BYTES, edition: tdCfg.edition });
+      } catch (e) {
+        return err(String(e?.message || "TeleDrive MTProto check failed."), 502);
+      }
+    }
+    if ((subPath === "/api/v1/files/upload" || subPath === "/v1/files/upload") && method === "POST") {
+      if (!tdCfg.hasMtproto) return err("Telegram MTProto session is not connected yet.", 503);
+      const blob = body.file;
+      if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) return err("File is required.", 400);
+      const fileName = preserveFileName(body.name || body.originalFileName || blob.name || "file.bin");
+      const mimeType = String(body.mimeType || blob.type || mimeFor(fileName) || "application/octet-stream");
+      try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const sha256Hash = await sha256HexBytes(bytes);
+        const mt = await mtprotoUploadSingleBuffer({
+          apiId: tdCfg.apiId,
+          apiHash: tdCfg.apiHash,
+          sessionString: tdCfg.sessionString,
+          channelId: tdCfg.channelId || "me",
+          buffer: bytes,
+          fileName,
+          mimeType,
+          caption: `${fileName.slice(0, 900)} | sha256:${sha256Hash.slice(0, 16)}`
+        });
+        return json({ id: mt.teledriveFileId, file: { id: mt.teledriveFileId, name: fileName, size: bytes.byteLength, mimeType } }, 201);
+      } catch (e) {
+        return err(String(e?.message || "TeleDrive upload failed."), 502);
+      }
+    }
+    if ((subPath.startsWith("/api/v1/files/download/") || subPath.startsWith("/v1/files/download/")) && method === "GET") {
+      if (!tdCfg.hasMtproto) return err("Telegram MTProto session is not connected yet.", 503);
+      const fid = decodeURIComponent(subPath.split("/download/")[1] || "");
+      const mtRef = parseMtprotoFileRef(fid);
+      if (!mtRef) return err("Invalid TeleDrive file ID.", 400);
+      try {
+        const tdRes = await streamTeleDriveResponse(request, env, { teledriveFileId: fid, remoteChannelId: mtRef.channelId, remoteMsgId: mtRef.msgId }, "inline", "file", url.origin);
+        return tdRes || err("File not found.", 404);
+      } catch (e) {
+        return err(String(e?.message || "Download failed."), 502);
+      }
+    }
+    if ((subPath.startsWith("/api/v1/files/") || subPath.startsWith("/v1/files/")) && method === "DELETE") {
+      if (!tdCfg.hasMtproto) return err("Telegram MTProto session is not connected yet.", 503);
+      const fid = decodeURIComponent(subPath.split("/files/")[1] || "");
+      const mtRef = parseMtprotoFileRef(fid);
+      if (!mtRef) return err("Invalid TeleDrive file ID.", 400);
+      await mtprotoDeleteMessage({
+        apiId: tdCfg.apiId,
+        apiHash: tdCfg.apiHash,
+        sessionString: tdCfg.sessionString,
+        channelId: mtRef.channelId,
+        msgId: mtRef.msgId
+      }).catch(() => false);
+      return json({ ok: true, deleted: fid });
+    }
+    return err("Unsupported TeleDrive API route.", 404);
+  }
+
   // Public Auth Routes
   if (path === "/api/auth/register-student" && method === "POST") {
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
@@ -4069,7 +4621,7 @@ async function handler(request, env, ctx) {
     if (actor.role !== "head") return err("የስርዓት ማስተካከያዎችን መቀየር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
     const current = await getSystemSettings(env);
     const providerRaw = body.permanent_storage_provider !== undefined ? String(body.permanent_storage_provider).toUpperCase() : current.permanent_storage_provider;
-    const permanent_storage_provider = ["TELEGRAM", "TELECLOUD", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
+    const permanent_storage_provider = ["TELEGRAM", "TELECLOUD", "TELEDRIVE", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
     const rateLimitRaw = body.message_rate_limit_per_min !== undefined ? Number(body.message_rate_limit_per_min) : Number(current.message_rate_limit_per_min || 20);
     const message_rate_limit_per_min = Number.isFinite(rateLimitRaw) ? Math.max(1, Math.min(120, Math.round(rateLimitRaw))) : 20;
     const next = {
@@ -4085,11 +4637,16 @@ async function handler(request, env, ctx) {
       message_rate_limit_per_min,
       permanent_storage_provider,
       ...(body.telecloud_enabled !== undefined ? { telecloud_enabled: Boolean(body.telecloud_enabled) } : {}),
+      ...(body.teledrive_enabled !== undefined ? { teledrive_enabled: Boolean(body.teledrive_enabled) } : {}),
       updatedAt: now(),
       updatedBy: actor.fullName
     };
     await setDbSetting(env, "portal", next, actor.fullName);
     await kvPut(env, "meta:system_settings", JSON.stringify(next));
+    if (hasTiDbConfig(env) && body.permanent_storage_provider !== undefined) {
+      const defaultProviderId = permanent_storage_provider === "TELEDRIVE" ? "TELEDRIVE" : permanent_storage_provider === "TELECLOUD" ? "TELECLOUD" : "DRIVE";
+      await sql(env, "UPDATE storage_providers SET is_default = CASE WHEN id = ? THEN 1 ELSE 0 END, is_enabled = CASE WHEN id = ? THEN 1 ELSE is_enabled END, updated_by = ?, updated_at = ?", [defaultProviderId, defaultProviderId, actor.fullName, now()]).catch(() => {});
+    }
     if (body.telecloud_enabled !== undefined || body.permanent_storage_provider !== undefined) {
       const savedTc = (await getDbSetting(env, "telecloud_config").catch(() => null)) || parsePayload(await kvGet(env, "meta:telecloud_config")) || {};
       if (savedTc && typeof savedTc === "object") {
@@ -4102,6 +4659,20 @@ async function handler(request, env, ctx) {
         };
         await setDbSetting(env, "telecloud_config", syncedTc, actor.fullName).catch(() => {});
         await kvPut(env, "meta:telecloud_config", JSON.stringify(syncedTc)).catch(() => {});
+      }
+    }
+    if (body.teledrive_enabled !== undefined || body.permanent_storage_provider !== undefined) {
+      const savedTd = (await getDbSetting(env, "teledrive_config").catch(() => null)) || parsePayload(await kvGet(env, "meta:teledrive_config")) || {};
+      if (savedTd && typeof savedTd === "object") {
+        const syncedTd = {
+          ...savedTd,
+          ...(body.teledrive_enabled !== undefined ? { enabled: Boolean(body.teledrive_enabled) } : {}),
+          ...(body.permanent_storage_provider !== undefined ? { permanentStorageProvider: permanent_storage_provider } : {}),
+          updatedAt: now(),
+          updatedBy: actor.fullName
+        };
+        await setDbSetting(env, "teledrive_config", syncedTd, actor.fullName).catch(() => {});
+        await kvPut(env, "meta:teledrive_config", JSON.stringify(syncedTd)).catch(() => {});
       }
     }
     if (body.student_can_message_head !== undefined || body.student_can_message_members !== undefined) {
@@ -4893,6 +5464,367 @@ async function handler(request, env, ctx) {
     }
   }
 
+  // TeleDrive Automatic MTProto Login (api_id + api_hash + phone -> OTP -> auto Bearer Token & URL)
+  if (path === "/api/admin/teledrive/auth/send-code" && method === "POST") {
+    if (actor.role !== "head") return err("የTeleDrive MTProto ማረጋገጫ የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const existing = await getTeleDriveConfig(env);
+    const apiId = String(body.apiId ?? existing.apiId ?? "").trim();
+    const apiHash = String(body.apiHash ?? "").trim() || existing.apiHash;
+    const phoneNumber = String(body.phoneNumber ?? existing.phoneNumber ?? "").trim();
+    const preferredChannelId = String(body.channelId ?? existing.channelId ?? "").trim();
+    if (!apiId || !apiHash || !phoneNumber) {
+      return err("እባክዎ Telegram API ID፣ API Hash እና የስልክ ቁጥር ያስገቡ።", 400);
+    }
+    try {
+      const sent = await mtprotoSendLoginCode({ apiId, apiHash, phoneNumber });
+      const authSessionId = crypto.randomUUID();
+      await kvPut(
+        env,
+        `meta:td_auth:${authSessionId}`,
+        JSON.stringify({
+          apiId,
+          apiHash,
+          phoneNumber: sent.phoneNumber,
+          phoneCodeHash: sent.phoneCodeHash,
+          tempSession: sent.tempSession,
+          preferredChannelId,
+          actorId: actor.id,
+          createdAt: Date.now()
+        }),
+        { expirationTtl: 600 }
+      );
+      return json({
+        ok: true,
+        authSessionId,
+        phoneNumber: sent.phoneNumber,
+        message: "የማረጋገጫ ኮድ ወደ Telegram መተግበሪያዎ ተልኳል። እባክዎ ኮዱን ያስገቡ።"
+      });
+    } catch (e) {
+      return err(String(e?.message || "ወደ Telegram የማረጋገጫ ኮድ መላክ አልተቻለም።"), 502);
+    }
+  }
+
+  if (path === "/api/admin/teledrive/auth/verify-code" && method === "POST") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const authSessionId = String(body.authSessionId || "").trim();
+    const pending = authSessionId ? parsePayload(await kvGet(env, `meta:td_auth:${authSessionId}`)) : null;
+    if (!pending || pending.actorId !== actor.id) {
+      return err("የማረጋገጫ ክፍለ-ጊዜው አልፏል ወይም አልተገኘም። እባክዎ ኮዱን እንደገና ይላኩ።", 400);
+    }
+    try {
+      const result = await mtprotoVerifyLoginCode({
+        apiId: pending.apiId,
+        apiHash: pending.apiHash,
+        phoneNumber: pending.phoneNumber,
+        phoneCodeHash: pending.phoneCodeHash,
+        phoneCode: String(body.phoneCode || "").trim(),
+        password: String(body.password || ""),
+        tempSession: pending.tempSession,
+        preferredChannelId: String(body.channelId ?? pending.preferredChannelId ?? "").trim()
+      });
+
+      if (result.needsPassword) {
+        await kvPut(
+          env,
+          `meta:td_auth:${authSessionId}`,
+          JSON.stringify({ ...pending, tempSession: result.tempSession }),
+          { expirationTtl: 600 }
+        );
+        return json({ ok: false, needsPassword: true, authSessionId });
+      }
+
+      await kvDelete(env, `meta:td_auth:${authSessionId}`).catch(() => {});
+      const existing = await getTeleDriveConfig(env);
+      const generatedApiToken = generateTeleDriveBearerToken();
+      const autoEndpointUrl = `${url.origin}/api/teledrive`;
+      const finalEndpointUrl =
+        existing.endpointUrl && !isBuiltInTeleDriveEndpoint(existing.endpointUrl, url.origin)
+          ? existing.endpointUrl
+          : autoEndpointUrl;
+
+      const curSettings = await getSystemSettings(env);
+      const nextCfg = {
+        enabled: true,
+        edition: existing.edition || "senapati484",
+        endpointUrl: finalEndpointUrl,
+        apiToken: generatedApiToken,
+        botToken: existing.botToken || "",
+        channelId: result.channelId || existing.channelId || "me",
+        apiId: String(pending.apiId),
+        apiHash: String(pending.apiHash),
+        phoneNumber: result.account.phone || pending.phoneNumber,
+        sessionString: result.sessionString,
+        accountName: result.account.name,
+        accountUsername: result.account.username,
+        isPremiumTelegram: Boolean(result.account.premium),
+        permanentStorageProvider: "TELEDRIVE",
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+
+      await Promise.all([
+        setDbSetting(env, "teledrive_config", nextCfg, actor.fullName),
+        kvPut(env, "meta:teledrive_config", JSON.stringify(nextCfg))
+      ]);
+
+      const nextSettings = {
+        ...curSettings,
+        teledrive_enabled: true,
+        permanent_storage_provider: "TELEDRIVE",
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await setDbSetting(env, "portal", nextSettings, actor.fullName);
+      await kvPut(env, "meta:system_settings", JSON.stringify(nextSettings));
+      if (hasTiDbConfig(env)) {
+        await sql(env, "UPDATE storage_providers SET is_enabled = 1, is_default = 1, endpoint_url = ?, updated_by = ?, updated_at = ? WHERE id = 'TELEDRIVE'", [finalEndpointUrl, actor.fullName, now()]).catch(() => {});
+      }
+      await recordAuditLog(env, actor, "TELEDRIVE_MTPROTO_CONNECT", "teledrive_config", result.channelId, `Connected Telegram (${result.account.phone}) and auto-generated TeleDrive Bearer token`, traceId);
+
+      const fresh = await getTeleDriveConfig(env);
+      return json({
+        ok: true,
+        needsPassword: false,
+        generatedApiToken,
+        endpointUrl: finalEndpointUrl,
+        channelId: fresh.channelId,
+        account: result.account,
+        config: {
+          enabled: Boolean(fresh.enabled),
+          configured: Boolean(fresh.configured),
+          edition: fresh.edition,
+          endpointUrl: fresh.endpointUrl,
+          apiTokenConfigured: Boolean(fresh.apiToken),
+          apiTokenMask: maskSecret(fresh.apiToken),
+          botTokenConfigured: Boolean(fresh.botToken),
+          botTokenMask: maskSecret(fresh.botToken),
+          channelId: fresh.channelId,
+          apiIdConfigured: Boolean(fresh.apiId),
+          apiId: fresh.apiId,
+          apiHashConfigured: Boolean(fresh.apiHash),
+          apiHashMask: maskSecret(fresh.apiHash),
+          phoneNumber: fresh.phoneNumber,
+          mtprotoConnected: Boolean(fresh.hasMtproto),
+          accountName: fresh.accountName,
+          accountUsername: fresh.accountUsername,
+          isPremiumTelegram: fresh.isPremiumTelegram,
+          maxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+          maxFileLabel: "2 GB",
+          permanentStorageProvider: fresh.permanentStorageProvider,
+          source: fresh.source,
+          updatedAt: fresh.updatedAt,
+          updatedBy: fresh.updatedBy
+        },
+        settings: nextSettings
+      });
+    } catch (e) {
+      return err(String(e?.message || "የTelegram ማረጋገጫ አልተሳካም።"), 400);
+    }
+  }
+
+  if (path === "/api/admin/teledrive/token/rotate" && method === "POST") {
+    if (actor.role !== "head") return err("ፈቃድ የለዎትም።", 403);
+    const existing = await getTeleDriveConfig(env);
+    const generatedApiToken = generateTeleDriveBearerToken();
+    const autoEndpointUrl = `${url.origin}/api/teledrive`;
+    const finalEndpointUrl = existing.endpointUrl || autoEndpointUrl;
+    const nextCfg = {
+      enabled: existing.enabled,
+      edition: existing.edition || "senapati484",
+      endpointUrl: finalEndpointUrl,
+      apiToken: generatedApiToken,
+      botToken: existing.botToken || "",
+      channelId: existing.channelId || "me",
+      apiId: existing.apiId || "",
+      apiHash: existing.apiHash || "",
+      phoneNumber: existing.phoneNumber || "",
+      sessionString: existing.sessionString || "",
+      accountName: existing.accountName || null,
+      accountUsername: existing.accountUsername || null,
+      isPremiumTelegram: Boolean(existing.isPremiumTelegram),
+      permanentStorageProvider: existing.permanentStorageProvider || "TELEDRIVE",
+      updatedAt: now(),
+      updatedBy: actor.fullName
+    };
+    await Promise.all([
+      setDbSetting(env, "teledrive_config", nextCfg, actor.fullName),
+      kvPut(env, "meta:teledrive_config", JSON.stringify(nextCfg))
+    ]);
+    await recordAuditLog(env, actor, "TELEDRIVE_TOKEN_ROTATE", "teledrive_config", "token", "Generated new TeleDrive API Bearer Token", traceId);
+    const fresh = await getTeleDriveConfig(env);
+    return json({
+      ok: true,
+      generatedApiToken,
+      endpointUrl: finalEndpointUrl,
+      config: {
+        enabled: Boolean(fresh.enabled),
+        configured: Boolean(fresh.configured),
+        edition: fresh.edition,
+        endpointUrl: fresh.endpointUrl,
+        apiTokenConfigured: Boolean(fresh.apiToken),
+        apiTokenMask: maskSecret(fresh.apiToken),
+        botTokenConfigured: Boolean(fresh.botToken),
+        botTokenMask: maskSecret(fresh.botToken),
+        channelId: fresh.channelId,
+        apiIdConfigured: Boolean(fresh.apiId),
+        apiId: fresh.apiId,
+        apiHashConfigured: Boolean(fresh.apiHash),
+        apiHashMask: maskSecret(fresh.apiHash),
+        phoneNumber: fresh.phoneNumber,
+        mtprotoConnected: Boolean(fresh.hasMtproto),
+        accountName: fresh.accountName,
+        accountUsername: fresh.accountUsername,
+        isPremiumTelegram: fresh.isPremiumTelegram,
+        maxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+        maxFileLabel: "2 GB",
+        permanentStorageProvider: fresh.permanentStorageProvider,
+        source: fresh.source,
+        updatedAt: fresh.updatedAt,
+        updatedBy: fresh.updatedBy
+      }
+    });
+  }
+
+  // TeleDrive (senapati484/teledrive & tgdrive/teldrive) Permanent Storage Admin Config & Test
+  if (path === "/api/admin/teledrive-config/test" && method === "POST") {
+    if (actor.role !== "head") return err("የTeleDrive ግንኙነት መሞከር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const existing = await getTeleDriveConfig(env);
+    const edition = String(body.edition ?? existing.edition ?? "senapati484").toLowerCase() === "teldrive" ? "teldrive" : "senapati484";
+    const endpointUrl = String(body.endpointUrl ?? existing.endpointUrl ?? "").trim().replace(/\/+$/, "");
+    const apiToken = String(body.apiToken ?? "").trim() || existing.apiToken;
+    const botToken = String(body.botToken ?? "").trim() || existing.botToken;
+    const channelId = String(body.channelId ?? existing.channelId ?? "").trim();
+    const probeCfg = {
+      ...existing,
+      enabled: true,
+      configured: Boolean(existing.hasMtproto || (endpointUrl && apiToken) || (botToken && channelId)),
+      edition,
+      endpointUrl,
+      apiToken,
+      botToken,
+      channelId
+    };
+    const probe = await probeTeleDriveConnection(env, probeCfg, url.origin);
+    return json({ ...probe, edition, endpointUrl, channelId, mtprotoConnected: Boolean(existing.hasMtproto), maxFileBytes: TELEDRIVE_MAX_FILE_BYTES, checkedAt: now() }, probe.ok ? 200 : 502);
+  }
+
+  if (path === "/api/admin/teledrive-config") {
+    if (actor.role !== "head") return err("የTeleDrive ማስተካከያዎችን ማየት የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
+    const serializeTeleDrive = (cfg) => ({
+      enabled: Boolean(cfg.enabled),
+      configured: Boolean(cfg.configured),
+      edition: cfg.edition || "senapati484",
+      endpointUrl: cfg.endpointUrl || "",
+      apiTokenConfigured: Boolean(cfg.apiToken),
+      apiTokenMask: maskSecret(cfg.apiToken),
+      botTokenConfigured: Boolean(cfg.botToken),
+      botTokenMask: maskSecret(cfg.botToken),
+      channelId: cfg.channelId || "",
+      apiIdConfigured: Boolean(cfg.apiId),
+      apiId: cfg.apiId || "",
+      apiHashConfigured: Boolean(cfg.apiHash),
+      apiHashMask: maskSecret(cfg.apiHash),
+      phoneNumber: cfg.phoneNumber || "",
+      mtprotoConnected: Boolean(cfg.hasMtproto),
+      accountName: cfg.accountName || null,
+      accountUsername: cfg.accountUsername || null,
+      isPremiumTelegram: Boolean(cfg.isPremiumTelegram),
+      maxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+      maxFileLabel: "2 GB",
+      permanentStorageProvider: cfg.permanentStorageProvider || "TELEGRAM",
+      source: cfg.source || "none",
+      updatedAt: cfg.updatedAt,
+      updatedBy: cfg.updatedBy
+    });
+
+    if (method === "GET") {
+      return json({ config: serializeTeleDrive(await getTeleDriveConfig(env)) });
+    }
+    if (method === "DELETE") {
+      await deleteDbSetting(env, "teledrive_config");
+      await kvDelete(env, "meta:teledrive_config");
+      const curSettings = await getSystemSettings(env);
+      const nextSettings = {
+        ...curSettings,
+        teledrive_enabled: false,
+        permanent_storage_provider: curSettings.permanent_storage_provider === "TELEDRIVE" ? "TELEGRAM" : curSettings.permanent_storage_provider,
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await setDbSetting(env, "portal", nextSettings, actor.fullName);
+      await kvPut(env, "meta:system_settings", JSON.stringify(nextSettings));
+      await recordAuditLog(env, actor, "TELEDRIVE_CONFIG_CLEAR", "teledrive_config", "global", "Cleared admin TeleDrive config", traceId);
+      return json({ ok: true, config: serializeTeleDrive(await getTeleDriveConfig(env)), settings: nextSettings });
+    }
+    if (method === "POST" || method === "PUT") {
+      const existing = await getTeleDriveConfig(env);
+      const enabled = body.enabled !== undefined ? Boolean(body.enabled) : existing.enabled;
+      const edition = String(body.edition ?? existing.edition ?? "senapati484").toLowerCase() === "teldrive" ? "teldrive" : "senapati484";
+      let endpointUrl = typeof body.endpointUrl === "string" ? body.endpointUrl.trim().replace(/\/+$/, "") : existing.endpointUrl;
+      let apiToken = (typeof body.apiToken === "string" ? body.apiToken.trim() : "") || existing.apiToken;
+      const botToken = (typeof body.botToken === "string" ? body.botToken.trim() : "") || existing.botToken;
+      const channelId = typeof body.channelId === "string" ? body.channelId.trim() : existing.channelId;
+      const apiId = typeof body.apiId === "string" && body.apiId.trim() ? body.apiId.trim() : existing.apiId;
+      const apiHash = typeof body.apiHash === "string" && body.apiHash.trim() ? body.apiHash.trim() : existing.apiHash;
+      const phoneNumber = typeof body.phoneNumber === "string" && body.phoneNumber.trim() ? body.phoneNumber.trim() : existing.phoneNumber;
+      const curSettings = await getSystemSettings(env);
+      const providerRaw = body.permanentStorageProvider ?? body.permanent_storage_provider ?? curSettings.permanent_storage_provider ?? "TELEGRAM";
+      const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "TELEDRIVE", "BOTH_REDUNDANT"].includes(String(providerRaw).toUpperCase())
+        ? String(providerRaw).toUpperCase()
+        : "TELEGRAM";
+
+      if (existing.hasMtproto && !endpointUrl) {
+        endpointUrl = `${url.origin}/api/teledrive`;
+      }
+      if (existing.hasMtproto && !apiToken) {
+        apiToken = generateTeleDriveBearerToken();
+      }
+      if (!isValidTeleDriveEndpointOrBuiltIn(endpointUrl, url.origin)) {
+        return err("ትክክለኛ HTTPS የTeleDrive Endpoint URL (ወይም የስርዓቱን /api/teledrive) ያስገቡ።", 400);
+      }
+      if (enabled && !existing.hasMtproto && !(endpointUrl && apiToken) && !(botToken && channelId)) {
+        return err("TeleDrive ለማንቃት Telegram MTProto (OTP) ወይም Endpoint + Token ወይም Bot Token + Channel ID ያስፈልጋል።", 400);
+      }
+
+      const nextCfg = {
+        enabled,
+        edition,
+        endpointUrl,
+        apiToken,
+        botToken,
+        channelId,
+        apiId,
+        apiHash,
+        phoneNumber,
+        sessionString: existing.sessionString || "",
+        accountName: existing.accountName || null,
+        accountUsername: existing.accountUsername || null,
+        isPremiumTelegram: Boolean(existing.isPremiumTelegram),
+        permanentStorageProvider,
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await Promise.all([
+        setDbSetting(env, "teledrive_config", nextCfg, actor.fullName),
+        kvPut(env, "meta:teledrive_config", JSON.stringify(nextCfg))
+      ]);
+      const nextSettings = {
+        ...curSettings,
+        teledrive_enabled: enabled,
+        permanent_storage_provider: permanentStorageProvider,
+        updatedAt: now(),
+        updatedBy: actor.fullName
+      };
+      await setDbSetting(env, "portal", nextSettings, actor.fullName);
+      await kvPut(env, "meta:system_settings", JSON.stringify(nextSettings));
+      if (hasTiDbConfig(env)) {
+        await sql(env, "UPDATE storage_providers SET is_enabled = ?, endpoint_url = ?, updated_by = ?, updated_at = ? WHERE id = 'TELEDRIVE'", [enabled ? 1 : 0, endpointUrl || null, actor.fullName, now()]).catch(() => {});
+      }
+      await recordAuditLog(env, actor, "TELEDRIVE_CONFIG_UPDATE", "teledrive_config", edition, `enabled=${enabled} provider=${permanentStorageProvider}`, traceId);
+      return json({ ok: true, config: serializeTeleDrive(await getTeleDriveConfig(env)), settings: nextSettings });
+    }
+  }
+
   // Supreme Head Diagnostics & Fault Localization
   if (path === "/api/admin/diagnostics" && (method === "GET" || method === "POST")) {
     if (actor.role !== "head") return err("የስርዓት ጤና መመርመሪያን ለማየት የዋና ሀላፊ ፈቃድ ያስፈልጋል።", 403);
@@ -4902,9 +5834,10 @@ async function handler(request, env, ctx) {
     const driveResults = infraSnap.drives;
     const driveConfigs = await resolveDriveConfigs(env);
 
-    const [tgCfg, tcCfg, otpCfg, allResources, allMaterials, allReports] = await Promise.all([
+    const [tgCfg, tcCfg, tdCfg, otpCfg, allResources, allMaterials, allReports] = await Promise.all([
       getTelegramConfig(env),
       getTeleCloudConfig(env),
+      getTeleDriveConfig(env),
       getOtpEmailConfig(env),
       all(env, "resources").catch(() => []),
       all(env, "materials").catch(() => []),
@@ -4913,6 +5846,7 @@ async function handler(request, env, ctx) {
     const trackedRows = [...allResources, ...allMaterials, ...allReports];
     const telegramBackedUpCount = trackedRows.filter((r) => Boolean(rowTelegramFileId(r))).length;
     const telecloudBackedUpCount = trackedRows.filter((r) => Boolean(typeof r?.telecloudObjectKey === "string" && r.telecloudObjectKey.trim())).length;
+    const teledriveBackedUpCount = trackedRows.filter((r) => isTeleDriveOwnedRecord(r)).length;
     const tgToken = tgCfg.botToken;
     const tgChatId = tgCfg.chatId;
     let telegram = {
@@ -4967,6 +5901,26 @@ async function handler(request, env, ctx) {
       }
     }
 
+    let teledrive = {
+      enabled: Boolean(tdCfg.enabled),
+      configured: Boolean(tdCfg.configured),
+      ok: false,
+      edition: tdCfg.edition || "senapati484",
+      endpointUrl: tdCfg.endpointUrl || "",
+      channelId: tdCfg.channelId || "",
+      mtprotoConnected: Boolean(tdCfg.hasMtproto),
+      accountLabel: tdCfg.accountName ? `${tdCfg.accountName}${tdCfg.phoneNumber ? ` (${tdCfg.phoneNumber})` : ""}` : (tdCfg.phoneNumber || null),
+      maxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+      latencyMs: 0,
+      status: tdCfg.configured ? (tdCfg.enabled ? "CONFIGURED" : "DISABLED") : "NOT_CONFIGURED",
+      error: null,
+      backedUpCount: teledriveBackedUpCount
+    };
+    if (tdCfg.configured && runProbe) {
+      const tdProbe = await probeTeleDriveConnection(env, tdCfg, url.origin);
+      teledrive = { ...teledrive, ...tdProbe };
+    }
+
     const healthLogs = hasTiDbConfig(env)
       ? await sql(env, "SELECT * FROM senbet_system_health_logs ORDER BY created_at DESC LIMIT 80")
       : (parsePayload(await kvGet(env, "meta:health_logs")) || []).slice(0, 80);
@@ -4979,6 +5933,7 @@ async function handler(request, env, ctx) {
       pool: infraSnap.pool,
       telegram,
       telecloud,
+      teledrive,
       resendConfigured: Boolean(otpCfg.resendApiKey),
       gasOtpConfigured: Boolean(otpCfg.gasOtpUrl || driveConfigs.length > 0),
       tidbConfigured: hasTiDbConfig(env),
@@ -5744,23 +6699,308 @@ async function handler(request, env, ctx) {
     }, 201);
   }
 
+  if (path === "/api/files/teledrive/upload-init" && method === "POST") {
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) {
+      return err("ፈቃድ የለዎትም።", 403);
+    }
+    const tdCfg = await getTeleDriveConfig(env);
+    if (!tdCfg.enabled || !tdCfg.configured) {
+      return err("የTeleDrive ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
+    }
+    if (!tdCfg.hasMtproto) {
+      return err("እስከ 2 GB ፋይል ለመጫን መጀመሪያ በTeleDrive ክፍል ውስጥ በTelegram API ID + Hash + ስልክ (OTP) ይግቡ።", 503);
+    }
+    const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
+    const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName);
+    const mimeType = String(body.mimeType || mimeFor(originalName) || "application/octet-stream").trim();
+    const fileSize = Number(body.fileSize || 0);
+    if (!Number.isFinite(fileSize) || fileSize <= 0) return err("የፋይሉ መጠን ከ 0 በላይ መሆን አለበት።", 400);
+    const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTeledrive: true });
+    if (validation.error) return err(validation.error, 413);
+
+    const targetDeptId = String(body.deptId || (actor.role === "dept_head" ? actor.department : "") || "").trim();
+    if (targetDeptId) {
+      const perms = await getDeptPermission(env, targetDeptId);
+      const cat = filePermissionCategory(originalName, mimeType);
+      const allowed = cat === "pdf" ? perms.allowPdf : cat === "excel" ? perms.allowExcel : cat === "ppt" ? perms.allowPpt : cat === "audio" ? perms.allowAudio : cat === "video" ? perms.allowVideo : perms.allowDoc;
+      if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
+    }
+
+    const httpChunkSize = TELEDRIVE_HTTP_CHUNK_BYTES; // 4 MiB = 8 * 512 KiB MTProto parts
+    const totalHttpChunks = Math.max(1, Math.ceil(fileSize / httpChunkSize));
+    const totalTgParts = Math.max(1, Math.ceil(fileSize / TELEDRIVE_TG_PART_BYTES));
+    const isBig = fileSize > TELEDRIVE_BIG_FILE_THRESHOLD;
+    const tgFileId = randomTelegramFileIdString();
+
+    const stageData = {
+      uploadId,
+      userId: actor.id,
+      originalName,
+      mimeType,
+      fileSize,
+      totalChunks: totalHttpChunks,
+      httpChunkSize,
+      totalTgParts,
+      tgFileId,
+      isBig,
+      uploadedChunkIndices: [],
+      driveId: "TELEDRIVE",
+      providerId: "TELEDRIVE",
+      providerEdition: tdCfg.edition,
+      storageMode: "teledrive",
+      retentionPolicy: "UNTIL_UPLOADER_DELETED",
+      remoteChannelId: tdCfg.channelId || "me",
+      teledriveFileId: null,
+      telegramFileId: null,
+      finalized: false,
+      backupStatus: "uploading_teledrive",
+      createdAt: Date.now()
+    };
+    await kvPut(env, "upload:" + uploadId, JSON.stringify(stageData), { expirationTtl: 86400 });
+    return json({
+      ok: true,
+      uploadId,
+      chunkSize: httpChunkSize,
+      totalChunks: totalHttpChunks,
+      totalTgParts,
+      maxFileBytes: TELEDRIVE_MAX_FILE_BYTES
+    }, 201);
+  }
+
+  if (path === "/api/files/teledrive/upload-chunk" && method === "POST") {
+    const tdCfg = await getTeleDriveConfig(env);
+    if (!tdCfg.enabled || !tdCfg.hasMtproto) {
+      return err("የTeleDrive MTProto ክፍለ-ጊዜ አልነቃም።", 503);
+    }
+    const uploadId = String(body.uploadId || url.searchParams.get("uploadId") || "").trim();
+    const chunkIndex = Number(body.chunkIndex ?? url.searchParams.get("chunkIndex"));
+    const stageKey = "upload:" + uploadId;
+    const stage = uploadId ? parsePayload(await kvGet(env, stageKey)) : null;
+    if (!stage || stage.userId !== actor.id || stage.storageMode !== "teledrive") {
+      return err("የመጫኛ ክፍለ-ጊዜው አልተገኘም።", 404);
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= Number(stage.totalChunks || 1)) {
+      return err("የክፍል ቁጥር (chunkIndex) ትክክል አይደለም።", 400);
+    }
+    let blob = body.file;
+    if (!blob && typeof body.base64 === "string") {
+      try { blob = new Blob([bytesFromBase64(body.base64)], { type: "application/octet-stream" }); } catch { return err("Base64 ትክክል አይደለም።", 400); }
+    }
+    if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) {
+      return err("ባዶ የፋይል ክፍል መጫን አይቻልም።", 400);
+    }
+    if (blob.size > TELEDRIVE_HTTP_CHUNK_BYTES + 1024) {
+      return err("የፋይል ክፍሉ መጠን ከ 4 MB በላይ ነው።", 413);
+    }
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    try {
+      const saved = await mtprotoSaveFileChunkParts({
+        apiId: tdCfg.apiId,
+        apiHash: tdCfg.apiHash,
+        sessionString: tdCfg.sessionString,
+        tgFileId: stage.tgFileId,
+        chunkIndex,
+        httpChunkSize: Number(stage.httpChunkSize || TELEDRIVE_HTTP_CHUNK_BYTES),
+        totalTgParts: Number(stage.totalTgParts || 1),
+        isBig: Boolean(stage.isBig),
+        bytes
+      });
+      const setIdx = new Set(Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices : []);
+      setIdx.add(chunkIndex);
+      stage.uploadedChunkIndices = [...setIdx].sort((a, b) => a - b);
+      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
+      return json({
+        ok: true,
+        chunkIndex,
+        uploadedChunks: stage.uploadedChunkIndices.length,
+        totalChunks: stage.totalChunks,
+        savedParts: saved.savedParts
+      });
+    } catch (e) {
+      return err(String(e?.message || "የTeleDrive ክፍል መጫን አልተሳካም።"), 502);
+    }
+  }
+
+  if (path === "/api/files/teledrive/upload-complete" && method === "POST") {
+    const tdCfg = await getTeleDriveConfig(env);
+    if (!tdCfg.enabled || !tdCfg.hasMtproto) {
+      return err("የTeleDrive MTProto ክፍለ-ጊዜ አልነቃም።", 503);
+    }
+    const uploadId = String(body.uploadId || "").trim();
+    const stageKey = "upload:" + uploadId;
+    const stage = uploadId ? parsePayload(await kvGet(env, stageKey)) : null;
+    if (!stage || stage.userId !== actor.id || stage.storageMode !== "teledrive") {
+      return err("የመጫኛ ክፍለ-ጊዜው አልተገኘም።", 404);
+    }
+    const uploadedCount = Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices.length : 0;
+    if (uploadedCount < Number(stage.totalChunks || 1)) {
+      return err(`ሁሉም የፋይሉ ክፍሎች አልተጫኑም (${uploadedCount}/${stage.totalChunks})።`, 400);
+    }
+    const sha256Hash = String(body.sha256Hash || "").trim() || "";
+    try {
+      const completed = await mtprotoCompleteFileUpload({
+        apiId: tdCfg.apiId,
+        apiHash: tdCfg.apiHash,
+        sessionString: tdCfg.sessionString,
+        channelId: stage.remoteChannelId || tdCfg.channelId || "me",
+        tgFileId: stage.tgFileId,
+        totalTgParts: Number(stage.totalTgParts || 1),
+        isBig: Boolean(stage.isBig),
+        fileName: stage.originalName,
+        mimeType: stage.mimeType,
+        caption: `${String(stage.originalName || "").slice(0, 900)}${sha256Hash ? ` | sha256:${sha256Hash.slice(0, 16)}` : ""}`
+      });
+      stage.teledriveFileId = completed.teledriveFileId;
+      stage.remoteChannelId = completed.remoteChannelId;
+      stage.remoteMsgId = completed.remoteMsgId;
+      stage.sha256Hash = sha256Hash || null;
+      stage.chunks = [{
+        chunkIndex: 0,
+        byteLength: stage.fileSize,
+        driveId: "TELEDRIVE",
+        googleDriveFileId: null,
+        telegramFileId: null,
+        teledriveFileId: completed.teledriveFileId
+      }];
+      stage.finalized = true;
+      stage.finalizedAt = Date.now();
+      stage.backupStatus = "teledrive_backed_up";
+      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
+      return json({
+        ok: true,
+        uploadId,
+        originalFileName: stage.originalName,
+        mimeType: stage.mimeType,
+        fileSize: stage.fileSize,
+        providerId: "TELEDRIVE",
+        providerEdition: tdCfg.edition,
+        retentionPolicy: "UNTIL_UPLOADER_DELETED",
+        teledriveFileId: completed.teledriveFileId,
+        telegramFileId: null,
+        remoteChannelId: completed.remoteChannelId,
+        remoteMsgId: completed.remoteMsgId,
+        sha256Hash: stage.sha256Hash,
+        backupStatus: "teledrive_backed_up"
+      });
+    } catch (e) {
+      return err(String(e?.message || "TeleDrive ፋይሉን ማጠናቀቅ አልተቻለም።"), 502);
+    }
+  }
+
+  if (path === "/api/files/teledrive/upload" && method === "POST") {
+    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) {
+      return err("ፈቃድ የለዎትም።", 403);
+    }
+    const tdCfg = await getTeleDriveConfig(env);
+    if (!tdCfg.enabled || !tdCfg.configured) {
+      return err("የTeleDrive ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
+    }
+    let blob = body.file;
+    if (!blob && typeof body.base64 === "string") {
+      try { blob = new Blob([bytesFromBase64(body.base64)], { type: body.mimeType || "application/octet-stream" }); } catch { return err("Base64 ፋይሉ ትክክል አይደለም።", 400); }
+    }
+    if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) {
+      return err("እባክዎ ባዶ ያልሆነ ፋይል ያስገቡ።", 400);
+    }
+    const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
+    const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName || blob.name);
+    const mimeType = String(body.mimeType || blob.type || mimeFor(originalName) || "application/octet-stream").trim();
+    const fileSize = blob.size;
+    const allowLargeTd = Boolean(tdCfg.hasMtproto || (tdCfg.endpointUrl && tdCfg.apiToken));
+    const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTeledrive: allowLargeTd });
+    if (validation.error) return err(validation.error, 413);
+
+    const targetDeptId = String(body.deptId || (actor.role === "dept_head" ? actor.department : "") || "").trim();
+    if (targetDeptId) {
+      const perms = await getDeptPermission(env, targetDeptId);
+      const cat = filePermissionCategory(originalName, mimeType);
+      const allowed = cat === "pdf" ? perms.allowPdf : cat === "excel" ? perms.allowExcel : cat === "ppt" ? perms.allowPpt : cat === "audio" ? perms.allowAudio : cat === "video" ? perms.allowVideo : perms.allowDoc;
+      if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
+    }
+
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const sha256Hash = await sha256HexBytes(bytes);
+    let storedTd;
+    try {
+      storedTd = await uploadToTeleDriveStorage(env, tdCfg, { blob: new Blob([bytes], { type: mimeType }), fileName: originalName, mimeType, sha256Hash }, url.origin);
+    } catch (e) {
+      return err(String(e?.message || "ወደ TeleDrive መጫን አልተቻለም።"), 502);
+    }
+
+    const stageKey = "upload:" + uploadId;
+    const stageData = {
+      uploadId,
+      userId: actor.id,
+      originalName,
+      mimeType,
+      fileSize,
+      totalChunks: 1,
+      driveId: "TELEDRIVE",
+      providerId: "TELEDRIVE",
+      providerEdition: tdCfg.edition,
+      storageMode: "teledrive",
+      retentionPolicy: "UNTIL_UPLOADER_DELETED",
+      teledriveFileId: storedTd.teledriveFileId,
+      telegramFileId: storedTd.telegramFileId,
+      telegramMessageId: storedTd.remoteMsgId,
+      telegramBackedUpAt: storedTd.telegramFileId ? now() : null,
+      remoteChannelId: storedTd.remoteChannelId,
+      remoteMsgId: storedTd.remoteMsgId,
+      sha256Hash,
+      chunks: [{ chunkIndex: 0, byteLength: fileSize, driveId: "TELEDRIVE", googleDriveFileId: null, telegramFileId: storedTd.telegramFileId, teledriveFileId: storedTd.teledriveFileId }],
+      telegramParts: storedTd.telegramFileId ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: storedTd.telegramFileId }] : [],
+      telegramPartCount: storedTd.telegramFileId ? 1 : 0,
+      telegramPermanent: true,
+      finalized: true,
+      finalizedAt: Date.now(),
+      backupStatus: "teledrive_backed_up",
+      createdAt: Date.now()
+    };
+    await kvPut(env, stageKey, JSON.stringify(stageData), { expirationTtl: 86400 });
+
+    return json({
+      ok: true,
+      uploadId,
+      originalFileName: originalName,
+      mimeType,
+      fileSize,
+      providerId: "TELEDRIVE",
+      providerEdition: tdCfg.edition,
+      retentionPolicy: "UNTIL_UPLOADER_DELETED",
+      teledriveFileId: storedTd.teledriveFileId,
+      telegramFileId: storedTd.telegramFileId,
+      remoteChannelId: storedTd.remoteChannelId,
+      remoteMsgId: storedTd.remoteMsgId,
+      sha256Hash,
+      backupStatus: "teledrive_backed_up"
+    }, 201);
+  }
+
   if (path === "/api/files/upload-config" && method === "GET") {
     const allowedCaller = UPLOADER_ROLES.includes(actor.role) || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
-    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, drives: [] });
+    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: TELEDRIVE_MAX_FILE_BYTES, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, drives: [] });
     const configs = await resolveDriveConfigs(env);
     const tgCfg = await getTelegramConfig(env);
     const tcCfg = await getTeleCloudConfig(env);
+    const tdCfg = await getTeleDriveConfig(env);
     const settings = await getSystemSettings(env);
     const driveEnabled = configs.length > 0;
     const telegramEnabled = Boolean(tgCfg.botToken && tgCfg.chatId && tgCfg.telegramBackupEnabled !== false);
     const telecloudEnabled = Boolean(tcCfg.enabled && tcCfg.configured);
+    const teledriveEnabled = Boolean(tdCfg.enabled && tdCfg.configured);
     const permanentStorageProvider = settings.permanent_storage_provider || tcCfg.permanentStorageProvider || "TELEGRAM";
     return json({
-      enabled: driveEnabled || telecloudEnabled,
+      enabled: driveEnabled || telecloudEnabled || teledriveEnabled,
       directUpload: driveEnabled,
       driveEnabled,
       telegramEnabled,
       telecloudEnabled,
+      teledriveEnabled,
+      teledriveMtprotoConnected: Boolean(tdCfg.hasMtproto),
+      teledriveMaxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+      teledriveEdition: tdCfg.edition,
       permanentStorageProvider,
       telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
       serverMediaSplit: false,
@@ -5977,7 +7217,7 @@ async function handler(request, env, ctx) {
   }
 
   // Users CRUD
-  const idMatch = path.match(/^\/api\/(users|resources|exams|reports|directives|dept-materials|departments\/materials|departments\/reports)\/(\d+)$/);
+  const idMatch = path.match(/^\/api\/(users|resources|exams|reports|directives|materials|dept-materials|departments\/materials|departments\/reports)\/(\d+)$/);
   if (path === "/api/users" && method === "GET") {
     const [users, presenceMap] = await Promise.all([
       all(env, "users"),
@@ -6098,10 +7338,23 @@ async function handler(request, env, ctx) {
     const tgParts = Array.isArray(file.telegramParts) ? file.telegramParts : [];
     const primaryTgId = file.telegramFileId || tgParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
     const id = await nextId(env, "resources");
+    const isPermanentNoExpiry = Boolean(
+      file.retentionPolicy === "UNTIL_UPLOADER_DELETED" ||
+      file.providerId === "TELEDRIVE" ||
+      file.storageMode === "teledrive" ||
+      file.storageMode === "telecloud" ||
+      file.storageMode === "both_redundant" ||
+      file.storageMode === "telegram_perm" ||
+      file.telecloudObjectKey ||
+      file.teledriveFileId
+    );
     const r = {
       id, title: String(body.title).trim(), description: String(body.description || "").trim(),
       resourceType: file.resourceType, fileUrl: "", fileName: file.fileName, storageChunks: file.storageChunks,
       uploadId: file.uploadId, driveId: file.driveId || "D1", storageMode: file.storageMode || "dual",
+      providerId: file.providerId || "DRIVE",
+      providerEdition: file.providerEdition || null,
+      retentionPolicy: isPermanentNoExpiry ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS",
       googleDriveFileIds: file.storageChunks.map((c) => c.googleDriveFileId || null),
       telegramFileId: primaryTgId,
       telegramMessageId: file.telegramMessageId ?? null,
@@ -6112,9 +7365,13 @@ async function handler(request, env, ctx) {
       telecloudObjectKey: file.telecloudObjectKey ?? null,
       telecloudEtag: file.telecloudEtag ?? null,
       telecloudSizeBytes: file.telecloudSizeBytes != null ? Number(file.telecloudSizeBytes) : null,
+      teledriveFileId: file.teledriveFileId ?? null,
+      remoteChannelId: file.remoteChannelId ?? null,
+      remoteMsgId: file.remoteMsgId ?? null,
+      sha256Hash: file.sha256Hash ?? null,
       backupStatus: file.backupStatus || computeBackupStatus({ ...file, telegramFileId: primaryTgId }),
       targetGrade: grade, targetDivision: div, uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename,
-      createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
+      createdAt: now(), expiresAt: isPermanentNoExpiry ? null : Date.now() + FILE_TTL_MS
     };
     await put(env, "resources", r);
     return json({ resource: { ...publicFileRecord(r, "resource"), uploaderName: actor.fullName, uploaderRole: actor.role } }, 201);
@@ -6122,7 +7379,14 @@ async function handler(request, env, ctx) {
   if (idMatch && idMatch[1] === "resources" && method === "DELETE") {
     const id = Number(idMatch[2]), r = await get(env, "resources", id);
     if (!r) return err("ግብአቱ አልተገኘም።", 404);
-    if (!["head", "deputy"].includes(actor.role) && r.uploadedBy !== actor.id) return err("ፈቃድ የለዎትም።", 403);
+    if (isTeleDriveOwnedRecord(r)) {
+      if (Number(r.uploadedBy) !== Number(actor.id)) {
+        return err("ይህ TeleDrive ፋይል እስኪሰረዝ ድረስ የሚቆይ ሲሆን መሰረዝ የሚችለው የጫነው ተጠቃሚ ብቻ ነው።", 403);
+      }
+      await deleteTeleDriveRemoteObject(env, r).catch(() => {});
+    } else if (!["head", "deputy"].includes(actor.role) && r.uploadedBy !== actor.id) {
+      return err("ፈቃድ የለዎትም።", 403);
+    }
     try { await trashGoogleDriveFile(env, r); } catch {}
     await remove(env, "resources", id);
     return json({ ok: true });
@@ -6233,9 +7497,23 @@ async function handler(request, env, ctx) {
     const id = await nextId(env, "reports");
     const tgPartsRep = reportUpload?.telegramParts || [];
     const primaryTgRep = reportUpload?.telegramFileId || tgPartsRep.find((p) => p?.telegramFileId)?.telegramFileId || null;
+    const isPermanentRep = Boolean(
+      !reportUpload ||
+      reportUpload.retentionPolicy === "UNTIL_UPLOADER_DELETED" ||
+      reportUpload.providerId === "TELEDRIVE" ||
+      reportUpload.storageMode === "teledrive" ||
+      reportUpload.storageMode === "telecloud" ||
+      reportUpload.storageMode === "both_redundant" ||
+      reportUpload.storageMode === "telegram_perm" ||
+      reportUpload.telecloudObjectKey ||
+      reportUpload.teledriveFileId
+    );
     const r = {
       id, department: actor.department, submittedBy: actor.id, title: String(body.title).trim(), content: String(body.content).trim(),
       pdfUrl: null, pdfName, storageChunks: reportUpload?.storageChunks || null, driveId: reportUpload?.driveId || "D1",
+      providerId: reportUpload?.providerId || "DRIVE",
+      providerEdition: reportUpload?.providerEdition || null,
+      retentionPolicy: isPermanentRep ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS",
       googleDriveFileIds: reportUpload?.storageChunks?.map((c) => c.googleDriveFileId || null) || [],
       telegramFileId: primaryTgRep,
       telegramMessageId: reportUpload?.telegramMessageId ?? null,
@@ -6246,8 +7524,12 @@ async function handler(request, env, ctx) {
       telecloudObjectKey: reportUpload?.telecloudObjectKey ?? null,
       telecloudEtag: reportUpload?.telecloudEtag ?? null,
       telecloudSizeBytes: reportUpload?.telecloudSizeBytes != null ? Number(reportUpload.telecloudSizeBytes) : null,
+      teledriveFileId: reportUpload?.teledriveFileId ?? null,
+      remoteChannelId: reportUpload?.remoteChannelId ?? null,
+      remoteMsgId: reportUpload?.remoteMsgId ?? null,
+      sha256Hash: reportUpload?.sha256Hash ?? null,
       backupStatus: reportUpload ? (reportUpload.backupStatus || computeBackupStatus({ ...reportUpload, telegramFileId: primaryTgRep })) : "pending",
-      uploadId: reportUpload?.uploadId || null, storageMode: reportUpload?.storageMode || "gdrive_perm", status: "pending", createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
+      uploadId: reportUpload?.uploadId || null, storageMode: reportUpload?.storageMode || "gdrive_perm", status: "pending", createdAt: now(), expiresAt: isPermanentRep ? null : Date.now() + FILE_TTL_MS
     };
     await put(env, "reports", r);
     await sendTelegramBridgeNotification(env, `አዲስ የክፍል ሪፖርት (${actor.department}): ${r.title}`);
@@ -6262,7 +7544,14 @@ async function handler(request, env, ctx) {
   if (idMatch && ["reports", "departments/reports"].includes(idMatch[1]) && method === "DELETE") {
     const id = Number(idMatch[2]), r = await get(env, "reports", id);
     if (!r) return err("ሪፖርቱ አልተገኘም።", 404);
-    if (!["head", "deputy"].includes(actor.role) && !(actor.role === "dept_head" && r.submittedBy === actor.id)) return err("ፈቃድ የለዎትም።", 403);
+    if (isTeleDriveOwnedRecord(r)) {
+      if (Number(r.submittedBy ?? r.uploadedBy) !== Number(actor.id)) {
+        return err("ይህ TeleDrive ፋይል እስኪሰረዝ ድረስ የሚቆይ ሲሆን መሰረዝ የሚችለው የጫነው ተጠቃሚ ብቻ ነው።", 403);
+      }
+      await deleteTeleDriveRemoteObject(env, r).catch(() => {});
+    } else if (!["head", "deputy"].includes(actor.role) && !(actor.role === "dept_head" && r.submittedBy === actor.id)) {
+      return err("ፈቃድ የለዎትም።", 403);
+    }
     try { await trashGoogleDriveFile(env, r); } catch {}
     await remove(env, "reports", id);
     return json({ ok: true });
@@ -6331,10 +7620,23 @@ async function handler(request, env, ctx) {
     const tgParts = Array.isArray(f.telegramParts) ? f.telegramParts : [];
     const primaryTgMat = f.telegramFileId || tgParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
     const id = await nextId(env, "materials");
+    const isPermanentMat = Boolean(
+      f.retentionPolicy === "UNTIL_UPLOADER_DELETED" ||
+      f.providerId === "TELEDRIVE" ||
+      f.storageMode === "teledrive" ||
+      f.storageMode === "telecloud" ||
+      f.storageMode === "both_redundant" ||
+      f.storageMode === "telegram_perm" ||
+      f.telecloudObjectKey ||
+      f.teledriveFileId
+    );
     const m = {
       id, department: actor.department, title: String(body.title).trim(), description: String(body.description || "").trim(),
       fileType: f.resourceType, fileUrl: "", fileName: f.fileName, storageChunks: f.storageChunks, uploadId: f.uploadId,
       driveId: f.driveId || "D1", storageMode: f.storageMode || "dual",
+      providerId: f.providerId || "DRIVE",
+      providerEdition: f.providerEdition || null,
+      retentionPolicy: isPermanentMat ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS",
       googleDriveFileIds: f.storageChunks.map((c) => c.googleDriveFileId || null),
       telegramFileId: primaryTgMat,
       telegramMessageId: f.telegramMessageId ?? null,
@@ -6345,16 +7647,27 @@ async function handler(request, env, ctx) {
       telecloudObjectKey: f.telecloudObjectKey ?? null,
       telecloudEtag: f.telecloudEtag ?? null,
       telecloudSizeBytes: f.telecloudSizeBytes != null ? Number(f.telecloudSizeBytes) : null,
+      teledriveFileId: f.teledriveFileId ?? null,
+      remoteChannelId: f.remoteChannelId ?? null,
+      remoteMsgId: f.remoteMsgId ?? null,
+      sha256Hash: f.sha256Hash ?? null,
       backupStatus: f.backupStatus || computeBackupStatus({ ...f, telegramFileId: primaryTgMat }),
-      uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename, createdAt: now(), expiresAt: Date.now() + FILE_TTL_MS
+      uploadedBy: actor.id, groupId, partIndex, partLabel, partFilename, createdAt: now(), expiresAt: isPermanentMat ? null : Date.now() + FILE_TTL_MS
     };
     await put(env, "materials", m);
     return json({ material: { ...publicFileRecord(m, "material"), uploaderName: actor.fullName } }, 201);
   }
-  if (idMatch && ["dept-materials", "departments/materials"].includes(idMatch[1]) && method === "DELETE") {
+  if (idMatch && ["materials", "dept-materials", "departments/materials"].includes(idMatch[1]) && method === "DELETE") {
     const id = Number(idMatch[2]), m = await get(env, "materials", id);
     if (!m) return err("ፋይሉ አልተገኘም።", 404);
-    if (!["head", "deputy"].includes(actor.role) && m.uploadedBy !== actor.id) return err("ፈቃድ የለዎትም።", 403);
+    if (isTeleDriveOwnedRecord(m)) {
+      if (Number(m.uploadedBy) !== Number(actor.id)) {
+        return err("ይህ TeleDrive ፋይል እስኪሰረዝ ድረስ የሚቆይ ሲሆን መሰረዝ የሚችለው የጫነው ተጠቃሚ ብቻ ነው።", 403);
+      }
+      await deleteTeleDriveRemoteObject(env, m).catch(() => {});
+    } else if (!["head", "deputy"].includes(actor.role) && m.uploadedBy !== actor.id) {
+      return err("ፈቃድ የለዎትም።", 403);
+    }
     try { await trashGoogleDriveFile(env, m); } catch {}
     await remove(env, "materials", id);
     return json({ ok: true });

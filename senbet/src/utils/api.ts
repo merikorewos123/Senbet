@@ -9,6 +9,11 @@ import type {
   SystemSettings,
   TeleCloudConfig,
   TeleCloudDiagnostics,
+  TeleDriveAuthSendCodeResult,
+  TeleDriveAuthVerifyResult,
+  TeleDriveConfig,
+  TeleDriveDiagnostics,
+  TeleDriveEdition,
 } from '../types';
 import { prepareUploadParts, isMediaFile, MAX_PART_BYTES } from './fileSplitter';
 
@@ -219,6 +224,10 @@ export interface StoredFileUploadResult {
   telecloudObjectKey?: string | null;
   telecloudEtag?: string | null;
   telecloudSizeBytes?: number | null;
+  teledriveFileId?: string | null;
+  providerId?: string | null;
+  providerEdition?: TeleDriveEdition | null;
+  retentionPolicy?: 'TEMP_21_DAYS' | 'UNTIL_UPLOADER_DELETED';
 }
 
 export const SINGLE_UPLOAD_LIMIT = 18_874_368; // 18 MiB
@@ -226,6 +235,8 @@ export const CHUNK_THRESHOLD = SINGLE_UPLOAD_LIMIT;
 export const DOC_LIMIT_BYTES = 70 * 1024 * 1024; // 70 MB
 export const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
 export const TELECLOUD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+export const TELEDRIVE_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+export const TELEDRIVE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts
 const TELEGRAM_POLICY_MAX_BYTES = 20 * 1024 * 1024; // 20 MB
 
 export const FILE_LIMITS = {
@@ -242,7 +253,7 @@ const BLOCKED_EXTENSIONS = new Set(['html', 'htm', 'js', 'mjs', 'cjs', 'exe', 'm
 
 export function validateUploadFile(
   file: File,
-  options?: { allowLargeTelecloud?: boolean }
+  options?: { allowLargeTelecloud?: boolean; allowLargeTeledrive?: boolean }
 ): string | null {
   const extension = file.name.toLowerCase().split('.').pop() || '';
   if (BLOCKED_EXTENSIONS.has(extension)) {
@@ -262,8 +273,12 @@ export function validateUploadFile(
   if (!kind) {
     return 'የተፈቀዱ የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች እና የድምጽ/ቪዲዮ ፋይሎች ብቻ ናቸው።';
   }
-  const limit = options?.allowLargeTelecloud ? TELECLOUD_MAX_FILE_BYTES : FILE_LIMITS[kind];
+  const allowLarge = Boolean(options?.allowLargeTelecloud || options?.allowLargeTeledrive);
+  const limit = allowLarge ? TELECLOUD_MAX_FILE_BYTES : FILE_LIMITS[kind];
   if (file.size > limit) {
+    if (options?.allowLargeTeledrive) {
+      return 'በTeleDrive አንድ ሙሉ ፋይል እስከ 2 GB ብቻ ይፈቀዳል።';
+    }
     if (options?.allowLargeTelecloud) {
       return 'በTeleCloud አንድ ሙሉ ፋይል እስከ 2 GB ብቻ ይፈቀዳል።';
     }
@@ -337,6 +352,10 @@ export interface UploadServerConfig {
   driveEnabled: boolean;
   telegramEnabled: boolean;
   telecloudEnabled: boolean;
+  teledriveEnabled: boolean;
+  teledriveMtprotoConnected?: boolean;
+  teledriveMaxFileBytes?: number;
+  teledriveEdition?: TeleDriveEdition;
   permanentStorageProvider: PermanentStorageProvider;
   telecloudMaxFileBytes: number;
   serverMediaSplit: boolean;
@@ -367,8 +386,13 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
           driveEnabled: res?.driveEnabled ?? Boolean(res?.directUpload),
           telegramEnabled: Boolean(res?.telegramEnabled),
           telecloudEnabled: Boolean(res?.telecloudEnabled),
+          teledriveEnabled: Boolean(res?.teledriveEnabled),
+          teledriveMtprotoConnected: Boolean(res?.teledriveMtprotoConnected),
+          teledriveMaxFileBytes: Number(res?.teledriveMaxFileBytes || TELEDRIVE_MAX_FILE_BYTES),
+          teledriveEdition: res?.teledriveEdition === 'teldrive' ? 'teldrive' : 'senapati484',
           permanentStorageProvider: (
             res?.permanentStorageProvider === 'TELECLOUD' ||
+            res?.permanentStorageProvider === 'TELEDRIVE' ||
             res?.permanentStorageProvider === 'BOTH_REDUNDANT'
               ? res.permanentStorageProvider
               : 'TELEGRAM'
@@ -383,6 +407,10 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
           driveEnabled: false,
           telegramEnabled: false,
           telecloudEnabled: false,
+          teledriveEnabled: false,
+          teledriveMtprotoConnected: false,
+          teledriveMaxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+          teledriveEdition: 'senapati484' as TeleDriveEdition,
           permanentStorageProvider: 'TELEGRAM' as PermanentStorageProvider,
           telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
           serverMediaSplit: false,
@@ -450,10 +478,130 @@ function uploadRawBinaryPutWithProgress(
 export interface UploadStorageOptions {
   deptId?: string | null;
   grade?: string | number | null;
-  storageMode?: 'both' | 'gdrive_temp' | 'gdrive_perm' | 'telegram' | 'telecloud' | 'both_redundant';
+  storageMode?: 'both' | 'gdrive_temp' | 'gdrive_perm' | 'telegram' | 'telecloud' | 'teledrive' | 'both_redundant';
   skipTelegram?: boolean;
   telegramSegmented?: boolean;
   forMessage?: boolean;
+}
+
+async function computeSmallSha256Hex(file: File): Promise<string> {
+  if (file.size > 32 * 1024 * 1024 || typeof crypto === 'undefined' || !crypto.subtle) return '';
+  try {
+    const buf = await file.arrayBuffer();
+    const hash = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return '';
+  }
+}
+
+export async function uploadFileToTeleDrive(
+  file: File,
+  onProgress?: (percent: number, loadedBytes?: number, totalBytes?: number, status?: string) => void,
+  options?: UploadStorageOptions
+): Promise<StoredFileUploadResult> {
+  const validationErr = validateUploadFile(file, { allowLargeTeledrive: true });
+  if (validationErr) throw new Error(validationErr);
+
+  const uploadId = crypto.randomUUID();
+  const mimeType = file.type || 'application/octet-stream';
+  const cfg = await getUploadConfig(options?.forMessage ? 'message' : undefined).catch(() => null);
+  onProgress?.(2, 0, file.size, 'ፋይሉን በTeleDrive (እስከ 2 GB ቋሚ ማከማቻ) ለመጫን በማዘጋጀት ላይ...');
+
+  if (cfg?.teledriveMtprotoConnected || file.size > TELEDRIVE_CHUNK_BYTES) {
+    const init = await apiFetch<{
+      ok: boolean;
+      uploadId: string;
+      chunkSize: number;
+      totalChunks: number;
+    }>('/api/files/teledrive/upload-init', {
+      method: 'POST',
+      body: JSON.stringify({
+        uploadId,
+        originalFileName: file.name,
+        mimeType,
+        fileSize: file.size,
+        deptId: options?.deptId || undefined,
+        grade: options?.grade ?? undefined,
+        forMessage: Boolean(options?.forMessage),
+      }),
+    });
+
+    const chunkSize = Number(init?.chunkSize || TELEDRIVE_CHUNK_BYTES);
+    const totalChunks = Math.max(1, Number(init?.totalChunks || Math.ceil(file.size / chunkSize)));
+    let uploadedBytes = 0;
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const slice = file.slice(start, end, mimeType);
+
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const form = new FormData();
+          form.append('uploadId', uploadId);
+          form.append('chunkIndex', String(chunkIndex));
+          form.append('file', slice, file.name);
+          await uploadFormDataWithProgress('/api/files/teledrive/upload-chunk', form, (loaded) => {
+            const currentBytes = Math.min(file.size, uploadedBytes + Math.min(slice.size, loaded));
+            const pct = Math.min(93, Math.max(2, Math.round((currentBytes / Math.max(1, file.size)) * 93)));
+            onProgress?.(pct, currentBytes, file.size, `ፋይሉን በTeleDrive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})...`);
+          });
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 1) await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+      }
+      if (lastErr) throw lastErr;
+      uploadedBytes += slice.size;
+      const pct = Math.min(94, Math.max(3, Math.round((uploadedBytes / Math.max(1, file.size)) * 94)));
+      onProgress?.(pct, uploadedBytes, file.size, `ፋይሉን በTeleDrive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})...`);
+    }
+
+    onProgress?.(96, file.size, file.size, 'ፋይሉን በTeleDrive ቻናል ላይ በማጠናቀቅ ላይ...');
+    const sha256Hash = await computeSmallSha256Hex(file);
+    const completed = await apiFetch<any>('/api/files/teledrive/upload-complete', {
+      method: 'POST',
+      body: JSON.stringify({ uploadId, sha256Hash }),
+    });
+    onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleDrive በቋሚነት ተቀምጧል (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል)።');
+    return {
+      uploadId: String(completed?.uploadId || uploadId),
+      originalFileName: String(completed?.originalFileName || file.name),
+      mimeType: String(completed?.mimeType || mimeType),
+      teledriveFileId: completed?.teledriveFileId ?? null,
+      providerId: completed?.providerId ?? 'TELEDRIVE',
+      providerEdition: completed?.providerEdition ?? null,
+      retentionPolicy: 'UNTIL_UPLOADER_DELETED',
+    };
+  }
+
+  const form = new FormData();
+  form.append('uploadId', uploadId);
+  form.append('originalFileName', file.name);
+  form.append('mimeType', mimeType);
+  if (options?.deptId) form.append('deptId', String(options.deptId));
+  if (options?.grade != null) form.append('grade', String(options.grade));
+  if (options?.forMessage) form.append('forMessage', '1');
+  form.append('file', file, file.name);
+
+  const res = await uploadFormDataWithProgress('/api/files/teledrive/upload', form, (loaded, total) => {
+    const pct = Math.min(95, Math.max(5, Math.round((loaded / Math.max(1, total)) * 95)));
+    onProgress?.(pct, loaded, total, 'ፋይሉን በTeleDrive በመጫን ላይ...');
+  });
+  onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleDrive በቋሚነት ተቀምጧል (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል)።');
+  return {
+    uploadId: String(res?.uploadId || uploadId),
+    originalFileName: String(res?.originalFileName || file.name),
+    mimeType: String(res?.mimeType || mimeType),
+    teledriveFileId: res?.teledriveFileId ?? null,
+    providerId: res?.providerId ?? 'TELEDRIVE',
+    providerEdition: res?.providerEdition ?? null,
+    retentionPolicy: 'UNTIL_UPLOADER_DELETED',
+  };
 }
 
 function putBlobToPresignedS3Url(
@@ -915,8 +1063,21 @@ export async function uploadOriginalAndTelegramSegments(
   }
   const cfg = await getUploadConfig(options?.forMessage ? 'message' : undefined);
   const provider = cfg.permanentStorageProvider || 'TELEGRAM';
+  const useTeleDrive = Boolean(
+    cfg.teledriveEnabled && (provider === 'TELEDRIVE' || (!cfg.driveEnabled && !cfg.telecloudEnabled))
+  );
+
+  // Path T: TeleDrive (Permanent storage until the uploader deletes it)
+  if (useTeleDrive) {
+    const stored = await uploadFileToTeleDrive(file, onProgress, {
+      ...options,
+      storageMode: 'teledrive',
+    });
+    return { ...stored, telegramPartCount: 0 };
+  }
+
   const useTeleCloud = Boolean(
-    cfg.telecloudEnabled && (provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' || !cfg.driveEnabled)
+    cfg.telecloudEnabled && (provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' || (!cfg.driveEnabled && !cfg.teledriveEnabled))
   );
 
   // Path A: TeleCloud Primary / TeleCloud-Only (full unsplit original up to 2 GiB, never split into <=18MB!)
@@ -1205,6 +1366,101 @@ export async function testTeleCloudConnection(payload: {
 export async function clearTeleCloudConfig(): Promise<{ ok: boolean; config: TeleCloudConfig; settings?: SystemSettings }> {
   const res = await apiFetch<{ ok: boolean; config: TeleCloudConfig; settings?: SystemSettings }>(
     '/api/admin/telecloud-config',
+    { method: 'DELETE' }
+  );
+  invalidateUploadConfigCache();
+  return res;
+}
+
+// ---------------- TeleDrive Config & Diagnostics APIs ----------------
+export async function fetchTeleDriveConfig(): Promise<TeleDriveConfig> {
+  const res = await apiFetch<{ config: TeleDriveConfig }>('/api/admin/teledrive-config');
+  return res.config;
+}
+
+export async function saveTeleDriveConfig(payload: {
+  enabled: boolean;
+  edition?: TeleDriveEdition;
+  endpointUrl?: string;
+  apiToken?: string;
+  botToken?: string;
+  channelId?: string;
+  apiId?: string;
+  apiHash?: string;
+  phoneNumber?: string;
+  permanentStorageProvider?: PermanentStorageProvider;
+}): Promise<{ ok: boolean; config: TeleDriveConfig; settings?: SystemSettings }> {
+  const res = await apiFetch<{ ok: boolean; config: TeleDriveConfig; settings?: SystemSettings }>(
+    '/api/admin/teledrive-config',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  invalidateUploadConfigCache();
+  return res;
+}
+
+export async function sendTeleDriveLoginCode(payload: {
+  apiId: string;
+  apiHash: string;
+  phoneNumber: string;
+  channelId?: string;
+}): Promise<TeleDriveAuthSendCodeResult> {
+  return apiFetch<TeleDriveAuthSendCodeResult>('/api/admin/teledrive/auth/send-code', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function verifyTeleDriveLoginCode(payload: {
+  authSessionId: string;
+  phoneCode: string;
+  password?: string;
+  channelId?: string;
+}): Promise<TeleDriveAuthVerifyResult> {
+  const res = await apiFetch<TeleDriveAuthVerifyResult>('/api/admin/teledrive/auth/verify-code', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (res?.ok) {
+    invalidateUploadConfigCache();
+  }
+  return res;
+}
+
+export async function rotateTeleDriveBearerToken(): Promise<{
+  ok: boolean;
+  generatedApiToken: string;
+  endpointUrl: string;
+  config: TeleDriveConfig;
+}> {
+  const res = await apiFetch<{
+    ok: boolean;
+    generatedApiToken: string;
+    endpointUrl: string;
+    config: TeleDriveConfig;
+  }>('/api/admin/teledrive/token/rotate', { method: 'POST' });
+  invalidateUploadConfigCache();
+  return res;
+}
+
+export async function testTeleDriveConnection(payload: {
+  edition?: TeleDriveEdition;
+  endpointUrl?: string;
+  apiToken?: string;
+  botToken?: string;
+  channelId?: string;
+}): Promise<TeleDriveDiagnostics & { checkedAt?: string }> {
+  return apiFetch<TeleDriveDiagnostics & { checkedAt?: string }>('/api/admin/teledrive-config/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function clearTeleDriveConfig(): Promise<{ ok: boolean; config: TeleDriveConfig; settings?: SystemSettings }> {
+  const res = await apiFetch<{ ok: boolean; config: TeleDriveConfig; settings?: SystemSettings }>(
+    '/api/admin/teledrive-config',
     { method: 'DELETE' }
   );
   invalidateUploadConfigCache();

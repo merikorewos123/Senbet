@@ -13,5 +13,9 @@
     "preview": "npm run preview --workspace=react-example",
     "clean": "npm run clean --workspace=react-example",
     "lint": "npm run lint --workspace=react-example"
+  },
+  "dependencies": {
+    "pdfjs-dist": "^6.5.438",
+    "telegram": "^2.26.22"
   }
 }

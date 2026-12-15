@@ -84,13 +84,17 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
   const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
   const [error, setError] = useState('');
 
+  const isTeleDriveActive = Boolean(
+    uploadCfg?.teledriveEnabled && uploadCfg?.permanentStorageProvider === 'TELEDRIVE'
+  );
   const isTeleCloudActive = Boolean(
-    uploadCfg?.telecloudEnabled &&
+    !isTeleDriveActive &&
+      uploadCfg?.telecloudEnabled &&
       (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
         uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
         !uploadCfg.driveEnabled)
   );
-  const isTeleCloudOnly = Boolean(uploadCfg?.telecloudEnabled && uploadCfg?.permanentStorageProvider === 'TELECLOUD');
+  const isTeleCloudOnly = Boolean(!isTeleDriveActive && uploadCfg?.telecloudEnabled && uploadCfg?.permanentStorageProvider === 'TELECLOUD');
 
   // Preview modal
   const [previewState, setPreviewState] = useState<{
@@ -130,7 +134,10 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
       return;
     }
 
-    const validationError = validateUploadFile(file, { allowLargeTelecloud: isTeleCloudActive });
+    const validationError = validateUploadFile(file, {
+      allowLargeTelecloud: isTeleCloudActive,
+      allowLargeTeledrive: isTeleDriveActive,
+    });
     if (validationError) {
       setError(validationError);
       return;
@@ -141,7 +148,9 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
     setUploadedBytes(0);
     setTotalUploadBytes(file.size);
     setUploadStatus(
-      isTeleCloudActive
+      isTeleDriveActive
+        ? 'ፋይሉን በTeleDrive በቋሚነት (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ) በመጫን ላይ...'
+        : isTeleCloudActive
         ? 'ሙሉ ፋይሉን በቀጥታ ወደ Ethio telecom TeleCloud በመጫን ላይ...'
         : 'ሙሉ ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...'
     );
@@ -292,11 +301,13 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                 : 'PDF፣ Word/Excel/PPT/ምስሎች (እስከ 70 MB) ወይም Audio / Video (እስከ 250 MB) ፋይል ይምረጡ'}
             </p>
             <p className="mt-1 text-[11px] text-amber-200/80">
-              {isTeleCloudOnly
+              {isTeleDriveActive
+                ? 'ፋይሉ በTeleDrive ውስጥ በቋሚነት ይቀመጣል — በ3 ሳምንት አይሰረዝም፤ የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል።'
+                : isTeleCloudOnly
                 ? 'ሙሉ ፋይሉ ሳይቆራረጥ በአንድ ላይ በEthio telecom TeleCloud Bucket ውስጥ ቋሚ ይቀመጣል።'
                 : isTeleCloudActive
                 ? 'ሙሉ ፋይሉ በEthio telecom TeleCloud ቋሚ ይቀመጣል፤ ለተጨማሪ ጥበቃ Telegram ድልድይም ይሰራል።'
-                : 'ዋናው ፋይል በGoogle Drive ቋሚ ይቀመጣል። ከ20 MiB በላይ PDF በገጽ፣ Audio/Video በጊዜ ይከፈላሉ፤ ሌሎች ትልቅ ቅርጸቶች Drive-only ይሆናሉ።'}
+                : 'ዋናው ፋይል በGoogle Drive (21 ቀን ጊዜያዊ) ይቀመጣል። ከ20 MiB በላይ PDF በገጽ፣ Audio/Video በጊዜ ይከፈላሉ፤ ሌሎች ትልቅ ቅርጸቶች Drive-only ይሆናሉ።'}
             </p>
           </div>
 
@@ -324,7 +335,14 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                 onChange={(e) => {
                   const selected = e.target.files?.[0] || null;
                   setFile(selected);
-                  setError(selected ? validateUploadFile(selected, { allowLargeTelecloud: isTeleCloudActive }) || '' : '');
+                  setError(
+                    selected
+                      ? validateUploadFile(selected, {
+                          allowLargeTelecloud: isTeleCloudActive,
+                          allowLargeTeledrive: isTeleDriveActive,
+                        }) || ''
+                      : ''
+                  );
                   setUploadProgress(null);
                   setUploadedBytes(0);
                   setTotalUploadBytes(selected?.size || 0);
@@ -485,8 +503,12 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
           {filteredGroups.map((group) => {
             const item = group.primary;
             const downloadHref = getEntityDownloadUrl('resource', item.id, item.fileUrl, item.fileName);
-            const canDelete =
-              isLeadershipRole(currentUser.role) || group.parts.every((p) => p.uploadedBy === currentUser.id);
+            const isTeleDriveGroup = group.parts.some(
+              (p) => Boolean(p.teledriveBackedUp || p.providerId === 'TELEDRIVE' || p.storageMode === 'teledrive' || p.teledriveFileId)
+            );
+            const canDelete = isTeleDriveGroup
+              ? group.parts.every((p) => Number(p.uploadedBy) === Number(currentUser.id))
+              : isLeadershipRole(currentUser.role) || group.parts.every((p) => p.uploadedBy === currentUser.id);
             const actionLabel =
               item.resourceType === 'pdf' ? 'ክፈት' : item.resourceType === 'doc' ? 'ይመልከቱ' : 'አጫውት';
 
@@ -530,6 +552,11 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
 
                   {!isReceiver && (
                     <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      {(item.teledriveBackedUp || item.providerId === 'TELEDRIVE' || item.storageMode === 'teledrive' || item.teledriveFileId) && (
+                        <span className="rounded-md border border-indigo-400/40 bg-indigo-500/20 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
+                          TeleDrive ✓ (ቋሚ)
+                        </span>
+                      )}
                       {(item.telecloudBackedUp || item.telecloudObjectKey) && (
                         <span className="rounded-md border border-teal-400/40 bg-teal-500/15 px-2 py-0.5 text-[10px] font-semibold text-teal-200">
                           TeleCloud ✓

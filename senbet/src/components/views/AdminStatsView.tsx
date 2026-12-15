@@ -12,6 +12,8 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
+  EyeOff,
   FileClock,
   FileCode2,
   FolderSync,
@@ -22,12 +24,14 @@ import {
   MessageCircle,
   MessageSquare,
   Pencil,
+  Phone,
   Plus,
   Power,
   RefreshCw,
   RotateCcw,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Users,
   X,
@@ -48,15 +52,22 @@ import {
 import {
   apiFetch,
   clearTeleCloudConfig,
+  clearTeleDriveConfig,
   downloadAuthenticatedFile,
   fetchTeleCloudConfig,
+  fetchTeleDriveConfig,
   getSystemSettings,
   invalidateUploadConfigCache,
   reorderDriveAccounts,
   reorderTiDbShards,
+  rotateTeleDriveBearerToken,
   saveTeleCloudConfig,
+  saveTeleDriveConfig,
+  sendTeleDriveLoginCode,
   testTeleCloudConnection,
+  testTeleDriveConnection,
   updateSystemSettings,
+  verifyTeleDriveLoginCode,
 } from '../../utils/api';
 import { formatEthiopianDate } from '../../utils/school';
 import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
@@ -72,6 +83,8 @@ import type {
   PermanentStorageProvider,
   SystemSettings,
   TeleCloudConfig,
+  TeleDriveConfig,
+  TeleDriveEdition,
   TelegramBridgeConfig,
   UserRecord,
 } from '../../types';
@@ -303,6 +316,30 @@ export function AdminStatsView({
   const [testingTc, setTestingTc] = useState(false);
   const [tcTestResult, setTcTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
+  // TeleDrive Permanent Uploader-Owned Storage State (with Auto Telegram MTProto -> URL & Bearer Token)
+  const [tdConfig, setTdConfig] = useState<TeleDriveConfig | null>(null);
+  const [tdEnabled, setTdEnabled] = useState(false);
+  const [tdEdition, setTdEdition] = useState<TeleDriveEdition>('senapati484');
+  const [tdEndpointUrl, setTdEndpointUrl] = useState('');
+  const [tdApiToken, setTdApiToken] = useState('');
+  const [tdShowApiToken, setTdShowApiToken] = useState(false);
+  const [tdBotToken, setTdBotToken] = useState('');
+  const [tdChannelId, setTdChannelId] = useState('');
+  const [tdApiId, setTdApiId] = useState('');
+  const [tdApiHash, setTdApiHash] = useState('');
+  const [tdPhoneNumber, setTdPhoneNumber] = useState('');
+  const [tdAuthSessionId, setTdAuthSessionId] = useState('');
+  const [tdPhoneCode, setTdPhoneCode] = useState('');
+  const [td2faPassword, setTd2faPassword] = useState('');
+  const [tdNeedsPassword, setTdNeedsPassword] = useState(false);
+  const [sendingTdCode, setSendingTdCode] = useState(false);
+  const [verifyingTdCode, setVerifyingTdCode] = useState(false);
+  const [rotatingTdToken, setRotatingTdToken] = useState(false);
+  const [copiedTdField, setCopiedTdField] = useState<'url' | 'token' | null>(null);
+  const [savingTdConfig, setSavingTdConfig] = useState(false);
+  const [testingTd, setTestingTd] = useState(false);
+  const [tdTestResult, setTdTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
   // Dynamic Unlimited Multi-TiDB & Multi-Drive (D1..Dn) Pool State
   const [infra, setInfra] = useState<InfrastructureSnapshot | null>(null);
   const [showShardForm, setShowShardForm] = useState(false);
@@ -388,6 +425,16 @@ export function AdminStatsView({
     setTcKeyPrefix(cfg.keyPrefix || 'senbet/');
   }
 
+  function applyTeleDriveConfigToInputs(cfg: TeleDriveConfig) {
+    setTdConfig(cfg);
+    setTdEnabled(Boolean(cfg.enabled));
+    setTdEdition(cfg.edition === 'teldrive' ? 'teldrive' : 'senapati484');
+    setTdEndpointUrl(cfg.endpointUrl || '');
+    setTdChannelId(cfg.channelId || '');
+    if (cfg.apiId) setTdApiId(cfg.apiId);
+    if (cfg.phoneNumber) setTdPhoneNumber(cfg.phoneNumber);
+  }
+
   function applyInfrastructureSnapshot(snap: InfrastructureSnapshot | null) {
     if (!snap) return;
     setInfra(snap);
@@ -407,16 +454,18 @@ export function AdminStatsView({
 
   async function refreshBackupStatus() {
     if (!isSupremeHead) return;
-    const [queueRes, diagRes, infraRes, tcRes] = await Promise.all([
+    const [queueRes, diagRes, infraRes, tcRes, tdRes] = await Promise.all([
       apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
       apiFetch<DiagnosticsReport>('/api/admin/diagnostics').catch(() => null),
       apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
       fetchTeleCloudConfig().catch(() => null),
+      fetchTeleDriveConfig().catch(() => null),
     ]);
     if (queueRes) setBackupQueue(queueRes);
     if (diagRes) setDiagnostics(diagRes);
     if (infraRes) applyInfrastructureSnapshot(infraRes);
     if (tcRes) applyTeleCloudConfigToInputs(tcRes);
+    if (tdRes) applyTeleDriveConfigToInputs(tdRes);
   }
 
   async function loadStats() {
@@ -436,16 +485,18 @@ export function AdminStatsView({
         onSettingsUpdated?.(settingsRes);
       }
       if (isSupremeHead) {
-        const [diagRes, tgRes, tcRes, queueRes, infraRes] = await Promise.all([
+        const [diagRes, tgRes, tcRes, tdRes, queueRes, infraRes] = await Promise.all([
           apiFetch<DiagnosticsReport>('/api/admin/diagnostics').catch(() => null),
           apiFetch<{ config: TelegramBridgeConfig }>('/api/admin/telegram-config').catch(() => null),
           fetchTeleCloudConfig().catch(() => null),
+          fetchTeleDriveConfig().catch(() => null),
           apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
           apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
         ]);
         if (diagRes) setDiagnostics(diagRes);
         if (tgRes?.config) applyBridgeConfigToInputs(tgRes.config);
         if (tcRes) applyTeleCloudConfigToInputs(tcRes);
+        if (tdRes) applyTeleDriveConfigToInputs(tdRes);
         if (queueRes) setBackupQueue(queueRes);
         if (infraRes) applyInfrastructureSnapshot(infraRes);
       }
@@ -509,21 +560,255 @@ export function AdminStatsView({
       const nextSettings = await updateSystemSettings({
         permanent_storage_provider: provider,
         ...(provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' ? { telecloud_enabled: true } : {}),
+        ...(provider === 'TELEDRIVE' ? { teledrive_enabled: true } : {}),
       });
       setLocalSettings(nextSettings);
       onSettingsUpdated?.(nextSettings);
       invalidateUploadConfigCache();
       setStatusMsg(
-        provider === 'TELECLOUD'
+        provider === 'TELEDRIVE'
+          ? 'የፋይል ማከማቻ ወደ TeleDrive (ቋሚ ማከማቻ — የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል) ተቀይሯል፤ Google Driveም እንደ አማራጭ አብሮ ይኖራል።'
+          : provider === 'TELECLOUD'
           ? 'ቋሚ የፋይል ማከማቻ ወደ Ethio telecom TeleCloud (ሙሉ ፋይል እስከ 2 GiB ያለ መከፋፈል) ተቀይሯል።'
           : provider === 'BOTH_REDUNDANT'
           ? 'ቋሚ የፋይል ማከማቻ ወደ Dual Redundant (TeleCloud + Telegram) ተቀይሯል።'
-          : 'ቋሚ የፋይል ማከማቻ ወደ Telegram Vault + Google Drive ተቀይሯል።'
+          : 'የፋይል ማከማቻ ወደ Google Drive (የ21 ቀን ጊዜያዊ) + Telegram Vault ተቀይሯል።'
       );
     } catch (err: any) {
       setError(err.message || 'የማከማቻ አቅራቢ ምርጫውን ማስቀመጥ አልተቻለም።');
     } finally {
       setSavingProvider(false);
+    }
+  }
+
+  async function handleSendTeleDriveOtp() {
+    if (!isSupremeHead) return;
+    setError('');
+    setStatusMsg('');
+    setTdTestResult(null);
+    if (!tdApiId.trim() || (!tdApiHash.trim() && !tdConfig?.apiHashConfigured) || !tdPhoneNumber.trim()) {
+      setTdTestResult({
+        ok: false,
+        message: 'እባክዎ Telegram API ID፣ API Hash እና የስልክ ቁጥር (+251...) ያስገቡ።',
+      });
+      return;
+    }
+    setSendingTdCode(true);
+    try {
+      const res = await sendTeleDriveLoginCode({
+        apiId: tdApiId.trim(),
+        apiHash: tdApiHash.trim(),
+        phoneNumber: tdPhoneNumber.trim(),
+        channelId: tdChannelId.trim() || undefined,
+      });
+      setTdAuthSessionId(res.authSessionId);
+      setTdPhoneCode('');
+      setTd2faPassword('');
+      setTdNeedsPassword(false);
+      setTdTestResult({
+        ok: true,
+        message: res.message || `የማረጋገጫ ኮድ ወደ ${res.phoneNumber} Telegram መተግበሪያ ተልኳል።`,
+      });
+    } catch (err: any) {
+      setTdTestResult({
+        ok: false,
+        message: err?.message || 'የማረጋገጫ ኮድ መላክ አልተቻለም።',
+      });
+    } finally {
+      setSendingTdCode(false);
+    }
+  }
+
+  async function handleVerifyTeleDriveOtp() {
+    if (!isSupremeHead || !tdAuthSessionId) return;
+    setError('');
+    setStatusMsg('');
+    setTdTestResult(null);
+    if (!tdPhoneCode.trim() && !tdNeedsPassword) {
+      setTdTestResult({ ok: false, message: 'እባክዎ ከTelegram የደረሰዎትን ኮድ ያስገቡ።' });
+      return;
+    }
+    if (tdNeedsPassword && !td2faPassword) {
+      setTdTestResult({ ok: false, message: 'እባክዎ የTelegram 2FA (Cloud) የይለፍ ቃል ያስገቡ።' });
+      return;
+    }
+    setVerifyingTdCode(true);
+    try {
+      const res = await verifyTeleDriveLoginCode({
+        authSessionId: tdAuthSessionId,
+        phoneCode: tdPhoneCode.trim(),
+        password: td2faPassword || undefined,
+        channelId: tdChannelId.trim() || undefined,
+      });
+      if (res.needsPassword) {
+        setTdNeedsPassword(true);
+        setTdTestResult({
+          ok: true,
+          message: 'ይህ የTelegram አካውንት ባለ2-ደረጃ የይለፍ ቃል (2FA) አለው፤ እባክዎ የ2FA የይለፍ ቃልዎን ያስገቡ።',
+        });
+        return;
+      }
+      setTdAuthSessionId('');
+      setTdPhoneCode('');
+      setTd2faPassword('');
+      setTdNeedsPassword(false);
+      setTdApiHash('');
+      if (res.config) applyTeleDriveConfigToInputs(res.config);
+      if (res.endpointUrl) setTdEndpointUrl(res.endpointUrl);
+      if (res.generatedApiToken) {
+        setTdApiToken(res.generatedApiToken);
+        setTdShowApiToken(true);
+      }
+      if (res.channelId) setTdChannelId(res.channelId);
+      setTdEnabled(true);
+      if (res.settings) {
+        setLocalSettings(res.settings);
+        onSettingsUpdated?.(res.settings);
+      }
+      await refreshBackupStatus();
+      setTdTestResult({
+        ok: true,
+        message: `Telegram (${res.account?.name || res.account?.phone || ''}) ተገናኝቷል! TeleDrive API URL እና Bearer Token በራስ-ሰር ተሞልተዋል (ገደብ: 2 GB / ፋይል)።`,
+      });
+      setStatusMsg('TeleDrive MTProto ተገናኝቷል፤ API URL እና Bearer Token በራስ-ሰር ተዘጋጅተዋል።');
+    } catch (err: any) {
+      setTdTestResult({
+        ok: false,
+        message: err?.message || 'የTelegram ኮድ ማረጋገጫ አልተሳካም።',
+      });
+    } finally {
+      setVerifyingTdCode(false);
+    }
+  }
+
+  async function handleRotateTeleDriveToken() {
+    if (!isSupremeHead) return;
+    setRotatingTdToken(true);
+    setTdTestResult(null);
+    setError('');
+    try {
+      const res = await rotateTeleDriveBearerToken();
+      if (res.config) applyTeleDriveConfigToInputs(res.config);
+      if (res.endpointUrl) setTdEndpointUrl(res.endpointUrl);
+      if (res.generatedApiToken) {
+        setTdApiToken(res.generatedApiToken);
+        setTdShowApiToken(true);
+      }
+      setTdTestResult({
+        ok: true,
+        message: 'አዲስ TeleDrive API Bearer Token በራስ-ሰር ተፈጥሮ ተሞልቷል።',
+      });
+    } catch (err: any) {
+      setTdTestResult({
+        ok: false,
+        message: err?.message || 'አዲስ Bearer Token መፍጠር አልተቻለም።',
+      });
+    } finally {
+      setRotatingTdToken(false);
+    }
+  }
+
+  function handleCopyTdValue(field: 'url' | 'token', value: string) {
+    if (!value || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    navigator.clipboard.writeText(value).then(() => {
+      setCopiedTdField(field);
+      setTimeout(() => setCopiedTdField((cur) => (cur === field ? null : cur)), 1800);
+    }).catch(() => {});
+  }
+
+  async function handleTestTeleDrive() {
+    if (!isSupremeHead) return;
+    setTestingTd(true);
+    setTdTestResult(null);
+    setError('');
+    try {
+      const res = await testTeleDriveConnection({
+        edition: tdEdition,
+        endpointUrl: tdEndpointUrl.trim() || undefined,
+        apiToken: tdApiToken.trim() || undefined,
+        botToken: tdBotToken.trim() || undefined,
+        channelId: tdChannelId.trim() || undefined,
+      });
+      setTdTestResult({
+        ok: Boolean(res.ok),
+        message: res.ok
+          ? `TeleDrive (${res.mtprotoConnected ? 'MTProto 2 GB Active' : tdEdition}) ግንኙነት ተሳክቷል (${res.latencyMs ?? 0} ms)`
+          : res.error || 'የTeleDrive ግንኙነት ሙከራ አልተሳካም።',
+      });
+    } catch (err: any) {
+      setTdTestResult({
+        ok: false,
+        message: err?.message || 'የTeleDrive ግንኙነት ሙከራ አልተሳካም።',
+      });
+    } finally {
+      setTestingTd(false);
+    }
+  }
+
+  async function handleSaveTeleDriveConfig(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isSupremeHead) return;
+    setSavingTdConfig(true);
+    setError('');
+    setStatusMsg('');
+    setTdTestResult(null);
+    try {
+      const res = await saveTeleDriveConfig({
+        enabled: tdEnabled,
+        edition: tdEdition,
+        endpointUrl: tdEndpointUrl.trim() || undefined,
+        apiToken: tdApiToken.trim() || undefined,
+        botToken: tdBotToken.trim() || undefined,
+        channelId: tdChannelId.trim() || undefined,
+        apiId: tdApiId.trim() || undefined,
+        apiHash: tdApiHash.trim() || undefined,
+        phoneNumber: tdPhoneNumber.trim() || undefined,
+      });
+      applyTeleDriveConfigToInputs(res.config);
+      if (res.settings) {
+        setLocalSettings(res.settings);
+        onSettingsUpdated?.(res.settings);
+      }
+      setTdApiToken('');
+      setTdBotToken('');
+      setTdApiHash('');
+      await refreshBackupStatus();
+      setStatusMsg(`የTeleDrive (${res.config.mtprotoConnected ? 'MTProto 2 GB' : res.config.edition}) ውቅር ተቀምጧል (${res.config.enabled ? 'ENABLED' : 'PAUSED'})።`);
+    } catch (err: any) {
+      setError(err?.message || 'የTeleDrive ውቅር ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingTdConfig(false);
+    }
+  }
+
+  async function handleClearTeleDriveConfig() {
+    if (!isSupremeHead) return;
+    setSavingTdConfig(true);
+    setError('');
+    setStatusMsg('');
+    setTdTestResult(null);
+    try {
+      const res = await clearTeleDriveConfig();
+      applyTeleDriveConfigToInputs(res.config);
+      if (res.settings) {
+        setLocalSettings(res.settings);
+        onSettingsUpdated?.(res.settings);
+      }
+      setTdApiToken('');
+      setTdBotToken('');
+      setTdApiId('');
+      setTdApiHash('');
+      setTdPhoneNumber('');
+      setTdAuthSessionId('');
+      setTdPhoneCode('');
+      setTd2faPassword('');
+      setTdNeedsPassword(false);
+      await refreshBackupStatus();
+      setStatusMsg('የTeleDrive ውቅር ተሰርዟል።');
+    } catch (err: any) {
+      setError(err?.message || 'የTeleDrive ውቅር ማጥፋት አልተቻለም።');
+    } finally {
+      setSavingTdConfig(false);
     }
   }
 
@@ -1781,28 +2066,33 @@ export function AdminStatsView({
             <div className="border-b border-white/15 pb-3">
               <h3 className="inline-flex items-center gap-2 text-base font-bold text-white">
                 <Cloud className="h-4 w-4 text-sky-300" />
-                <span>ቋሚ የፋይል ማከማቻ ምርጫ (Permanent Storage Provider)</span>
+                <span>የፋይል ማከማቻ አቅራቢ ምርጫ (Google Drive · TeleDrive · TeleCloud)</span>
               </h3>
               <p className="mt-0.5 text-xs text-white/70">
-                TeleCloud ሲመረጥ ሙሉው ፋይል እስከ 2 GiB ድረስ ወደ ≤18 MB ሳይከፋፈል በቀጥታ ይቀመጣል (ከታች የTeleCloud ውቅር ይሙሉ)።
+                Google Drive ለ21 ቀን ጊዜያዊ ማከማቻ እንደ አማራጭ ሆኖ ይቀጥላል። TeleDrive ሲመረጥ ግን ፋይሎች በ3 ሳምንት አይሰረዙም — የጫነው ተጠቃሚ እራሱ እስኪሰርዛቸው ድረስ በቋሚነት ይቆያሉ።
               </p>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
               {([
                 {
                   id: 'TELEGRAM' as PermanentStorageProvider,
-                  title: 'Telegram + Google Drive',
-                  desc: 'ነባሪ፡ ፋይል በDrive ይቀመጣል፤ ከ20 MB በላይ PDF/ሚዲያ በ≤18 MB ተከፍሎ ወደ Telegram ይላካል።',
+                  title: 'Google Drive (21d) + Telegram',
+                  desc: 'Google Drive ለ21 ቀን (3 ሳምንት) ጊዜያዊ ማከማቻ ይጠቀማል፤ ከ20 MB በላይ ሚዲያ/PDF ወደ Telegram ይመሳሰላል።',
+                },
+                {
+                  id: 'TELEDRIVE' as PermanentStorageProvider,
+                  title: 'TeleDrive (Uploader-Owned)',
+                  desc: 'ፋይሎች በ3 ሳምንት አይሰረዙም — የጫነው ተጠቃሚ እራሱ እስኪሰርዛቸው ድረስ በTeleDrive/Telegram ቻናል ቋሚ ይቆያሉ።',
                 },
                 {
                   id: 'TELECLOUD' as PermanentStorageProvider,
-                  title: 'Ethio telecom TeleCloud (Full-File)',
-                  desc: 'ሙሉ ፋይል እስከ 2 GiB ያለ መከፋፈል በቀጥታ S3 Bucket ውስጥ ይቀመጣል (Unsplit Object Storage)።',
+                  title: 'Ethio telecom TeleCloud',
+                  desc: 'ሙሉ ፋይል እስከ 2 GiB ያለ መከፋፈል በቀጥታ S3 Bucket ውስጥ ቋሚ ይቀመጣል (Unsplit Object Storage)።',
                 },
                 {
                   id: 'BOTH_REDUNDANT' as PermanentStorageProvider,
-                  title: 'Dual Redundant (TeleCloud + Telegram)',
+                  title: 'Dual Redundant (TeleCloud + TG)',
                   desc: 'ሙሉ ፋይሉ በTeleCloud S3 ይቀመጣል፤ በተጨማሪም ለድጋፍ ወደ Telegram ይመሳሰላል።',
                 },
               ]).map((opt) => {
@@ -2281,6 +2571,344 @@ export function AdminStatsView({
                   type="button"
                   disabled={savingTcConfig}
                   onClick={handleClearTeleCloudConfig}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-100 hover:bg-rose-500/25 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>አጥፋ</span>
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Backup Target 3: TeleDrive (Built-in MTProto Auto Token + URL · 2 GB/file Uploader-Owned Storage) */}
+          <form onSubmit={handleSaveTeleDriveConfig} className="rounded-xl border border-indigo-400/25 bg-indigo-950/20 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-2.5">
+              <div>
+                <h4 className="inline-flex items-center gap-2 text-xs font-bold text-white">
+                  <HardDrive className="h-4 w-4 text-indigo-300" />
+                  <span>3. TeleDrive Permanent Storage (2 GB/file · Auto URL & Bearer Token)</span>
+                </h4>
+                <p className="mt-0.5 text-[11px] text-white/65">
+                  Telegram API ID፣ API Hash እና ስልክ ቁጥር ብቻ ያስገቡ፤ ስርዓቱ TeleDrive API URL እና Bearer Token በራስ-ሰር ይፈጥራል፤ ፋይሎች እስከ 2 GB በቋሚነት ይቀመጣሉ።
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
+                    tdConfig?.configured && tdConfig?.enabled
+                      ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                      : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                  }`}
+                >
+                  {tdConfig?.mtprotoConnected
+                    ? `ACTIVE (MTProto · 2 GB)`
+                    : tdConfig?.configured
+                    ? tdConfig.enabled
+                      ? `ACTIVE (${tdConfig.edition})`
+                      : 'PAUSED'
+                    : 'NOT CONFIGURED'}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={tdEnabled}
+                  onClick={() => setTdEnabled((v) => !v)}
+                  className={`rounded-full border px-3.5 py-1 text-[11px] font-bold transition-colors ${
+                    tdEnabled
+                      ? 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+                      : 'border-white/20 bg-white/10 text-white/70'
+                  }`}
+                >
+                  {tdEnabled ? 'TeleDrive ON' : 'TeleDrive OFF'}
+                </button>
+              </div>
+            </div>
+
+            {/* Automatic Telegram MTProto Setup Box */}
+            <div className="rounded-xl border border-sky-400/25 bg-sky-950/25 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-100">
+                  <ShieldCheck className="h-4 w-4 text-sky-300" />
+                  <span>ራስ-ሰር TeleDrive ግንኙነት (ከTelegram API ID + Hash + ስልክ ቁጥር)</span>
+                </div>
+                {tdConfig?.mtprotoConnected && (
+                  <span className="rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                    የተገናኘ: {tdConfig.accountName || tdConfig.phoneNumber || 'Telegram Account'}
+                    {tdConfig.accountUsername ? ` (@${tdConfig.accountUsername})` : ''} · ገደብ 2 GB/ፋይል
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-white/85">Telegram API ID (my.telegram.org)</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={tdApiId}
+                    onChange={(e) => setTdApiId(e.target.value)}
+                    placeholder="ለምሳሌ 12345678"
+                    className="glass-input w-full px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-white/85">Telegram API Hash</label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={tdApiHash}
+                    onChange={(e) => setTdApiHash(e.target.value)}
+                    placeholder={
+                      tdConfig?.apiHashConfigured
+                        ? `ተቀምጧል (${tdConfig.apiHashMask}) — ለመቀየር ያስገቡ`
+                        : '32-character api_hash'
+                    }
+                    className="glass-input w-full px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-white/85">
+                    <Phone className="h-3 w-3 text-sky-300" />
+                    <span>Telegram ስልክ ቁጥር (ከሀገር ኮድ ጋር)</span>
+                  </label>
+                  <input
+                    type="tel"
+                    value={tdPhoneNumber}
+                    onChange={(e) => setTdPhoneNumber(e.target.value)}
+                    placeholder="+251911223344"
+                    className="glass-input w-full px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={sendingTdCode || verifyingTdCode}
+                  onClick={handleSendTeleDriveOtp}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/20 px-3.5 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+                >
+                  <MessageCircle className="h-3.5 w-3.5" />
+                  <span>{sendingTdCode ? 'ኮድ በመላክ ላይ...' : '1. የማረጋገጫ ኮድ (OTP) ላክ'}</span>
+                </button>
+                <span className="text-[11px] text-white/60">
+                  ኮዱን ካረጋገጡ በኋላ የTeleDrive API URL እና Bearer Token በራስ-ሰር ይሞላሉ።
+                </span>
+              </div>
+
+              {tdAuthSessionId && (
+                <div className="grid grid-cols-1 gap-3 rounded-lg border border-amber-400/30 bg-amber-950/30 p-3 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-amber-100">የTelegram OTP ኮድ</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={tdPhoneCode}
+                      onChange={(e) => setTdPhoneCode(e.target.value)}
+                      placeholder="ለምሳሌ 12345"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  {tdNeedsPassword && (
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-amber-100">Telegram 2FA Cloud Password</label>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={td2faPassword}
+                        onChange={(e) => setTd2faPassword(e.target.value)}
+                        placeholder="የTelegram 2FA የይለፍ ቃል"
+                        className="glass-input w-full px-3 py-2 text-xs"
+                      />
+                    </div>
+                  )}
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      disabled={verifyingTdCode}
+                      onClick={handleVerifyTeleDriveOtp}
+                      className="glass-btn-primary w-full justify-center"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{verifyingTdCode ? 'በማረጋገጥ ላይ...' : '2. አረጋግጥ & Token ፍጠር'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Auto-Filled API URL & Auto-Generated Bearer Token + Optional Self-Hosted / Bot Overrides */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-white/85">TeleDrive Edition</label>
+                <select
+                  value={tdEdition}
+                  onChange={(e) => setTdEdition(e.target.value === 'teldrive' ? 'teldrive' : 'senapati484')}
+                  className="glass-input w-full px-3.5 py-2 text-xs"
+                >
+                  <option value="senapati484" className="bg-slate-900 text-white">Built-in / senapati484 (2 GB Max)</option>
+                  <option value="teldrive" className="bg-slate-900 text-white">tgdrive/teldrive (Go API)</option>
+                </select>
+              </div>
+              <div className="space-y-1.5 md:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                    <Link2 className="h-3.5 w-3.5 text-indigo-300" />
+                    <span>TeleDrive API URL (በራስ-ሰር ይሞላል)</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    {typeof window !== 'undefined' && (
+                      <button
+                        type="button"
+                        onClick={() => setTdEndpointUrl(`${window.location.origin}/api/teledrive`)}
+                        className="rounded border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200 hover:bg-indigo-500/25"
+                      >
+                        Built-in URL ሙላ
+                      </button>
+                    )}
+                    {tdEndpointUrl && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyTdValue('url', tdEndpointUrl)}
+                        className="inline-flex items-center gap-1 rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/20"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedTdField === 'url' ? 'ተቀድቷል' : 'ቅዳ'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <input
+                  type="url"
+                  value={tdEndpointUrl}
+                  onChange={(e) => setTdEndpointUrl(e.target.value)}
+                  placeholder={typeof window !== 'undefined' ? `${window.location.origin}/api/teledrive` : '/api/teledrive'}
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                    <KeyRound className="h-3.5 w-3.5 text-amber-300" />
+                    <span>TeleDrive API Bearer Token</span>
+                  </label>
+                  <div className="flex items-center gap-1">
+                    {tdApiToken && (
+                      <button
+                        type="button"
+                        onClick={() => setTdShowApiToken((v) => !v)}
+                        className="rounded border border-white/15 bg-white/10 p-1 text-white/80 hover:bg-white/20"
+                        title={tdShowApiToken ? 'ደብቅ' : 'አሳይ'}
+                      >
+                        {tdShowApiToken ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      </button>
+                    )}
+                    {tdApiToken && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyTdValue('token', tdApiToken)}
+                        className="inline-flex items-center gap-1 rounded border border-white/20 bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/20"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{copiedTdField === 'token' ? 'ተቀድቷል' : 'ቅዳ'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={rotatingTdToken}
+                      onClick={handleRotateTeleDriveToken}
+                      className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-500/25 disabled:opacity-50"
+                      title="አዲስ Bearer Token በራስ-ሰር ፍጠር"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${rotatingTdToken ? 'animate-spin' : ''}`} />
+                      <span>ፍጠር</span>
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type={tdShowApiToken ? 'text' : 'password'}
+                  autoComplete="off"
+                  value={tdApiToken}
+                  onChange={(e) => setTdApiToken(e.target.value)}
+                  placeholder={
+                    tdConfig?.apiTokenConfigured
+                      ? `በራስ-ሰር ተቀምጧል (${tdConfig.apiTokenMask}) — ባዶ ከተዉት ይቀጥላል`
+                      : 'OTP ሲያረጋግጡ በራስ-ሰር ይሞላል'
+                  }
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <MessageCircle className="h-3.5 w-3.5 text-sky-300" />
+                  <span>Private Telegram Channel ID</span>
+                </label>
+                <input
+                  type="text"
+                  value={tdChannelId}
+                  onChange={(e) => setTdChannelId(e.target.value)}
+                  placeholder="በራስ-ሰር ይፈጠራል ወይም -100..."
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                  <KeyRound className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>TeleDrive Bot Token (አማራጭ)</span>
+                </label>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={tdBotToken}
+                  onChange={(e) => setTdBotToken(e.target.value)}
+                  placeholder={
+                    tdConfig?.botTokenConfigured
+                      ? `ተቀምጧል (${tdConfig.botTokenMask}) — ባዶ ከተዉት ይቀጥላል`
+                      : 'MTProto ከተገናኘ አያስፈልግም'
+                  }
+                  className="glass-input w-full px-3.5 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            {tdTestResult && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  tdTestResult.ok
+                    ? 'border-emerald-400/35 bg-emerald-950/60 text-emerald-100'
+                    : 'border-rose-400/35 bg-rose-950/60 text-rose-100'
+                }`}
+              >
+                {tdTestResult.message}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={testingTd || savingTdConfig}
+                onClick={handleTestTeleDrive}
+                className="glass-btn-secondary"
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>{testingTd ? 'በመሞከር ላይ...' : 'TeleDrive ግንኙነት ሞክር'}</span>
+              </button>
+              <button
+                type="submit"
+                disabled={savingTdConfig || testingTd}
+                className="glass-btn-primary"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>{savingTdConfig ? 'በማስቀመጥ ላይ...' : 'TeleDrive አስቀምጥ'}</span>
+              </button>
+              {tdConfig?.configured && (
+                <button
+                  type="button"
+                  disabled={savingTdConfig}
+                  onClick={handleClearTeleDriveConfig}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-100 hover:bg-rose-500/25 disabled:opacity-50"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -3053,8 +3681,8 @@ export function AdminStatsView({
 
           {diagnostics && (
             <>
-              {/* Telegram + TeleCloud + Resend Summary */}
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              {/* Telegram + TeleCloud + TeleDrive + Resend Summary */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
                 <div className="glass-card rounded-2xl p-4 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
@@ -3125,6 +3753,48 @@ export function AdminStatsView({
                   </div>
                   {diagnostics.telecloud?.error && (
                     <p className="text-[11px] text-rose-200">{diagnostics.telecloud.error}</p>
+                  )}
+                </div>
+
+                <div className="glass-card rounded-2xl p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-2 text-xs font-bold text-white">
+                      <HardDrive className="h-4 w-4 text-indigo-300" /> TeleDrive Permanent
+                    </span>
+                    <span
+                      className={`text-xs font-bold ${
+                        diagnostics.teledrive?.ok
+                          ? 'text-emerald-300'
+                          : diagnostics.teledrive?.configured
+                          ? 'text-amber-300'
+                          : 'text-white/55'
+                      }`}
+                    >
+                      {diagnostics.teledrive?.ok
+                        ? `ACTIVE (${diagnostics.teledrive.latencyMs ?? 0} ms)`
+                        : diagnostics.teledrive?.configured
+                        ? diagnostics.teledrive?.enabled
+                          ? 'CONFIGURED (Probe ያድርጉ)'
+                          : 'PAUSED'
+                        : 'NOT CONFIGURED'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-white/70">
+                    <span>
+                      Files: {diagnostics.teledrive?.backedUpCount ?? 0}
+                      {diagnostics.teledrive?.edition ? ` · ${diagnostics.teledrive.edition}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={testingTd}
+                      onClick={handleTestTeleDrive}
+                      className="text-[11px] font-semibold text-indigo-200 underline hover:text-indigo-100 disabled:opacity-50"
+                    >
+                      {testingTd ? '...' : 'ግንኙነት ሞክር'}
+                    </button>
+                  </div>
+                  {diagnostics.teledrive?.error && (
+                    <p className="text-[11px] text-rose-200">{diagnostics.teledrive.error}</p>
                   )}
                 </div>
 

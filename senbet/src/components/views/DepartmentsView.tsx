@@ -118,8 +118,12 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [repUploadProgress, setRepUploadProgress] = useState<number | null>(null);
   const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
 
+  const isTeleDriveActive = Boolean(
+    uploadCfg?.teledriveEnabled && uploadCfg?.permanentStorageProvider === 'TELEDRIVE'
+  );
   const isTeleCloudActive = Boolean(
-    uploadCfg?.telecloudEnabled &&
+    !isTeleDriveActive &&
+      uploadCfg?.telecloudEnabled &&
       (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
         uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
         !uploadCfg.driveEnabled)
@@ -244,7 +248,10 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       setErrorMsg('እባክዎ ፋይል ይምረጡ።');
       return;
     }
-    const validationError = validateUploadFile(matFile, { allowLargeTelecloud: isTeleCloudActive });
+    const validationError = validateUploadFile(matFile, {
+      allowLargeTelecloud: isTeleCloudActive,
+      allowLargeTeledrive: isTeleDriveActive,
+    });
     if (validationError) {
       setErrorMsg(validationError);
       return;
@@ -253,7 +260,9 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     setUploadingMat(true);
     setMatUploadProgress(0);
     setMatUploadStatus(
-      isTeleCloudActive
+      isTeleDriveActive
+        ? 'ፋይሉን በTeleDrive በቋሚነት (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ) በመጫን ላይ...'
+        : isTeleCloudActive
         ? 'ሙሉ ፋይሉን ወደ Ethio telecom TeleCloud በመጫን ላይ...'
         : 'ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...'
     );
@@ -324,8 +333,14 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     setErrorMsg('');
     setStatusMsg('');
 
-    if (repPdf && validateUploadFile(repPdf, { allowLargeTelecloud: isTeleCloudActive })) {
-      setErrorMsg(validateUploadFile(repPdf, { allowLargeTelecloud: isTeleCloudActive })!);
+    const repValidationErr = repPdf
+      ? validateUploadFile(repPdf, {
+          allowLargeTelecloud: isTeleCloudActive,
+          allowLargeTeledrive: isTeleDriveActive,
+        })
+      : null;
+    if (repValidationErr) {
+      setErrorMsg(repValidationErr);
       return;
     }
     setSubmittingRep(true);
@@ -504,7 +519,9 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
               <div className="border-b border-white/15 pb-3">
                 <h3 className="text-sm font-bold text-white">ለሰንበት ትምህርት ቤቱ ሀላፊ ሪፖርት ማቅረቢያ</h3>
                 <p className="mt-0.5 text-xs text-white/65">
-                  ሪፖርትዎን በፅሁፍ ያቅርቡ እና ካለ የPDF ፋይል አያይዘው ይላኩ · ፋይሎች ከ21 ቀናት በኋላ ከDrive በራስ-ሰር ይጸዳሉ።
+                  {isTeleDriveActive
+                    ? 'ሪፖርትዎን በፅሁፍ ያቅርቡ እና ካለ የPDF ፋይል አያይዘው ይላኩ · በTeleDrive የተጫነ ፋይል የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል።'
+                    : 'ሪፖርትዎን በፅሁፍ ያቅርቡ እና ካለ የPDF ፋይል አያይዘው ይላኩ · በGoogle Drive የሚቀመጡ ፋይሎች ከ21 ቀናት በኋላ በራስ-ሰር ይጸዳሉ።'}
                 </p>
               </div>
 
@@ -528,7 +545,14 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     onChange={(e) => {
                       const selected = e.target.files?.[0] || null;
                       setRepPdf(selected);
-                      setErrorMsg(selected ? validateUploadFile(selected, { allowLargeTelecloud: isTeleCloudActive }) || '' : '');
+                      setErrorMsg(
+                        selected
+                          ? validateUploadFile(selected, {
+                              allowLargeTelecloud: isTeleCloudActive,
+                              allowLargeTeledrive: isTeleDriveActive,
+                            }) || ''
+                          : ''
+                      );
                     }}
                     className="glass-input mt-1 block w-full px-3 py-1.5 text-xs text-white/85 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold file:text-zinc-950"
                   />
@@ -777,7 +801,10 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     currentDeptPerm.allowPpt && 'PPT',
                     currentDeptPerm.allowAudio && 'Audio',
                     currentDeptPerm.allowVideo && 'Video',
-                  ].filter(Boolean).join(' · ') : 'PDF'}) · ሰነዶች እስከ 70 MB፣ ሚዲያ እስከ 250 MB ይፈቀዳሉ። ዋናው ፋይል በGoogle Drive ቋሚ ይቀመጣል፤ ትልቅ PDF/Audio/Video ብቻ በገጽ/ጊዜ ተከፍለው ወደ Telegram ይላካሉ።
+                  ].filter(Boolean).join(' · ') : 'PDF'}) ·{' '}
+                  {isTeleDriveActive
+                    ? 'በTeleDrive ሲጫን ፋይሉ በ3 ሳምንት አይሰረዝም — እርስዎ እስኪሰርዙት ድረስ ቋሚ ይቆያል።'
+                    : 'ሰነዶች እስከ 70 MB፣ ሚዲያ እስከ 250 MB ይፈቀዳሉ። ዋናው ፋይል በGoogle Drive (21 ቀን) ይቀመጣል፤ ትልቅ PDF/Audio/Video ወደ Telegram ይላካሉ።'}
                 </p>
               </div>
 
@@ -802,7 +829,14 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     onChange={(e) => {
                       const selected = e.target.files?.[0] || null;
                       setMatFile(selected);
-                      setErrorMsg(selected ? validateUploadFile(selected, { allowLargeTelecloud: isTeleCloudActive }) || '' : '');
+                      setErrorMsg(
+                        selected
+                          ? validateUploadFile(selected, {
+                              allowLargeTelecloud: isTeleCloudActive,
+                              allowLargeTeledrive: isTeleDriveActive,
+                            }) || ''
+                          : ''
+                      );
                     }}
                     className="glass-input mt-1 block w-full px-3 py-1.5 text-xs text-white/85 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold file:text-zinc-950"
                   />
@@ -864,7 +898,12 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                   });
                 };
 
-                const canDelete = isLeadership || group.parts.every((p) => p.uploadedBy === currentUser.id);
+                const isTeleDriveGroup = group.parts.some(
+                  (p) => Boolean(p.teledriveBackedUp || p.providerId === 'TELEDRIVE' || p.storageMode === 'teledrive' || p.teledriveFileId)
+                );
+                const canDelete = isTeleDriveGroup
+                  ? group.parts.every((p) => Number(p.uploadedBy) === Number(currentUser.id))
+                  : isLeadership || group.parts.every((p) => p.uploadedBy === currentUser.id);
                 const actionLabel = m.fileType === 'pdf' ? 'ክፈት' : m.fileType === 'doc' ? 'ይመልከቱ' : 'አጫውት';
 
                 return (
@@ -888,6 +927,11 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                               {group.parts.length} ክፍሎች
                             </span>
                           </>
+                        )}
+                        {(m.teledriveBackedUp || m.providerId === 'TELEDRIVE' || m.storageMode === 'teledrive' || m.teledriveFileId) && (
+                          <span className="rounded border border-indigo-400/40 bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-200">
+                            TeleDrive ✓ (ቋሚ)
+                          </span>
                         )}
                         {(m.telecloudBackedUp || m.telecloudObjectKey) && (
                           <span className="rounded border border-teal-400/40 bg-teal-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-teal-200">
