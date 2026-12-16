@@ -5,7 +5,10 @@ import type {
   InfrastructureSnapshot,
   MessageKind,
   MessageTargetMode,
+  DepartmentMaterial,
+  EducationalResource,
   PermanentStorageProvider,
+  RemoteUploadRef,
   SystemSettings,
   TeleCloudConfig,
   TeleCloudDiagnostics,
@@ -14,6 +17,7 @@ import type {
   TeleDriveConfig,
   TeleDriveDiagnostics,
   TeleDriveEdition,
+  TeleDrivePublicStatus,
 } from '../types';
 import { prepareUploadParts, isMediaFile, MAX_PART_BYTES } from './fileSplitter';
 
@@ -159,10 +163,11 @@ export function getEntityDownloadUrl(
 export function getEntityPreviewUrl(
   kind: FileEntityKind | undefined,
   id: number | string | undefined,
-  fileUrl: string
+  fileUrl: string,
+  companion = false
 ): string {
   if (kind && id !== undefined && (typeof id === 'string' ? id.trim().length > 0 : id > 0)) {
-    return `/api/files/preview?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(String(id))}`;
+    return `/api/files/preview?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(String(id))}${companion ? '&companion=1' : ''}`;
   }
   return fileUrl;
 }
@@ -232,10 +237,10 @@ export interface StoredFileUploadResult {
 
 export const SINGLE_UPLOAD_LIMIT = 18_874_368; // 18 MiB
 export const CHUNK_THRESHOLD = SINGLE_UPLOAD_LIMIT;
-export const DOC_LIMIT_BYTES = 70 * 1024 * 1024; // 70 MB
-export const MEDIA_LIMIT_BYTES = 250 * 1024 * 1024;
-export const TELECLOUD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
-export const TELEDRIVE_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+export const DOC_LIMIT_BYTES = 250 * 1024 * 1024; // 250 MiB (262,144,000 bytes)
+export const MEDIA_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MiB (524,288,000 bytes)
+export const TELECLOUD_MAX_FILE_BYTES = 2000 * 1024 * 1024; // 2,000 MiB
+export const TELEDRIVE_MAX_FILE_BYTES = 2000 * 1024 * 1024; // 2,000 MiB
 export const TELEDRIVE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts
 const TELEGRAM_POLICY_MAX_BYTES = 20 * 1024 * 1024; // 20 MB
 
@@ -246,46 +251,99 @@ export const FILE_LIMITS = {
   video: MEDIA_LIMIT_BYTES,
 } as const;
 
-const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac', 'opus', 'weba']);
-const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi']);
-const DOC_EXTENSIONS = new Set(['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'rtf', 'odt', 'ods', 'odp', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
-const BLOCKED_EXTENSIONS = new Set(['html', 'htm', 'js', 'mjs', 'cjs', 'exe', 'msi', 'bat', 'cmd', 'sh', 'php', 'jsp', 'asp', 'aspx', 'dll', 'so']);
+export const BLOCKED_UPLOAD_EXTENSIONS = new Set([
+  'html', 'htm', 'xhtml', 'js', 'mjs', 'cjs', 'exe', 'bat', 'cmd', 'msi', 'ps1', 'vbs', 'com', 'scr', 'pif',
+]);
+const OFFICE_DOC_EXTENSIONS = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx']);
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'aac', 'flac', 'opus', 'weba', 'wma', 'amr', 'mid', 'midi', 'mka']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', '3gp', 'flv', 'wmv', 'ogv', 'mpeg', 'mpg', 'ts']);
+
+export const MAX_BUNDLE_BYTES = 2000 * 1024 * 1024; // 2,000 MiB (2,097,152,000 bytes = 4,000 * 512 KiB)
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function classifyUploadKind(file: File): 'pdf' | 'audio' | 'video' | 'doc' {
+  const extension = file.name.toLowerCase().split('.').pop() || '';
+  const mime = (file.type || '').toLowerCase();
+  if (extension === 'pdf' || mime === 'application/pdf') return 'pdf';
+  if (AUDIO_EXTENSIONS.has(extension) || mime.startsWith('audio/')) return 'audio';
+  if (VIDEO_EXTENSIONS.has(extension) || mime.startsWith('video/')) return 'video';
+  return 'doc';
+}
 
 export function validateUploadFile(
   file: File,
-  options?: { allowLargeTelecloud?: boolean; allowLargeTeledrive?: boolean }
+  options?: { allowLargeTelecloud?: boolean; allowLargeTeledrive?: boolean; strictLegacyCap?: boolean; maxBytes?: number }
 ): string | null {
-  const extension = file.name.toLowerCase().split('.').pop() || '';
-  if (BLOCKED_EXTENSIONS.has(extension)) {
-    return 'ይህ የፋይል አይነት ለደህንነት ሲባል አይፈቀድም።';
+  if (!file || file.size <= 0) {
+    return 'እባክዎ ባዶ ያልሆነ ፋይል ይምረጡ።';
   }
-  const kind =
-    extension === 'pdf' || file.type === 'application/pdf'
-      ? 'pdf'
-      : AUDIO_EXTENSIONS.has(extension) || file.type.startsWith('audio/')
-      ? 'audio'
-      : VIDEO_EXTENSIONS.has(extension) || file.type.startsWith('video/')
-      ? 'video'
-      : DOC_EXTENSIONS.has(extension) || file.type.startsWith('image/') || file.type.startsWith('text/')
-      ? 'doc'
-      : null;
-
-  if (!kind) {
-    return 'የተፈቀዱ የፋይል አይነቶች PDF፣ Word/Excel/PPT፣ ምስሎች እና የድምጽ/ቪዲዮ ፋይሎች ብቻ ናቸው።';
+  const extension = (file.name.toLowerCase().split('.').pop() || '').trim();
+  if (BLOCKED_UPLOAD_EXTENSIONS.has(extension)) {
+    return `የደህንነት ገደብ: .${extension} (HTML/Script/Executable) ፋይሎችን መጫን አይፈቀድም።`;
   }
-  const allowLarge = Boolean(options?.allowLargeTelecloud || options?.allowLargeTeledrive);
-  const limit = allowLarge ? TELECLOUD_MAX_FILE_BYTES : FILE_LIMITS[kind];
+  const kind = classifyUploadKind(file);
+  const categoryMax = kind === 'audio' || kind === 'video' ? MEDIA_LIMIT_BYTES : DOC_LIMIT_BYTES;
+  const limit =
+    typeof options?.maxBytes === 'number' && options.maxBytes > 0
+      ? Math.min(options.maxBytes, categoryMax)
+      : categoryMax;
   if (file.size > limit) {
-    if (options?.allowLargeTeledrive) {
-      return 'በTeleDrive አንድ ሙሉ ፋይል እስከ 2 GB ብቻ ይፈቀዳል።';
-    }
-    if (options?.allowLargeTelecloud) {
-      return 'በTeleCloud አንድ ሙሉ ፋይል እስከ 2 GB ብቻ ይፈቀዳል።';
-    }
     const mb = Math.round(limit / (1024 * 1024));
     return kind === 'pdf' || kind === 'doc'
-      ? `ሰነዶች እና PDF እስከ ${mb} MB ብቻ ናቸው።`
-      : `የድምጽና ቪዲዮ ፋይሎች እስከ ${mb} MB ብቻ ናቸው።`;
+      ? `ሰነዶች እና PDF/Office ፋይሎች እስከ ${mb} MB ብቻ ይፈቀዳሉ።`
+      : `የድምጽና ቪዲዮ ፋይሎች እስከ ${mb} MB ብቻ ይፈቀዳሉ።`;
+  }
+  return null;
+}
+
+export async function preFlightValidateFile(file: File): Promise<string | null> {
+  const syncErr = validateUploadFile(file);
+  if (syncErr) return syncErr;
+  const ext = (file.name.toLowerCase().split('.').pop() || '').trim();
+  try {
+    const ab = await file.slice(0, 4096).arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    if (bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+      return 'የደህንነት ገደብ: PE/MZ Executable ፋይል መጫን አይፈቀድም።';
+    }
+    if (bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+      return 'የደህንነት ገደብ: ELF Binary Executable ፋይል መጫን አይፈቀድም።';
+    }
+    const asciiHead = new TextDecoder('utf-8', { fatal: false })
+      .decode(bytes.subarray(0, 512))
+      .trimStart()
+      .toLowerCase();
+    if (/^<!doctype\s+html|^<html[\s>]|^<script[\s>]/i.test(asciiHead)) {
+      return 'የደህንነት ገደብ: HTML/Script ይዘት ያለው ፋይል መጫን አይፈቀድም።';
+    }
+    if (ext === 'pdf') {
+      const pdfSig = new TextDecoder().decode(bytes.subarray(0, 5));
+      if (!pdfSig.startsWith('%PDF-')) {
+        return 'ትክክለኛ PDF ፋይል አይደለም (%PDF- ፊርማ አልተገኘም)።';
+      }
+    } else if (ext === 'docx' || ext === 'xlsx' || ext === 'pptx') {
+      if (!(bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07))) {
+        return `ትክክለኛ .${ext} (OOXML ZIP) ሰነድ አይደለም።`;
+      }
+    } else if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
+      const isOle2 = bytes.length >= 4 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+      const isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+      const isRtf = asciiHead.startsWith('{\\rtf');
+      if (!isOle2 && !isZip && !isRtf) {
+        return `ትክክለኛ የ .${ext} ሰነድ ፊርማ አልተገኘም።`;
+      }
+    } else if (OFFICE_DOC_EXTENSIONS.has(ext) === false && classifyUploadKind(file) === 'audio') {
+      // Audio container verification permissive for raw/MP3 ID3/ADTS/OGG/FLAC/RIFF
+    }
+  } catch {
+    // Allow if slice unreadable temporarily; backend re-checks too
   }
   return null;
 }
@@ -401,21 +459,24 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
           serverMediaSplit: Boolean(res?.serverMediaSplit),
           driveCount: Number(res?.driveCount || 0),
         }))
-        .catch(() => ({
-          enabled: false,
-          directUpload: false,
-          driveEnabled: false,
-          telegramEnabled: false,
-          telecloudEnabled: false,
-          teledriveEnabled: false,
-          teledriveMtprotoConnected: false,
-          teledriveMaxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
-          teledriveEdition: 'senapati484' as TeleDriveEdition,
-          permanentStorageProvider: 'TELEGRAM' as PermanentStorageProvider,
-          telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
-          serverMediaSplit: false,
-          driveCount: 0,
-        }))
+        .catch(() => {
+          cachedUploadConfigs.delete(cacheKey);
+          return {
+            enabled: false,
+            directUpload: false,
+            driveEnabled: false,
+            telegramEnabled: false,
+            telecloudEnabled: false,
+            teledriveEnabled: false,
+            teledriveMtprotoConnected: false,
+            teledriveMaxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
+            teledriveEdition: 'senapati484' as TeleDriveEdition,
+            permanentStorageProvider: 'TELEGRAM' as PermanentStorageProvider,
+            telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
+            serverMediaSplit: false,
+            driveCount: 0,
+          };
+        })
     );
   }
   return cachedUploadConfigs.get(cacheKey)!;
@@ -508,7 +569,7 @@ export async function uploadFileToTeleDrive(
   const cfg = await getUploadConfig(options?.forMessage ? 'message' : undefined).catch(() => null);
   onProgress?.(2, 0, file.size, 'ፋይሉን በTeleDrive (እስከ 2 GB ቋሚ ማከማቻ) ለመጫን በማዘጋጀት ላይ...');
 
-  if (cfg?.teledriveMtprotoConnected || file.size > TELEDRIVE_CHUNK_BYTES) {
+  if (cfg?.teledriveMtprotoConnected) {
     const init = await apiFetch<{
       ok: boolean;
       uploadId: string;
@@ -577,6 +638,13 @@ export async function uploadFileToTeleDrive(
       providerEdition: completed?.providerEdition ?? null,
       retentionPolicy: 'UNTIL_UPLOADER_DELETED',
     };
+  }
+
+  if (file.size > SINGLE_UPLOAD_LIMIT) {
+    if (cfg?.telecloudEnabled) {
+      return uploadFileToTeleCloudDirect(file, onProgress, options);
+    }
+    return uploadFileToStorage(file, onProgress, { ...options, storageMode: 'both' });
   }
 
   const form = new FormData();
@@ -1184,9 +1252,12 @@ export async function uploadOriginalAndTelegramSegments(
     return { ...stored, telegramPartCount: uploadedParts };
   }
 
-  // Path B: Default Google Drive + Telegram Vault
-  if (file.size <= TELEGRAM_POLICY_MAX_BYTES) {
-    const stored = await uploadFileToStorage(file, onProgress, { ...options, storageMode: 'gdrive_perm' });
+  // Path B: Default Google Drive / Portal Storage + Optional Telegram Vault
+  if (!cfg.driveEnabled || file.size <= TELEGRAM_POLICY_MAX_BYTES) {
+    const stored = await uploadFileToStorage(file, onProgress, {
+      ...options,
+      storageMode: cfg.driveEnabled ? 'gdrive_perm' : 'both',
+    });
     return { ...stored, telegramPartCount: 0 };
   }
 
@@ -1202,9 +1273,6 @@ export async function uploadOriginalAndTelegramSegments(
     return {
       ...stored,
       telegramPartCount: 0,
-      splitWarning: !splitSupported
-        ? 'Original saved in Google Drive. This large format is not currently split safely, so Telegram mirroring was skipped.'
-        : 'Original saved in Google Drive. Telegram storage is not configured, so no Telegram parts were created.',
     };
   }
 
@@ -1465,6 +1533,108 @@ export async function clearTeleDriveConfig(): Promise<{ ok: boolean; config: Tel
   );
   invalidateUploadConfigCache();
   return res;
+}
+
+export async function getTeleDrivePublicStatus(): Promise<TeleDrivePublicStatus> {
+  return apiFetch<TeleDrivePublicStatus>('/api/teledrive/status');
+}
+
+export async function checkDedupHashes(hashes: string[]): Promise<
+  Record<
+    string,
+    {
+      teledriveFileId?: string | null;
+      remoteChannelId?: string | null;
+      remoteMsgId?: number | null;
+      previewMsgId?: number | null;
+      providerEdition?: TeleDriveEdition;
+    }
+  >
+> {
+  if (!hashes.length) return {};
+  const res = await apiFetch<{ matches?: Record<string, any> }>('/api/files/dedup-check', {
+    method: 'POST',
+    body: JSON.stringify({ hashes }),
+  });
+  return res?.matches || {};
+}
+
+export async function registerDirectTeleDriveUpload(
+  ref: RemoteUploadRef & { deptId?: string | null; grade?: string | number | null; forMessage?: boolean }
+): Promise<StoredFileUploadResult & RemoteUploadRef> {
+  return apiFetch('/api/files/teledrive/register-direct', {
+    method: 'POST',
+    body: JSON.stringify({
+      uploadId: ref.uploadId,
+      originalFileName: ref.originalFileName,
+      mimeType: ref.mimeType,
+      fileSize: ref.fileSize,
+      teledriveFileId: ref.teledriveFileId,
+      remoteChannelId: ref.remoteChannelId,
+      remoteMsgId: ref.remoteMsgId,
+      previewMsgId: ref.previewMsgId,
+      sha256Hash: ref.sha256Hash,
+      deptId: ref.deptId || undefined,
+      grade: ref.grade ?? undefined,
+      forMessage: Boolean(ref.forMessage),
+    }),
+  });
+}
+
+export async function commitResourcesBatch(payload: {
+  title?: string;
+  description?: string;
+  targetDivision?: string;
+  targetGrade?: string | number | null;
+  groupId?: string | null;
+  items: Array<{
+    uploadId?: string;
+    title?: string;
+    description?: string;
+    originalFileName?: string;
+    fileName?: string;
+    mimeType?: string;
+    fileSize?: number;
+    teledriveFileId?: string | null;
+    remoteChannelId?: string | null;
+    remoteMsgId?: number | null;
+    previewMsgId?: number | null;
+    sha256Hash?: string | null;
+    providerEdition?: TeleDriveEdition;
+  }>;
+}): Promise<{ ok: boolean; resources: EducationalResource[]; count: number }> {
+  return apiFetch<{ ok: boolean; resources: EducationalResource[]; count: number }>('/api/resources/batch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function commitMaterialsBatch(payload: {
+  title?: string;
+  description?: string;
+  department?: string;
+  deptId?: string;
+  groupId?: string | null;
+  items: Array<{
+    uploadId?: string;
+    title?: string;
+    description?: string;
+    originalFileName?: string;
+    fileName?: string;
+    mimeType?: string;
+    fileSize?: number;
+    teledriveFileId?: string | null;
+    remoteChannelId?: string | null;
+    remoteMsgId?: number | null;
+    previewMsgId?: number | null;
+    sha256Hash?: string | null;
+    providerEdition?: TeleDriveEdition;
+  }>;
+}): Promise<{ ok: boolean; materials: DepartmentMaterial[]; count: number }> {
+  return apiFetch<{ ok: boolean; materials: DepartmentMaterial[]; count: number }>('/api/materials/batch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 // ---------------- Dynamic Registry Reorder APIs ----------------

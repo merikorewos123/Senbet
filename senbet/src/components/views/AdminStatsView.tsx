@@ -69,7 +69,13 @@ import {
   updateSystemSettings,
   verifyTeleDriveLoginCode,
 } from '../../utils/api';
-import { formatEthiopianDate } from '../../utils/school';
+import {
+  formatEthiopianDate,
+  formatEthiopianDateTime,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
+  getTodayIsoEat,
+} from '../../utils/school';
 import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
 import type {
   AuditLogEntry,
@@ -1520,11 +1526,12 @@ export function AdminStatsView({
     setError('');
     setExportingFormat(format);
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getTodayIsoEat();
+      const todayEtNumeric = formatEthiopianNumeric(today);
       await exportUniversal({
         format,
         title: 'የሰንበት ትምህርት ቤት አጠቃላይ ስታቲስቲክስ (1ኛ - 12ኛ ክፍል)',
-        meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · ጠቅላላ ተማሪዎች፡ ${
+        meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · ጠቅላላ ተማሪዎች፡ ${
           data.summary.totalStudents
         } · አቴንዳንስ፡ ${data.summary.attendanceRate}%`,
         headers: ['ክፍል', 'ክፍለ-ደረጃ', 'የተማሪዎች ብዛት'],
@@ -1533,7 +1540,7 @@ export function AdminStatsView({
           DIVISION_LABELS_AM[g.division],
           g.count,
         ]),
-        filenameBase: `senbet-stats-${today}`,
+        filenameBase: `senbet-stats-${todayEtNumeric.replace(/\//g, '-')}`,
       });
       setStatusMsg(`ስታቲስቲክሱ በ${format.toUpperCase()} ወርዷል።`);
     } catch (err: any) {
@@ -1850,7 +1857,7 @@ export function AdminStatsView({
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.14)" />
                         <XAxis
                           dataKey="date"
-                          tickFormatter={(d) => String(d).slice(5)}
+                          tickFormatter={(d) => formatEthiopianNumeric(String(d)).slice(0, 5)}
                           tick={{ fontSize: 11, fill: 'rgba(255,255,255,0.78)' }}
                           axisLine={{ stroke: 'rgba(255,255,255,0.2)' }}
                           tickLine={false}
@@ -1862,7 +1869,7 @@ export function AdminStatsView({
                             const row = payload[0].payload as AdminStatsPayload['attendanceTrends'][0];
                             return (
                               <div className="space-y-1 rounded-xl border border-white/25 bg-slate-950/90 px-3 py-2 text-xs text-white shadow-xl backdrop-blur-xl">
-                                <p className="font-mono font-bold">{formatEthiopianDate(row.date, useEthiopian)}</p>
+                                <p className="font-mono font-bold">{formatEthiopianReadable(row.date)} ({formatEthiopianNumeric(row.date)})</p>
                                 <p className="text-emerald-300 tabular-nums">ተገኝቷል፡ {row.present}</p>
                                 <p className="text-amber-300 tabular-nums">አርፍዷል፡ {row.late}</p>
                                 <p className="text-rose-300 tabular-nums">ቀርቷል፡ {row.absent}</p>
@@ -1880,7 +1887,7 @@ export function AdminStatsView({
                         <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.14)" />
                         <XAxis
                           dataKey="date"
-                          tickFormatter={(d) => String(d).slice(5)}
+                          tickFormatter={(d) => formatEthiopianNumeric(String(d)).slice(0, 5)}
                           tick={{ fontSize: 11, fill: 'rgba(255,255,255,0.78)' }}
                           axisLine={{ stroke: 'rgba(255,255,255,0.2)' }}
                           tickLine={false}
@@ -1892,7 +1899,7 @@ export function AdminStatsView({
                             const row = payload[0].payload as AdminStatsPayload['attendanceTrends'][0];
                             return (
                               <div className="rounded-xl border border-white/25 bg-slate-950/90 px-3 py-2 text-xs text-white shadow-xl backdrop-blur-xl">
-                                <p className="font-mono font-bold">{formatEthiopianDate(row.date, useEthiopian)}</p>
+                                <p className="font-mono font-bold">{formatEthiopianReadable(row.date)} ({formatEthiopianNumeric(row.date)})</p>
                                 <p className="mt-0.5 font-mono text-emerald-300 tabular-nums">
                                   የመገኘት መጠን፡ {row.rate}% ({row.present + row.late}/{row.total})
                                 </p>
@@ -1984,7 +1991,7 @@ export function AdminStatsView({
             {localSettings?.updatedBy && (
               <p className="text-[11px] text-white/55">
                 መጨረሻ የተሻሻለው በ {localSettings.updatedBy} ·{' '}
-                {formatEthiopianDate(localSettings.updatedAt, useEthiopian)}
+                {formatEthiopianDateTime(localSettings.updatedAt, useEthiopian, { compact: true })}
               </p>
             )}
           </div>
@@ -3818,7 +3825,7 @@ export function AdminStatsView({
                     </span>
                   </div>
                   <p className="text-[11px] text-white/65">
-                    መጨረሻ የተመረመረበት፡ {formatEthiopianDate(diagnostics.checkedAt, useEthiopian)}
+                    መጨረሻ የተመረመረበት፡ {formatEthiopianDateTime(diagnostics.checkedAt, useEthiopian, { compact: true })}
                   </p>
                 </div>
               </div>
@@ -4069,8 +4076,8 @@ export function AdminStatsView({
                 <tbody className="divide-y divide-white/10">
                   {auditLogs.map((log) => (
                     <tr key={log.id} className="hover:bg-white/[0.03]">
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-white/65 whitespace-nowrap">
-                        {log.created_at.slice(0, 19).replace('T', ' ')}
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-white/75 whitespace-nowrap tabular-nums">
+                        {formatEthiopianDateTime(log.created_at, true, { compact: true })}
                       </td>
                       <td className="px-4 py-2.5 text-white">
                         {log.actor_name} <span className="text-white/50">({log.actor_role})</span>

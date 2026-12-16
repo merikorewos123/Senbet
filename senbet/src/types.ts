@@ -181,9 +181,71 @@ export interface FileBackupMetadata {
   expiresAt?: number | string | null;
   remoteChannelId?: string | null;
   remoteMsgId?: number | null;
+  previewMsgId?: number | null;
+  previewCompanionUrl?: string | null;
   sha256Hash?: string | null;
+  fileSize?: number | null;
+  mimeType?: string | null;
   backupStatus?: FileBackupStatus;
   restoreUrl?: string | null;
+}
+
+export interface TeleDrivePublicStatus {
+  enabled: boolean;
+  configured: boolean;
+  mtprotoConnected: boolean;
+  edition: TeleDriveEdition;
+  channelId: string | null;
+  maxFileBytes: number;
+  docLimitBytes: number;
+  mediaLimitBytes: number;
+  batchMaxBytes: number;
+  permanentStorageProvider: PermanentStorageProvider;
+}
+
+export interface RemoteUploadRef {
+  uploadId: string;
+  originalFileName: string;
+  mimeType: string;
+  fileSize: number;
+  teledriveFileId?: string | null;
+  remoteChannelId?: string | null;
+  remoteMsgId?: number | null;
+  previewMsgId?: number | null;
+  sha256Hash?: string | null;
+  providerId?: string;
+  providerEdition?: TeleDriveEdition;
+  dedupReused?: boolean;
+}
+
+export type UploadQueueItemStatus =
+  | 'ready'
+  | 'hashing'
+  | 'uploading'
+  | 'throttled'
+  | 'paused'
+  | 'done'
+  | 'over_limit'
+  | 'blocked'
+  | 'error';
+
+export interface UploadQueueItem {
+  id: string;
+  file: File;
+  name: string;
+  size: number;
+  mimeType: string;
+  category: 'pdf' | 'doc' | 'audio' | 'video' | 'image' | 'other';
+  totalParts: number;
+  completedParts: number;
+  uploadedBytes: number;
+  percent: number;
+  status: UploadQueueItemStatus;
+  statusText: string;
+  errorText?: string;
+  sha256Hash?: string;
+  result?: RemoteUploadRef;
+  canRetry?: boolean;
 }
 
 export interface EducationalResource extends FileBackupMetadata {

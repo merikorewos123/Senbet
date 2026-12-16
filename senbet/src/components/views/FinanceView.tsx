@@ -14,7 +14,15 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, uploadFileToStorage } from '../../utils/api';
-import { formatEthiopianDate, toEthiopianDate } from '../../utils/school';
+import {
+  formatEthiopianDateTime,
+  formatEthiopianMonthLabel,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
+  getTodayIsoEat,
+  toEthiopianMonthKey,
+} from '../../utils/ethiopianCalendar';
+import { EthiopianDateInput, EthiopianMonthInput } from '../EthiopianDateInput';
 import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
 import type {
   AuditLogEntry,
@@ -52,7 +60,7 @@ const money = (value: number) =>
     maximumFractionDigits: 2,
   }).format(value || 0);
 
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const todayIso = () => getTodayIsoEat();
 
 export function FinanceView({
   currentUser,
@@ -65,7 +73,8 @@ export function FinanceView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => toEthiopianMonthKey());
+  const [txDate, setTxDate] = useState(() => todayIso());
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
@@ -91,7 +100,6 @@ export function FinanceView({
     data?.canWrite !== undefined
       ? data.canWrite
       : currentUser.role === 'accountant' || currentUser.role === 'head';
-  const useEthiopian = systemSettings?.ethiopian_calendar !== false;
   const allowUniversalExport = systemSettings?.universal_exports !== false;
 
   const load = useCallback(async () => {
@@ -188,7 +196,7 @@ export function FinanceView({
         );
         receiptUploadId = stored.uploadId;
       }
-      const txDate = String(form.get('transactionDate') || todayIso());
+      const selectedTxDate = String(form.get('transactionDate') || txDate || todayIso());
       const amount = Number(form.get('amount'));
       const categoryVal = String(form.get('category') || 'other');
       const payload: any = {
@@ -201,8 +209,8 @@ export function FinanceView({
         description: String(form.get('description') || ''),
         partyName: String(form.get('partyName') || ''),
         memberId: String(form.get('memberId') || '') || null,
-        transactionDate: txDate,
-        dateEt: toEthiopianDate(txDate).formatted,
+        transactionDate: selectedTxDate,
+        dateEt: formatEthiopianNumeric(selectedTxDate),
         requireApproval: form.get('requireApproval') === 'on',
       };
       if (receiptUploadId) payload.receiptUploadId = receiptUploadId;
@@ -213,6 +221,7 @@ export function FinanceView({
       setNotice(`አዲስ የሂሳብ መዝገብ (${res.txCode || 'TX'}) ተመዝግቧል።`);
       setReceipt(null);
       setReceiptStatus('');
+      setTxDate(todayIso());
       setFormOpen(false);
       await load();
     } catch (err: any) {
@@ -286,10 +295,11 @@ export function FinanceView({
     setExportingFormat(format);
     try {
       const today = todayIso();
+      const todayEtNumeric = formatEthiopianNumeric(today);
       await exportUniversal({
         format,
-        title: `የሰንበት ሂሳብ መዝገብ (${month})`,
-        meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · ጠቅላላ ገቢ፡ ${money(
+        title: `የሰንበት ሂሳብ መዝገብ (${formatEthiopianMonthLabel(month)})`,
+        meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · ጠቅላላ ገቢ፡ ${money(
           data?.summary.totalIncome || 0
         )} · ጠቅላላ ወጪ፡ ${money(data?.summary.totalExpenses || 0)} · ቀሪ ሂሳብ፡ ${money(
           data?.summary.balance || 0
@@ -297,7 +307,7 @@ export function FinanceView({
         headers: ['ኮድ', 'ቀን (ዓ.ም)', 'ዓይነት', 'ሂሳብ', 'ምድብ', 'መግለጫ', 'ከፋይ/ተከፋይ', 'መጠን (ETB)', 'ሁኔታ'],
         rows: visibleTransactions.map((t) => [
           t.txCode || t.id.slice(0, 8),
-          t.dateEt || formatEthiopianDate(t.transactionDate, useEthiopian),
+          formatEthiopianNumeric(t.transactionDate),
           t.type === 'income' ? 'ገቢ' : 'ወጪ',
           accountLabelMap[t.accountId || ''] || t.accountId || 'ካዝና',
           categoryLabelMap[t.category] || t.category,
@@ -306,7 +316,7 @@ export function FinanceView({
           t.amount.toFixed(2),
           t.status === 'approved' ? 'ጸድቋል' : t.status === 'pending' ? 'Pending' : 'ተሰርዟል (Void)',
         ]),
-        filenameBase: `senbet-finance-${month}`,
+        filenameBase: `senbet-finance-${month}-${todayEtNumeric.replace(/\//g, '-')}`,
       });
       setNotice(`የሂሳብ ሪፖርቱ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
     } catch (err: any) {
@@ -527,16 +537,16 @@ export function FinanceView({
                 className="glass-input mt-1 w-full px-3 py-2 font-mono tabular-nums"
               />
             </label>
-            <label className="text-xs text-white/75">
-              ቀን
-              <input
+            <div className="text-xs text-white/75">
+              <span>ቀን (DD/MM/YYYY)</span>
+              <EthiopianDateInput
                 name="transactionDate"
-                type="date"
-                required
-                defaultValue={todayIso()}
-                className="glass-input mt-1 w-full px-3 py-2 font-mono [color-scheme:dark]"
+                value={txDate}
+                onChange={setTxDate}
+                ariaLabel="የግብይት ቀን"
+                className="glass-input mt-1 w-full px-2.5 py-1.5"
               />
-            </label>
+            </div>
             <label className="text-xs text-white/75">
               ከፋይ / ተከፋይ ስም
               <input name="partyName" className="glass-input mt-1 w-full px-3 py-2" placeholder="ስም" />
@@ -582,11 +592,10 @@ export function FinanceView({
             <h3 className="font-bold text-white">የአባላት ወርሃዊ መዋጮ መከታተያ</h3>
             <p className="text-[11px] text-white/55">የተከፈለ መዋጮ በራስ-ሰር ወደ ገቢ መዝገብ ይጨመራል።</p>
           </div>
-          <input
-            type="month"
+          <EthiopianMonthInput
             value={month}
-            onChange={(e) => setMonth(e.target.value)}
-            className="glass-input px-3 py-2 font-mono text-xs [color-scheme:dark]"
+            onChange={setMonth}
+            ariaLabel="የወርሃዊ መዋጮ ወር እና ዓ.ም"
           />
         </div>
         {loading ? (
@@ -656,24 +665,26 @@ export function FinanceView({
       {/* Immutable Ledger Table */}
       <section className="glass-card rounded-2xl p-4 space-y-3">
         <div className="flex flex-wrap items-end gap-2">
-          <label className="text-[11px] text-white/65">
-            ከቀን
-            <input
-              type="date"
+          <div className="text-[11px] text-white/65">
+            <span>ከቀን (DD/MM/YYYY)</span>
+            <EthiopianDateInput
               value={from}
-              onChange={(e) => setFrom(e.target.value)}
-              className="glass-input mt-1 block px-2 py-1.5 [color-scheme:dark]"
+              onChange={setFrom}
+              allowClear
+              ariaLabel="ከቀን"
+              className="glass-input mt-1 block px-2 py-1"
             />
-          </label>
-          <label className="text-[11px] text-white/65">
-            እስከ ቀን
-            <input
-              type="date"
+          </div>
+          <div className="text-[11px] text-white/65">
+            <span>እስከ ቀን (DD/MM/YYYY)</span>
+            <EthiopianDateInput
               value={to}
-              onChange={(e) => setTo(e.target.value)}
-              className="glass-input mt-1 block px-2 py-1.5 [color-scheme:dark]"
+              onChange={setTo}
+              allowClear
+              ariaLabel="እስከ ቀን"
+              className="glass-input mt-1 block px-2 py-1"
             />
-          </label>
+          </div>
           <label className="text-[11px] text-white/65">
             ዓይነት
             <select
@@ -736,10 +747,11 @@ export function FinanceView({
                     <td className="px-2 py-2 font-mono text-[11px] text-amber-200 whitespace-nowrap">
                       {item.txCode || item.id.slice(0, 8)}
                     </td>
-                    <td className="px-2 py-2 text-white/75 whitespace-nowrap">
-                      {useEthiopian
-                        ? item.dateEt || formatEthiopianDate(item.transactionDate, true)
-                        : item.transactionDate}
+                    <td
+                      className="px-2 py-2 font-mono text-white/80 whitespace-nowrap tabular-nums"
+                      title={formatEthiopianReadable(item.transactionDate)}
+                    >
+                      {formatEthiopianNumeric(item.transactionDate)}
                     </td>
                     <td
                       className={
@@ -864,8 +876,8 @@ export function FinanceView({
               <tbody className="divide-y divide-white/10">
                 {(data?.auditLogs || []).map((log) => (
                   <tr key={log.id}>
-                    <td className="px-2 py-1.5 font-mono text-white/65 whitespace-nowrap">
-                      {log.created_at.slice(0, 19).replace('T', ' ')}
+                    <td className="px-2 py-1.5 font-mono text-white/75 whitespace-nowrap tabular-nums">
+                      {formatEthiopianDateTime(log.created_at, true, { compact: true })}
                     </td>
                     <td className="px-2 py-1.5 text-white">{log.actor_name}</td>
                     <td className="px-2 py-1.5 font-mono text-amber-200">{log.action}</td>

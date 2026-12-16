@@ -15,7 +15,10 @@
     "lint": "npm run lint --workspace=react-example"
   },
   "dependencies": {
+    "buffer": "^6.0.3",
+    "mediabunny": "^1.66.8",
     "pdfjs-dist": "^6.5.438",
-    "telegram": "^2.26.22"
+    "telegram": "^2.26.22",
+    "vite-plugin-node-polyfills": "^0.28.0"
   }
 }

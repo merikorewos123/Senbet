@@ -22,6 +22,8 @@ import { isSaveDataMode } from '../utils/network';
 import {
   formatEthiopianDate,
   formatEthiopianDateTime,
+  formatEthiopianNumeric,
+  formatEthiopianTime,
   getDepartmentLabel,
   getGradeLabel,
   isAdminStaff,
@@ -216,7 +218,13 @@ export function WorkspaceLayout({
       ? getDepartmentLabel(currentUser.department, departments.length ? departments : undefined)
       : 'ዋና የሰንበት ትምህርት ቤት አስተዳደር';
 
-  const todayEtLabel = formatEthiopianDate(new Date(), systemSettings.ethiopian_calendar);
+  const [clockNow, setClockNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(new Date()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const todayEtLabel = `${formatEthiopianDate(clockNow, true, 'weekday')} (${formatEthiopianNumeric(clockNow)}) · ${formatEthiopianTime(clockNow, true)}`;
 
   const filteredMobileNav = navItems.filter((item) => {
     if (!sidebarSearch.trim()) return true;

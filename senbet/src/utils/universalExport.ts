@@ -12,6 +12,7 @@ import {
 } from 'docx';
 import * as XLSX from 'xlsx';
 import { exportTableToPdf } from './pdfExport';
+import { ethiopianToIso, parseEthiopianDateString } from './ethiopianCalendar';
 import type { AttendanceStatus } from '../types';
 
 export type UniversalExportFormat = 'pdf' | 'docx' | 'xlsx';
@@ -201,6 +202,18 @@ function normalizeStatusToken(raw: unknown): AttendanceStatus | null {
   return null;
 }
 
+function parseAttendanceDateToken(raw: string): string | null {
+  const s = String(raw || '').trim();
+  const iso = s.match(/(\d{4}-\d{2}-\d{2})/);
+  if (iso) return iso[1];
+  const etMatch = s.match(/(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4})/);
+  if (etMatch) {
+    const et = parseEthiopianDateString(etMatch[1]);
+    if (et) return ethiopianToIso(et.year, et.month, et.day);
+  }
+  return null;
+}
+
 export async function parseAttendanceExcel(
   file: File,
   fallbackDate: string
@@ -213,11 +226,11 @@ export async function parseAttendanceExcel(
   const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '' });
   if (rows.length < 2) return [];
 
-  // Find header row (looks for ISO dates YYYY-MM-DD or Status/ሁኔታ or name columns)
+  // Find header row (looks for Ethiopian DD/MM/YYYY or ISO YYYY-MM-DD or Status/ሁኔታ or name columns)
   let headerIdx = 0;
   for (let i = 0; i < Math.min(5, rows.length); i++) {
     const r = rows[i].map((c) => String(c || '').trim());
-    if (r.some((c) => /^\d{4}-\d{2}-\d{2}$/.test(c) || /ስም|student|name/i.test(c))) {
+    if (r.some((c) => Boolean(parseAttendanceDateToken(c)) || /ስም|student|name/i.test(c))) {
       headerIdx = i;
       break;
     }
@@ -229,8 +242,8 @@ export async function parseAttendanceExcel(
 
   headerRow.forEach((cell, idx) => {
     if (/ስም|student|name/i.test(cell)) nameCol = idx;
-    const match = cell.match(/(\d{4}-\d{2}-\d{2})/);
-    if (match) dateCols.push({ col: idx, date: match[1] });
+    const parsedDate = parseAttendanceDateToken(cell);
+    if (parsedDate) dateCols.push({ col: idx, date: parsedDate });
   });
 
   // Fallback for 2-column or 3-column sheet [Name, Status] or [Name, Date, Status]
@@ -247,13 +260,12 @@ export async function parseAttendanceExcel(
         if (st) results.push({ studentName, date: dc.date, status: st });
       }
     } else {
-      const maybeDate = String(row[1] || '').trim();
-      const hasDateCol = /^\d{4}-\d{2}-\d{2}$/.test(maybeDate);
-      const st = normalizeStatusToken(hasDateCol ? row[2] : row[1] || row[2]);
+      const maybeDate = parseAttendanceDateToken(String(row[1] || '').trim());
+      const st = normalizeStatusToken(maybeDate ? row[2] : row[1] || row[2]);
       if (st) {
         results.push({
           studentName,
-          date: hasDateCol ? maybeDate : fallbackDate,
+          date: maybeDate || fallbackDate,
           status: st,
         });
       }

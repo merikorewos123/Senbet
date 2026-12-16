@@ -303,6 +303,16 @@ export async function mtprotoSendLoginCode({ apiId, apiHash, phoneNumber }) {
   }
 }
 
+export const TELEDRIVE_CATALOG_MARKER = "#SENBET_TELEDRIVE_CATALOG_V3";
+
+export function parseFloodWaitSeconds(err) {
+  if (!err) return 0;
+  if (typeof err.seconds === "number" && err.seconds > 0) return Math.ceil(err.seconds);
+  const msg = String(err?.errorMessage || err?.message || err || "");
+  const m = msg.match(/FLOOD_WAIT[_\s:]*(\d+)/i) || msg.match(/wait\s+of\s+(\d+)\s+seconds/i);
+  return m ? Math.max(1, Number(m[1])) : 0;
+}
+
 function formatChannelIdFromEntity(entity) {
   if (!entity || entity.id == null) return null;
   const raw = String(entity.id).replace(/^-?100/, "");
@@ -331,12 +341,29 @@ async function resolveOrCreateStorageChannel(client, preferredChannelId) {
   }
 
   try {
-    const dialogs = await client.getDialogs({ limit: 40 });
+    const dialogs = await client.getDialogs({ limit: 50 });
     for (const d of dialogs) {
       const ent = d?.entity;
-      if (ent && ent.className === "Channel" && String(ent.title || "").trim() === "Senbet TeleDrive Vault") {
+      if (!ent || ent.className !== "Channel") continue;
+      const title = String(ent.title || "").trim();
+      const topMsgText = String(d?.message?.message || "");
+      if (title === "Senbet TeleDrive Vault" || topMsgText.includes(TELEDRIVE_CATALOG_MARKER)) {
         const formatted = formatChannelIdFromEntity(ent);
         if (formatted) return formatted;
+      }
+    }
+    for (const d of dialogs) {
+      const ent = d?.entity;
+      if (!ent || ent.className !== "Channel" || !ent.creator) continue;
+      try {
+        const pinned = await client.getMessages(ent, { ids: ent.pinnedMsgId ? [ent.pinnedMsgId] : undefined, limit: 1 });
+        const pinnedText = String(pinned?.[0]?.message || "");
+        if (pinnedText.includes(TELEDRIVE_CATALOG_MARKER)) {
+          const formatted = formatChannelIdFromEntity(ent);
+          if (formatted) return formatted;
+        }
+      } catch {
+        // ignore dialog inspection error
       }
     }
   } catch {
@@ -354,7 +381,25 @@ async function resolveOrCreateStorageChannel(client, preferredChannelId) {
     );
     const chats = Array.isArray(created?.chats) ? created.chats : [];
     if (chats[0]?.id != null) {
-      return `-100${String(chats[0].id)}`;
+      const channelId = `-100${String(chats[0].id)}`;
+      try {
+        const peer = await client.getInputEntity(channelId);
+        const anchorPayload = JSON.stringify({
+          schema: 3,
+          marker: TELEDRIVE_CATALOG_MARKER,
+          app: "senbet",
+          createdAt: new Date().toISOString(),
+        });
+        const sent = await client.sendMessage(peer, {
+          message: `${TELEDRIVE_CATALOG_MARKER}\n${anchorPayload}`,
+        });
+        if (sent?.id) {
+          await client.pinMessage(peer, sent.id, { notify: false }).catch(() => {});
+        }
+      } catch {
+        // Non-fatal if pinning anchor fails
+      }
+      return channelId;
     }
   } catch {
     // Fallback safely to Saved Messages ("me") if channel creation hits account limit

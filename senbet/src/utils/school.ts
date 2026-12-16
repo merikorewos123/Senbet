@@ -139,228 +139,42 @@ export function formatMessageTarget(targetType: string, targetValue: string): st
   return targetValue;
 }
 
-// ---------- Ethiopian Calendar (ዓ.ም.) Utilities ----------
-const ETHIOPIAN_MONTHS = [
-  'መስከረም',
-  'ጥቅምት',
-  'ኅዳር',
-  'ታኅሣሥ',
-  'ጥር',
-  'የካቲት',
-  'መጋቢት',
-  'ሚያዝያ',
-  'ግንቦት',
-  'ሰኔ',
-  'ሐምሌ',
-  'ነሐሴ',
-  'ጳጉሜ',
-] as const;
+// ---------- Ethiopian Calendar (ዓ.ም.) Utilities (Centralized in ethiopianCalendar.ts) ----------
+export {
+  ETHIOPIAN_MONTHS,
+  ETHIOPIAN_MONTHS_EN,
+  ETHIOPIAN_WEEKDAYS,
+  ethiopianToGregorianDate,
+  ethiopianToIso,
+  ethiopianToJdn,
+  formatEtMonthKeyParts,
+  formatEtNumericParts,
+  formatEthiopianDate,
+  formatEthiopianDateTime,
+  formatEthiopianMonthLabel,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
+  formatEthiopianTime,
+  formatLastSeenLabel,
+  getCurrentEthiopianParts,
+  getDaysInEthiopianMonth,
+  getEthiopianMonthName,
+  getRecentSundays,
+  getTodayIsoEat,
+  gregorianToJdn,
+  isEthiopianLeapYear,
+  isValidEthiopianDate,
+  jdnToEthiopian,
+  jdnToGregorian,
+  parseAppTimestamp,
+  parseEthiopianDateString,
+  parseEthiopianMonthKey,
+  toAddisAbabaShiftedDate,
+  toEthiopianDate,
+  toEthiopianMonthKey,
+  type EthiopianDateParts,
+} from './ethiopianCalendar';
 
-const ETHIOPIAN_WEEKDAYS = [
-  'እሑድ',
-  'ሰኞ',
-  'ማክሰኞ',
-  'ረቡዕ',
-  'ሐሙስ',
-  'ዓርብ',
-  'ቅዳሜ',
-] as const;
-
-function gregorianToJdn(year: number, month: number, day: number): number {
-  const a = Math.floor((14 - month) / 12);
-  const y = year + 4800 - a;
-  const m = month + 12 * a - 3;
-  return (
-    day +
-    Math.floor((153 * m + 2) / 5) +
-    365 * y +
-    Math.floor(y / 4) -
-    Math.floor(y / 100) +
-    Math.floor(y / 400) -
-    32045
-  );
-}
-
-export interface EthiopianDateParts {
-  year: number;
-  month: number; // 1..13
-  day: number; // 1..30 (or 1..6 for Pagume)
-  monthName: string;
-  weekdayName: string;
-  formatted: string;
-  short: string;
-}
-
-export function toEthiopianDate(input?: Date | string | null): EthiopianDateParts {
-  let d: Date;
-  if (input instanceof Date) {
-    d = input;
-  } else if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}/.test(input)) {
-    const [y, m, day] = input.slice(0, 10).split('-').map(Number);
-    d = new Date(Date.UTC(y, m - 1, day, 12, 0, 0));
-  } else if (input) {
-    const parsed = new Date(input);
-    d = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
-  } else {
-    d = new Date();
-  }
-
-  const gYear = d.getUTCFullYear();
-  const gMonth = d.getUTCMonth() + 1;
-  const gDay = d.getUTCDate();
-  const weekdayName = ETHIOPIAN_WEEKDAYS[d.getUTCDay()] || '';
-
-  const jdn = gregorianToJdn(gYear, gMonth, gDay);
-  const JD_ETHIOPIC_EPOCH = 1724221;
-  const etYear = Math.floor((4 * (jdn - JD_ETHIOPIC_EPOCH) + 1463) / 1461);
-  const startOfYear = JD_ETHIOPIC_EPOCH + 365 * (etYear - 1) + Math.floor(etYear / 4);
-  const dayOfYear = jdn - startOfYear;
-  const etMonth = Math.min(13, Math.floor(dayOfYear / 30) + 1);
-  const etDay = (dayOfYear % 30) + 1;
-  const monthName = ETHIOPIAN_MONTHS[etMonth - 1] || 'መስከረም';
-
-  return {
-    year: etYear,
-    month: etMonth,
-    day: etDay,
-    monthName,
-    weekdayName,
-    formatted: `${weekdayName}፣ ${monthName} ${etDay} ቀን ${etYear} ዓ.ም`,
-    short: `${monthName} ${etDay}/${etYear}`,
-  };
-}
-
-export function parseAppTimestamp(input?: Date | string | null): Date | null {
-  if (!input) return null;
-  if (input instanceof Date) {
-    return Number.isNaN(input.getTime()) ? null : input;
-  }
-  const raw = String(input).trim();
-  if (!raw) return null;
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
-    ? raw.replace(' ', 'T') + 'Z'
-    : raw;
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
-const ETHIOPIA_UTC_OFFSET_MS = 3 * 60 * 60 * 1000;
-
-function toAddisAbabaShiftedDate(date: Date): Date {
-  return new Date(date.getTime() + ETHIOPIA_UTC_OFFSET_MS);
-}
-
-export function formatEthiopianTime(
-  input?: Date | string | null,
-  useEthiopian = true
-): string {
-  const parsed = parseAppTimestamp(input);
-  if (!parsed) return '—';
-  const eat = toAddisAbabaShiftedDate(parsed);
-  const eatHour = eat.getUTCHours();
-  const eatMinute = String(eat.getUTCMinutes()).padStart(2, '0');
-
-  if (!useEthiopian) {
-    const h12 = eatHour % 12 || 12;
-    const ampm = eatHour >= 12 ? 'PM' : 'AM';
-    return `${String(h12).padStart(2, '0')}:${eatMinute} ${ampm}`;
-  }
-
-  const ethHour = (eatHour + 6) % 12 || 12;
-  const period =
-    eatHour >= 6 && eatHour < 12
-      ? 'ጠዋት'
-      : eatHour >= 12 && eatHour < 18
-      ? 'ቀን'
-      : eatHour >= 18
-      ? 'ምሽት'
-      : 'ሌሊት';
-
-  return `${ethHour}:${eatMinute} ${period}`;
-}
-
-export function formatEthiopianDate(input?: Date | string | null, useEthiopian = true): string {
-  if (!input) return '—';
-  if (!useEthiopian) {
-    if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}/.test(input)) return input.slice(0, 10);
-    const d = parseAppTimestamp(input);
-    return d ? toAddisAbabaShiftedDate(d).toISOString().slice(0, 10) : String(input);
-  }
-  if (typeof input === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.trim())) {
-    return toEthiopianDate(input).formatted;
-  }
-  const parsed = parseAppTimestamp(input);
-  if (!parsed) return toEthiopianDate(input).formatted;
-  const eat = toAddisAbabaShiftedDate(parsed);
-  const eatDayNoon = new Date(
-    Date.UTC(eat.getUTCFullYear(), eat.getUTCMonth(), eat.getUTCDate(), 12, 0, 0)
-  );
-  return toEthiopianDate(eatDayNoon).formatted;
-}
-
-export function formatEthiopianDateTime(
-  input?: Date | string | null,
-  useEthiopian = true,
-  options?: { compact?: boolean }
-): string {
-  const parsed = parseAppTimestamp(input);
-  if (!parsed) return '—';
-  const eat = toAddisAbabaShiftedDate(parsed);
-  const timeLabel = formatEthiopianTime(parsed, useEthiopian);
-  if (!useEthiopian) {
-    const y = eat.getUTCFullYear();
-    const m = String(eat.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(eat.getUTCDate()).padStart(2, '0');
-    return `${y}-${m}-${day} ${timeLabel}`;
-  }
-  const eatDayNoon = new Date(
-    Date.UTC(eat.getUTCFullYear(), eat.getUTCMonth(), eat.getUTCDate(), 12, 0, 0)
-  );
-  const et = toEthiopianDate(eatDayNoon);
-  const dateLabel = options?.compact
-    ? `${et.monthName} ${et.day}/${et.year}`
-    : `${et.monthName} ${et.day} ቀን ${et.year} ዓ.ም`;
-  return `${dateLabel} · ${timeLabel}`;
-}
-
-export function formatLastSeenLabel(
-  input?: Date | string | null,
-  useEthiopian = true
-): { label: string; isOnline: boolean } {
-  const parsed = parseAppTimestamp(input);
-  if (!parsed) return { label: 'ገና አልታየም', isOnline: false };
-  const diffMs = Date.now() - parsed.getTime();
-  if (diffMs >= -30_000 && diffMs <= 3 * 60 * 1000) {
-    return { label: 'አሁን በመስመር ላይ', isOnline: true };
-  }
-  return {
-    label: formatEthiopianDateTime(parsed, useEthiopian, { compact: true }),
-    isOnline: false,
-  };
-}
-
-export function getRecentSundays(count = 6, anchorIso?: string): Array<{ iso: string; ethiopian: string; shortEt: string }> {
-  const base = anchorIso && /^\d{4}-\d{2}-\d{2}/.test(anchorIso)
-    ? new Date(`${anchorIso.slice(0, 10)}T12:00:00Z`)
-    : new Date();
-  const cur = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), 12, 0, 0));
-  const dow = cur.getUTCDay();
-  cur.setUTCDate(cur.getUTCDate() - dow); // nearest past/current Sunday
-
-  const sundays: Array<{ iso: string; ethiopian: string; shortEt: string }> = [];
-  for (let i = 0; i < count; i++) {
-    const dt = new Date(cur);
-    dt.setUTCDate(cur.getUTCDate() - i * 7);
-    const iso = dt.toISOString().slice(0, 10);
-    const et = toEthiopianDate(dt);
-    sundays.push({
-      iso,
-      ethiopian: `${et.day}/${et.month}/${et.year}`,
-      shortEt: `${et.day}/${et.month}/${et.year}`,
-    });
-  }
-  return sundays.reverse();
-}
 
 export function isStudentRegistrationUrl(loc?: { pathname?: string; search?: string; hash?: string }): boolean {
   if (typeof window === 'undefined' && !loc) return false;

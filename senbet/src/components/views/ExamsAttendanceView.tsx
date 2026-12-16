@@ -21,9 +21,11 @@ import { exportExamResultsPdf } from '../../utils/pdfExport';
 import { exportUniversal, parseAttendanceExcel, type UniversalExportFormat } from '../../utils/universalExport';
 import {
   ATTENDANCE_LABELS,
-  formatEthiopianDate,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
   getGradeLabel,
   getRecentSundays,
+  getTodayIsoEat,
   GRADES,
   isAdminStaff,
   isLeadershipRole,
@@ -87,7 +89,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const [editingExam, setEditingExam] = useState<ExamResult | null>(null);
 
   // Excel-style Multi-Sunday Attendance state
-  const [attDate, setAttDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [attDate, setAttDate] = useState(() => getTodayIsoEat());
   const [dirtyCells, setDirtyCells] = useState<Record<string, { status: AttendanceStatus; note: string }>>({});
   const [savingAtt, setSavingAtt] = useState(false);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
@@ -96,7 +98,6 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const isAdmin = isAdminStaff(currentUser.role);
   const canManageAttendance = isAdmin || currentUser.role === 'teacher';
   const canManageExams = isLeadershipRole(currentUser.role) || currentUser.role === 'teacher';
-  const useEthiopian = systemSettings?.ethiopian_calendar !== false;
   const showAbsenceAlerts = systemSettings?.absence_alerts !== false;
   const allowUniversalExport = systemSettings?.universal_exports !== false;
 
@@ -424,11 +425,12 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           currentUser.fullName
         );
       } else {
-        const today = new Date().toISOString().slice(0, 10);
+        const today = getTodayIsoEat();
+        const todayEtNumeric = formatEthiopianNumeric(today);
         await exportUniversal({
           format,
           title: `የተማሪዎች የፈተና ውጤት መግለጫ (${canManageAttendance ? gradeScopeLabel : currentUser.fullName})`,
-          meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · አዘጋጅ፡ ${currentUser.fullName}`,
+          meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · አዘጋጅ፡ ${currentUser.fullName}`,
           headers: ['ተ.ቁ', 'ተማሪ', 'ክፍል', 'የትምህርት አይነት', 'ፈተና', 'ውጤት', 'አስተያየት'],
           rows: visibleExams.map((x, idx) => [
             idx + 1,
@@ -439,7 +441,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
             `${x.score} / ${x.maxScore}`,
             x.remarks || '—',
           ]),
-          filenameBase: `ውጤት_${today}`,
+          filenameBase: `ውጤት_${todayEtNumeric.replace(/\//g, '-')}`,
         });
       }
       setStatusMsg(`የፈተና ውጤቱ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
@@ -455,22 +457,23 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     setStatusMsg('');
     setExportingKey(`att-${format}`);
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getTodayIsoEat();
+      const todayEtNumeric = formatEthiopianNumeric(today);
       await exportUniversal({
         format,
         title: `የተማሪዎች አቴንዳንስ ሪፖርት (${canManageAttendance ? gradeScopeLabel : currentUser.fullName})`,
-        meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · አዘጋጅ፡ ${currentUser.fullName} · መዝገቦች፡ ${visibleAttendanceHistory.length}`,
-        headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (ዓ.ም)', 'ቀን (ISO)', 'ሁኔታ', 'ማስታወሻ'],
+        meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · አዘጋጅ፡ ${currentUser.fullName} · መዝገቦች፡ ${visibleAttendanceHistory.length}`,
+        headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (DD/MM/YYYY)', 'ቀን (ዓ.ም)', 'ሁኔታ', 'ማስታወሻ'],
         rows: visibleAttendanceHistory.map((r, idx) => [
           idx + 1,
           r.studentName || '',
           getGradeLabel(r.grade),
-          formatEthiopianDate(r.date, useEthiopian),
-          r.date,
+          formatEthiopianNumeric(r.date),
+          formatEthiopianReadable(r.date),
           ATTENDANCE_LABELS[r.status] || r.status,
           r.note || '—',
         ]),
-        filenameBase: `አቴንዳንስ_${today}`,
+        filenameBase: `አቴንዳንስ_${todayEtNumeric.replace(/\//g, '-')}`,
       });
       setStatusMsg(`የአቴንዳንስ ሪፖርቱ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
     } catch (err: any) {
@@ -901,10 +904,10 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                         <th className="px-3 py-2.5 font-semibold">ክፍል</th>
                         {sundayCols.map((col) => (
                           <th key={col.iso} className="px-2 py-2.5 text-center font-semibold min-w-[96px]">
-                            <div className="text-[11px] text-amber-200">
-                              {useEthiopian ? col.ethiopian : col.iso}
+                            <div className="font-mono text-[11px] text-amber-200 tabular-nums">
+                              {col.ethiopian}
                             </div>
-                            <div className="font-mono text-[10px] text-white/50 tabular-nums">{col.iso}</div>
+                            <div className="text-[10px] text-white/60">{col.readableShort}</div>
                           </th>
                         ))}
                       </tr>
@@ -927,7 +930,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                                   type="button"
                                   onClick={() => cycleCellStatus(st.id, col.iso)}
                                   onKeyDown={(e) => handleCellKeyDown(e, st.id, col.iso)}
-                                  title={`${st.fullName} · ${col.iso} — ${
+                                  title={`${st.fullName} · ${col.ethiopian} (${col.readableShort}) — ${
                                     cell.status ? ATTENDANCE_LABELS[cell.status] : 'አልተሞላም'
                                   }`}
                                   className={`w-full rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-amber-300/70 ${cellBadgeClasses(
@@ -1008,8 +1011,11 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                   <tbody className="divide-y divide-white/10">
                     {visibleAttendanceHistory.map((rec) => (
                       <tr key={rec.id} className="hover:bg-white/[0.04]">
-                        <td className="px-4 py-3 font-mono text-white/80 tabular-nums">
-                          {formatEthiopianDate(rec.date, useEthiopian)}
+                        <td
+                          className="px-4 py-3 font-mono text-white/80 tabular-nums"
+                          title={formatEthiopianReadable(rec.date)}
+                        >
+                          {formatEthiopianNumeric(rec.date)}
                         </td>
                         <td className="px-4 py-3 font-semibold text-white">{rec.studentName}</td>
                         <td className="px-4 py-3 text-white/75">{getGradeLabel(rec.grade)}</td>

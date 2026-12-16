@@ -21,12 +21,15 @@ import { apiFetch } from '../../utils/api';
 import {
   copyTextToClipboard,
   DEFAULT_DEPARTMENTS,
-  formatEthiopianDate,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
   formatLastSeenLabel,
+  getCurrentEthiopianParts,
   getDepartmentLabel,
   getDivisionLabel,
   getGradeLabel,
   getStudentRegistrationUrl,
+  getTodayIsoEat,
   GRADES,
   isAdminStaff,
   isLeadershipRole,
@@ -125,7 +128,7 @@ export function AccountsAdminView({
   const [assignTeacherId, setAssignTeacherId] = useState('');
   const [assignGrade, setAssignGrade] = useState('1');
   const [assignSubject, setAssignSubject] = useState('');
-  const [assignTerm, setAssignTerm] = useState('2018 ዓ.ም');
+  const [assignTerm, setAssignTerm] = useState(() => `${getCurrentEthiopianParts().year} ዓ.ም`);
 
   // Student Transfer form
   const [transferStudentId, setTransferStudentId] = useState('');
@@ -138,7 +141,6 @@ export function AccountsAdminView({
   const isDeptHead = currentUser.role === 'dept_head';
   const isMemberAdminHead = isDeptHead && currentUser.department === 'member_admin';
   const canCreate = isAdmin || isDeptHead;
-  const useEthiopian = systemSettings?.ethiopian_calendar !== false;
   const allowUniversalExport = systemSettings?.universal_exports !== false;
 
   async function loadAllData() {
@@ -469,11 +471,12 @@ export function AccountsAdminView({
     setErrorMsg('');
     setExportingFormat(format);
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getTodayIsoEat();
+      const todayEtNumeric = formatEthiopianNumeric(today);
       await exportUniversal({
         format,
         title: 'የሰንበት ትምህርት ቤት አባላትና ተማሪዎች ዝርዝር',
-        meta: `ቀን፡ ${formatEthiopianDate(today, useEthiopian)} · አዘጋጅ፡ ${currentUser.fullName} · ብዛት፡ ${filteredUsers.length}`,
+        meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · አዘጋጅ፡ ${currentUser.fullName} · ብዛት፡ ${filteredUsers.length}`,
         headers: ['ተ.ቁ', 'ሙሉ ስም', 'የስራ ድርሻ', 'ክፍል / የስራ ክፍል', 'ኢሜይል', 'ስልክ', 'ሁኔታ'],
         rows: filteredUsers.map((u, idx) => [
           idx + 1,
@@ -488,7 +491,7 @@ export function AccountsAdminView({
           u.phone || '—',
           STATUS_LABELS[u.status || 'ACTIVE'],
         ]),
-        filenameBase: `አባላት_${today}`,
+        filenameBase: `አባላት_${todayEtNumeric.replace(/\//g, '-')}`,
       });
       setStatusMsg(`ዝርዝሩ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
     } catch (err: any) {
@@ -1166,8 +1169,8 @@ export function AccountsAdminView({
                               <span>መርምር / አጽድቅ</span>
                             </button>
                           ) : (
-                            <span className="text-[11px] text-white/60">
-                              {formatEthiopianDate(r.updatedAt, useEthiopian)}
+                            <span className="font-mono text-[11px] text-white/65 tabular-nums">
+                              {formatEthiopianNumeric(r.updatedAt)}
                             </span>
                           )}
                         </td>
@@ -1323,7 +1326,7 @@ export function AccountsAdminView({
                     </p>
                     <p className="text-white/65">
                       {t.reason} · አዛዋሪ፡ {t.transferredByName || '—'} ·{' '}
-                      {formatEthiopianDate(t.createdAt, useEthiopian)}
+                      <span className="font-mono tabular-nums">{formatEthiopianNumeric(t.createdAt)}</span>
                     </p>
                   </div>
                 ))

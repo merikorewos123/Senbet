@@ -19,7 +19,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { apiFetch, getEntityDownloadUrl, getUploadConfig, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind, type UploadServerConfig } from '../../utils/api';
 import {
   DEFAULT_DEPARTMENTS,
-  formatEthiopianDate,
+  formatEthiopianNumeric,
   getDepartmentLabel,
   isAdminStaff,
   isLeadershipRole,
@@ -32,11 +32,13 @@ import type {
   DepartmentReport,
   DeptPermission,
   Directive,
+  EducationalResource,
   ResourceType,
   SubDepartment,
   UserRecord,
 } from '../../types';
 import { MediaPreviewModal } from '../MediaPreviewModal';
+import { UploadStudio } from '../UploadStudio';
 
 interface MaterialGroup {
   key: string;
@@ -66,18 +68,6 @@ function groupMaterials(items: DepartmentMaterial[]): MaterialGroup[] {
   });
 }
 
-function buildAcceptString(perm?: DeptPermission): string {
-  if (!perm) return '.pdf,application/pdf';
-  const parts: string[] = [];
-  if (perm.allowPdf) parts.push('.pdf,application/pdf');
-  if (perm.allowDoc) parts.push('.doc,.docx,.png,.jpg,.jpeg,.webp');
-  if (perm.allowExcel) parts.push('.xls,.xlsx,.csv');
-  if (perm.allowPpt) parts.push('.ppt,.pptx');
-  if (perm.allowAudio) parts.push('audio/*');
-  if (perm.allowVideo) parts.push('video/*');
-  return parts.length > 0 ? parts.join(',') : '.pdf,application/pdf';
-}
-
 interface DepartmentsViewProps {
   currentUser: UserRecord;
 }
@@ -102,14 +92,6 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [dirTitle, setDirTitle] = useState('');
   const [dirBody, setDirBody] = useState('');
 
-  // Material upload
-  const [matTitle, setMatTitle] = useState('');
-  const [matDesc, setMatDesc] = useState('');
-  const [matFile, setMatFile] = useState<File | null>(null);
-  const [uploadingMat, setUploadingMat] = useState(false);
-  const [matUploadProgress, setMatUploadProgress] = useState<number | null>(null);
-  const [matUploadStatus, setMatUploadStatus] = useState('');
-
   // Report submit
   const [repTitle, setRepTitle] = useState('');
   const [repContent, setRepContent] = useState('');
@@ -119,14 +101,15 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
 
   const isTeleDriveActive = Boolean(
-    uploadCfg?.teledriveEnabled && uploadCfg?.permanentStorageProvider === 'TELEDRIVE'
+    uploadCfg?.teledriveEnabled &&
+      (uploadCfg.permanentStorageProvider === 'TELEDRIVE' || (!uploadCfg.driveEnabled && !uploadCfg.telecloudEnabled))
   );
   const isTeleCloudActive = Boolean(
     !isTeleDriveActive &&
       uploadCfg?.telecloudEnabled &&
       (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
         uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
-        !uploadCfg.driveEnabled)
+        (!uploadCfg.driveEnabled && !uploadCfg.teledriveEnabled))
   );
 
   // Sub-department composer
@@ -141,10 +124,18 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     fileType: ResourceType;
     fileUrl: string;
     fileName: string;
+    fileSize?: number | null;
     entityKind: FileEntityKind;
     entityId: number;
     telegramParts?: DepartmentMaterial['telegramParts'];
     materialParts?: DepartmentMaterial[];
+    sha256Hash?: string | null;
+    remoteChannelId?: string | null;
+    remoteMsgId?: number | null;
+    previewMsgId?: number | null;
+    previewCompanionUrl?: string | null;
+    uploadedBy?: number;
+    isTeleDrive?: boolean;
   } | null>(null);
 
   const isAdmin = isAdminStaff(currentUser.role);
@@ -153,7 +144,6 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const isReceiver = currentUser.role === 'dept_member';
 
   const currentDeptPerm = currentUser.department ? permissionsMap[currentUser.department] : undefined;
-  const acceptString = useMemo(() => buildAcceptString(currentDeptPerm), [currentDeptPerm]);
 
   async function loadAll() {
     setLoading(true);
@@ -240,76 +230,17 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     }
   }
 
-  async function handleUploadMaterial(e: React.FormEvent) {
-    e.preventDefault();
-    setErrorMsg('');
-    setStatusMsg('');
-    if (!matFile) {
-      setErrorMsg('እባክዎ ፋይል ይምረጡ።');
-      return;
-    }
-    const validationError = validateUploadFile(matFile, {
-      allowLargeTelecloud: isTeleCloudActive,
-      allowLargeTeledrive: isTeleDriveActive,
-    });
-    if (validationError) {
-      setErrorMsg(validationError);
-      return;
-    }
-
-    setUploadingMat(true);
-    setMatUploadProgress(0);
-    setMatUploadStatus(
-      isTeleDriveActive
-        ? 'ፋይሉን በTeleDrive በቋሚነት (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ) በመጫን ላይ...'
-        : isTeleCloudActive
-        ? 'ሙሉ ፋይሉን ወደ Ethio telecom TeleCloud በመጫን ላይ...'
-        : 'ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...'
-    );
-    try {
-      const { splitWarning, telegramPartCount: _telegramPartCount, ...uploadedFile } = await uploadOriginalAndTelegramSegments(
-        matFile,
-        (percent, _loaded, _total, status) => {
-          setMatUploadProgress(Math.min(96, percent));
-          if (status) setMatUploadStatus(status);
-        },
-        {
-          deptId: currentUser.department || undefined,
-          storageMode: 'both',
-        }
-      );
-
-      setMatUploadProgress(98);
-      setMatUploadStatus('በማጠናቀቅ ላይ...');
-      const res = await apiFetch<{ material?: DepartmentMaterial }>('/api/dept-materials', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: matTitle,
-          description: matDesc,
-          ...uploadedFile,
-          groupId: null,
-          partIndex: null,
-          partLabel: null,
-          partFilename: null,
-        }),
-      });
-
-      setMatUploadProgress(100);
-      if (res?.material && typeof res.material.id === 'number') {
-        setMaterials((prev) => [res.material!, ...prev]);
-      } else {
-        await loadAll();
-      }
-      setMatTitle('');
-      setMatDesc('');
-      setMatFile(null);
-      setStatusMsg(splitWarning || 'ፋይሉ ወደ የክፍሉ ግብአቶች ተልኳል።');
-    } catch (err: any) {
-      setErrorMsg(err.message);
-    } finally {
-      setUploadingMat(false);
-      setMatUploadProgress(null);
-      setMatUploadStatus('');
+  function handleMaterialsBatchCommitted(items: Array<EducationalResource | DepartmentMaterial>) {
+    const created = items.filter((m): m is DepartmentMaterial => Boolean(m && typeof m.id === 'number'));
+    if (created.length > 0) {
+      const createdIds = new Set(created.map((c) => c.id));
+      setMaterials((prev) => [
+        ...created,
+        ...prev.filter((m) => m && typeof m.id === 'number' && !createdIds.has(m.id)),
+      ]);
+      setStatusMsg(`${created.length} ፋይል ወደ የክፍሉ ግብአቶች ተልኳል።`);
+    } else {
+      void loadAll();
     }
   }
 
@@ -608,7 +539,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                         <span aria-hidden="true">·</span>
                         <span>አቅራቢ፡ {rep.submitterName}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{formatEthiopianDate(rep.createdAt, true)}</span>
+                        <span className="font-mono tabular-nums">{formatEthiopianNumeric(rep.createdAt)}</span>
                         <span aria-hidden="true">·</span>
                         <span className={rep.status === 'reviewed' ? 'font-semibold text-emerald-300' : 'font-semibold text-amber-300'}>
                           {rep.status === 'reviewed' ? 'ታይቷል' : 'አዲስ (በመጠባበቅ ላይ)'}
@@ -752,7 +683,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                         <span aria-hidden="true">·</span>
                         <span>ላኪ፡ {dir.senderName}</span>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{dir.createdAt.slice(0, 10)}</span>
+                        <span className="font-mono tabular-nums">{formatEthiopianNumeric(dir.createdAt)}</span>
                       </div>
                       <h4 className="mt-1.5 text-base font-bold text-white">{dir.title}</h4>
                     </div>
@@ -787,91 +718,14 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       {/* SUBTAB 3: DEPARTMENT MATERIALS */}
       {subTab === 'materials' && (
         <div className="space-y-6">
-          {isDeptHead && (
-            <form onSubmit={handleUploadMaterial} className="glass-card rounded-2xl p-6 space-y-4">
-              <div className="border-b border-white/15 pb-3">
-                <h3 className="text-sm font-bold text-white">
-                  ለ{getDepartmentLabel(currentUser.department, departments)} አባላት ግብአት መስጫ
-                </h3>
-                <p className="mt-0.5 text-xs text-white/65">
-                  የተፈቀዱ አይነቶች ({currentDeptPerm ? [
-                    currentDeptPerm.allowPdf && 'PDF',
-                    currentDeptPerm.allowDoc && 'Word/Image',
-                    currentDeptPerm.allowExcel && 'Excel',
-                    currentDeptPerm.allowPpt && 'PPT',
-                    currentDeptPerm.allowAudio && 'Audio',
-                    currentDeptPerm.allowVideo && 'Video',
-                  ].filter(Boolean).join(' · ') : 'PDF'}) ·{' '}
-                  {isTeleDriveActive
-                    ? 'በTeleDrive ሲጫን ፋይሉ በ3 ሳምንት አይሰረዝም — እርስዎ እስኪሰርዙት ድረስ ቋሚ ይቆያል።'
-                    : 'ሰነዶች እስከ 70 MB፣ ሚዲያ እስከ 250 MB ይፈቀዳሉ። ዋናው ፋይል በGoogle Drive (21 ቀን) ይቀመጣል፤ ትልቅ PDF/Audio/Video ወደ Telegram ይላካሉ።'}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="block text-xs font-semibold text-white/80">የፋይሉ ርዕስ</label>
-                  <input
-                    type="text"
-                    required
-                    value={matTitle}
-                    onChange={(e) => setMatTitle(e.target.value)}
-                    placeholder="ርዕስ ያስገቡ..."
-                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-white/80">ፋይል ይምረጡ</label>
-                  <input
-                    type="file"
-                    required
-                    accept={acceptString}
-                    onChange={(e) => {
-                      const selected = e.target.files?.[0] || null;
-                      setMatFile(selected);
-                      setErrorMsg(
-                        selected
-                          ? validateUploadFile(selected, {
-                              allowLargeTelecloud: isTeleCloudActive,
-                              allowLargeTeledrive: isTeleDriveActive,
-                            }) || ''
-                          : ''
-                      );
-                    }}
-                    className="glass-input mt-1 block w-full px-3 py-1.5 text-xs text-white/85 file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold file:text-zinc-950"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-white/80">መግለጫ</label>
-                  <input
-                    type="text"
-                    value={matDesc}
-                    onChange={(e) => setMatDesc(e.target.value)}
-                    placeholder="ስለ ፋይሉ አጭር ማብራሪያ..."
-                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
-                  />
-                </div>
-              </div>
-
-              {uploadingMat && matUploadProgress !== null && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-white/85">
-                    <span>{matUploadStatus || 'ፋይሉን በመጫን ላይ...'}</span>
-                    <span className="font-mono font-semibold tabular-nums">{matUploadProgress}%</span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
-                    <div className="h-full rounded-full bg-amber-300 transition-all duration-200" style={{ width: `${matUploadProgress}%` }} />
-                  </div>
-                </div>
-              )}
-
-              <div className="flex justify-end">
-                <button type="submit" disabled={uploadingMat} className="glass-btn-primary">
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>{uploadingMat ? 'በመጫን ላይ...' : 'ለአባላት ስጥ'}</span>
-                </button>
-              </div>
-            </form>
+          {(isDeptHead || isAdmin) && (
+            <UploadStudio
+              mode="materials"
+              currentUser={currentUser}
+              departments={departments}
+              deptPermission={currentDeptPerm}
+              onBatchCommitted={handleMaterialsBatchCommitted}
+            />
           )}
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -891,10 +745,18 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     fileType: part.fileType,
                     fileUrl: part.fileUrl,
                     fileName: partName,
+                    fileSize: part.fileSize ?? null,
                     entityKind: 'material',
                     entityId: part.id,
                     telegramParts: part.telegramParts,
                     materialParts: group.isMultiPart ? group.parts : undefined,
+                    sha256Hash: part.sha256Hash ?? null,
+                    remoteChannelId: part.remoteChannelId ?? null,
+                    remoteMsgId: part.remoteMsgId ?? null,
+                    previewMsgId: part.previewMsgId ?? null,
+                    previewCompanionUrl: part.previewCompanionUrl ?? null,
+                    uploadedBy: part.uploadedBy,
+                    isTeleDrive: Boolean(part.teledriveBackedUp || part.providerId === 'TELEDRIVE' || part.storageMode === 'teledrive' || part.teledriveFileId),
                   });
                 };
 
@@ -1182,42 +1044,114 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
         </div>
       )}
 
-      {previewItem && (
-        <MediaPreviewModal
-          isOpen={true}
-          onClose={() => setPreviewItem(null)}
-          title={previewItem.title}
-          description={previewItem.description}
-          fileType={previewItem.fileType}
-          fileUrl={previewItem.fileUrl}
-          fileName={previewItem.fileName}
-          entityKind={previewItem.entityKind}
-          entityId={previewItem.entityId}
-          telegramParts={previewItem.telegramParts}
-          parts={previewItem.materialParts?.map((p) => ({
-            id: p.id,
-            label: p.partLabel || p.partFilename || p.fileName,
-            fileName: p.partFilename || p.fileName,
-            fileUrl: p.fileUrl,
-          }))}
-          onSelectPart={(partId) => {
-            const next = previewItem.materialParts?.find((p) => p.id === partId);
-            if (next) {
-              setPreviewItem({
-                title: next.partLabel ? `${next.title} — ${next.partLabel}` : next.title,
-                description: next.description,
-                fileType: next.fileType,
-                fileUrl: next.fileUrl,
-                fileName: next.partFilename || next.fileName,
-                entityKind: 'material',
-                entityId: next.id,
-                telegramParts: next.telegramParts,
-                materialParts: previewItem.materialParts,
-              });
+      {previewItem && (() => {
+        const modalCanDelete =
+          previewItem.entityKind === 'material' &&
+          !isReceiver &&
+          (previewItem.isTeleDrive
+            ? Number(previewItem.uploadedBy) === Number(currentUser.id)
+            : isLeadership || previewItem.uploadedBy === currentUser.id);
+
+        const partsList = previewItem.materialParts || [];
+        const activePartIdx = partsList.findIndex((p) => p.id === previewItem.entityId);
+        const flatIdx =
+          previewItem.entityKind === 'material'
+            ? materialGroups.findIndex((g) => g.parts.some((p) => p.id === previewItem.entityId))
+            : -1;
+
+        const openMat = (part: DepartmentMaterial, groupParts?: DepartmentMaterial[]) => {
+          const partName = part.partFilename || part.fileName;
+          setPreviewItem({
+            title: part.partLabel ? `${part.title} — ${part.partLabel}` : part.title,
+            description: part.description,
+            fileType: part.fileType,
+            fileUrl: part.fileUrl,
+            fileName: partName,
+            fileSize: part.fileSize ?? null,
+            entityKind: 'material',
+            entityId: part.id,
+            telegramParts: part.telegramParts,
+            materialParts: groupParts,
+            sha256Hash: part.sha256Hash ?? null,
+            remoteChannelId: part.remoteChannelId ?? null,
+            remoteMsgId: part.remoteMsgId ?? null,
+            previewMsgId: part.previewMsgId ?? null,
+            previewCompanionUrl: part.previewCompanionUrl ?? null,
+            uploadedBy: part.uploadedBy,
+            isTeleDrive: Boolean(
+              part.teledriveBackedUp || part.providerId === 'TELEDRIVE' || part.storageMode === 'teledrive' || part.teledriveFileId
+            ),
+          });
+        };
+
+        return (
+          <MediaPreviewModal
+            isOpen={true}
+            onClose={() => setPreviewItem(null)}
+            title={previewItem.title}
+            description={previewItem.description}
+            fileType={previewItem.fileType}
+            fileUrl={previewItem.fileUrl}
+            fileName={previewItem.fileName}
+            fileSize={previewItem.fileSize ?? null}
+            entityKind={previewItem.entityKind}
+            entityId={previewItem.entityId}
+            telegramParts={previewItem.telegramParts}
+            sha256Hash={previewItem.sha256Hash ?? null}
+            remoteChannelId={previewItem.remoteChannelId ?? null}
+            remoteMsgId={previewItem.remoteMsgId ?? null}
+            previewMsgId={previewItem.previewMsgId ?? null}
+            previewCompanionUrl={previewItem.previewCompanionUrl ?? null}
+            canDelete={modalCanDelete}
+            onDelete={
+              modalCanDelete
+                ? async () => {
+                    await apiFetch(`/api/dept-materials/${previewItem.entityId}`, { method: 'DELETE' });
+                    setMaterials((prev) => prev.filter((m) => m && m.id !== previewItem.entityId));
+                    setPreviewItem(null);
+                  }
+                : undefined
             }
-          }}
-        />
-      )}
+            parts={previewItem.materialParts?.map((p) => ({
+              id: p.id,
+              label: p.partLabel || p.partFilename || p.fileName,
+              fileName: p.partFilename || p.fileName,
+              fileUrl: p.fileUrl,
+            }))}
+            onSelectPart={(partId) => {
+              const next = previewItem.materialParts?.find((p) => p.id === partId);
+              if (next) openMat(next, previewItem.materialParts);
+            }}
+            onPrevItem={
+              partsList.length > 1 && activePartIdx > 0
+                ? () => openMat(partsList[activePartIdx - 1], partsList)
+                : flatIdx > 0
+                  ? () => {
+                      const prevG = materialGroups[flatIdx - 1];
+                      openMat(prevG.primary, prevG.isMultiPart ? prevG.parts : undefined);
+                    }
+                  : undefined
+            }
+            onNextItem={
+              partsList.length > 1 && activePartIdx >= 0 && activePartIdx < partsList.length - 1
+                ? () => openMat(partsList[activePartIdx + 1], partsList)
+                : flatIdx >= 0 && flatIdx < materialGroups.length - 1
+                  ? () => {
+                      const nextG = materialGroups[flatIdx + 1];
+                      openMat(nextG.primary, nextG.isMultiPart ? nextG.parts : undefined);
+                    }
+                  : undefined
+            }
+            itemIndexLabel={
+              partsList.length > 1 && activePartIdx >= 0
+                ? `Part ${activePartIdx + 1} / ${partsList.length}`
+                : flatIdx >= 0
+                  ? `${flatIdx + 1} / ${materialGroups.length}`
+                  : undefined
+            }
+          />
+        );
+      })()}
     </div>
   );
 }

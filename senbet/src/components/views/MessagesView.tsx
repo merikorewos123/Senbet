@@ -41,12 +41,14 @@ import { fuzzySearch } from '../../utils/fuzzySearch';
 import {
   DEFAULT_DEPARTMENTS,
   DIVISIONS,
-  formatEthiopianDate,
   formatEthiopianDateTime,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
   formatLastSeenLabel,
   formatMessageTarget,
   getDepartmentLabel,
   getGradeLabel,
+  getTodayIsoEat,
   GRADES,
   isAdminStaff,
   ROLE_LABELS,
@@ -654,12 +656,13 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
     setErrorMsg('');
     setExportingFormat(format);
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getTodayIsoEat();
+      const todayEtNumeric = formatEthiopianNumeric(today);
       const isSent = subTab === 'sent';
       await exportUniversal({
         format,
         title: isSent ? 'የተላኩ መልእክቶችና ትእዛዞች ዝርዝር' : 'ገቢ መልእክቶችና ትእዛዞች ዝርዝር',
-        meta: `ተጠቃሚ፡ ${currentUser.fullName} · ቀን፡ ${formatEthiopianDate(today, useEthiopian)}`,
+        meta: `ተጠቃሚ፡ ${currentUser.fullName} · ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric})`,
         headers: isSent
           ? ['ዓይነት', 'ርዕስ', 'ተቀባይ', 'ተነቧል/ተቀብሏል', 'የተነበበበት ሰዓት', 'የተላከበት']
           : ['ዓይነት', 'ላኪ', 'ርዕስ', 'ሁኔታ', 'ቀን'],
@@ -691,7 +694,7 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
                 formatEthiopianDateTime(m.createdAt, useEthiopian, { compact: true }),
               ]
         ),
-        filenameBase: `senbet-messages-${isSent ? 'sent' : 'inbox'}-${today}`,
+        filenameBase: `senbet-messages-${isSent ? 'sent' : 'inbox'}-${todayEtNumeric.replace(/\//g, '-')}`,
       });
       setStatusMsg(`ዝርዝሩ በ${format.toUpperCase()} ወርዷል።`);
     } catch (err: any) {

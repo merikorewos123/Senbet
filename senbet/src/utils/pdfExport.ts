@@ -1,7 +1,13 @@
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas-pro';
 import type { AttendanceRecord, ExamResult } from '../types';
-import { ATTENDANCE_LABELS, formatEthiopianDate, getGradeLabel } from './school';
+import {
+  ATTENDANCE_LABELS,
+  formatEthiopianNumeric,
+  formatEthiopianReadable,
+  getGradeLabel,
+  getTodayIsoEat,
+} from './school';
 
 function sanitizePdfCell(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -185,12 +191,13 @@ export async function exportExamResultsPdf(
   gradeLabel: string,
   generatedBy: string
 ) {
-  const dateStr = new Date().toISOString().slice(0, 10);
-  const etDate = formatEthiopianDate(dateStr, true);
+  const dateStr = getTodayIsoEat();
+  const etReadable = formatEthiopianReadable(dateStr);
+  const etNumeric = formatEthiopianNumeric(dateStr);
   await exportTableToPdf({
     title: `የተማሪዎች የፈተና ውጤት መግለጫ (${gradeLabel})`,
     subtitle: 'ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ — የትምህርትና አስተዳደር መድረክ',
-    meta: `ቀን፡ ${etDate} (${dateStr}) · አዘጋጅ፡ ${generatedBy} · ጠቅላላ መዝገቦች፡ ${exams.length}`,
+    meta: `ቀን፡ ${etReadable} (${etNumeric}) · አዘጋጅ፡ ${generatedBy} · ጠቅላላ መዝገቦች፡ ${exams.length}`,
     headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'የትምህርት አይነት', 'ፈተና', 'ውጤት', 'አስተያየት'],
     rows: exams.map((e, idx) => [
       idx + 1,
@@ -202,7 +209,7 @@ export async function exportExamResultsPdf(
       e.remarks || '—',
     ]),
     emptyText: 'ምንም የፈተና ውጤት አልተመዘገበም',
-    filename: `ውጤት_${dateStr}.pdf`,
+    filename: `ውጤት_${etNumeric.replace(/\//g, '-')}.pdf`,
   });
 }
 
@@ -212,7 +219,9 @@ export async function exportAttendancePdf(
   dateFilter: string,
   generatedBy: string
 ) {
-  const dateStr = dateFilter || new Date().toISOString().slice(0, 10);
+  const dateStr = dateFilter || getTodayIsoEat();
+  const etReadable = formatEthiopianReadable(dateStr);
+  const etNumeric = formatEthiopianNumeric(dateStr);
   const presentCount = records.filter((r) => r.status === 'present').length;
   const absentCount = records.filter((r) => r.status === 'absent').length;
   const lateCount = records.filter((r) => r.status === 'late').length;
@@ -220,17 +229,17 @@ export async function exportAttendancePdf(
   await exportTableToPdf({
     title: `የተማሪዎች አቴንዳንስ ሪፖርት (${gradeLabel})`,
     subtitle: 'ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ — የእለት አቴንዳንስ መዝገብ',
-    meta: `ቀን፡ ${formatEthiopianDate(dateStr, true)} · አዘጋጅ፡ ${generatedBy} · ተገኝተዋል፡ ${presentCount} · ቀርተዋል፡ ${absentCount} · አርፍደዋል፡ ${lateCount}`,
-    headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (ዓ.ም)', 'ሁኔታ', 'ማስታወሻ'],
+    meta: `ቀን፡ ${etReadable} (${etNumeric}) · አዘጋጅ፡ ${generatedBy} · ተገኝተዋል፡ ${presentCount} · ቀርተዋል፡ ${absentCount} · አርፍደዋል፡ ${lateCount}`,
+    headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (DD/MM/YYYY)', 'ሁኔታ', 'ማስታወሻ'],
     rows: records.map((r, idx) => [
       idx + 1,
       r.studentName || '',
       getGradeLabel(r.grade),
-      formatEthiopianDate(r.date, true),
+      formatEthiopianNumeric(r.date),
       ATTENDANCE_LABELS[r.status] || r.status,
       r.note || '—',
     ]),
     emptyText: 'ምንም አቴንዳንስ አልተመዘገበም',
-    filename: `አቴንዳንስ_${dateStr}.pdf`,
+    filename: `አቴንዳንስ_${etNumeric.replace(/\//g, '-')}.pdf`,
   });
 }

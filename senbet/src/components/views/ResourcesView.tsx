@@ -9,22 +9,24 @@ import {
   Plus,
   RotateCcw,
   Trash2,
-  Upload,
   Video,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
-import { apiFetch, downloadAuthenticatedFile, getEntityDownloadUrl, getUploadConfig, uploadOriginalAndTelegramSegments, validateUploadFile, type UploadServerConfig } from '../../utils/api';
 import {
-  DIVISIONS,
+  apiFetch,
+  downloadAuthenticatedFile,
+  getEntityDownloadUrl,
+} from '../../utils/api';
+import {
   getDivisionLabel,
   getGradeLabel,
-  GRADES,
   isAdminStaff,
   isLeadershipRole,
   ROLE_LABELS,
 } from '../../utils/school';
-import type { DivisionId, EducationalResource, ResourceType, UserRecord } from '../../types';
+import type { DepartmentMaterial, EducationalResource, ResourceType, UserRecord } from '../../types';
 import { MediaPreviewModal } from '../MediaPreviewModal';
+import { UploadStudio } from '../UploadStudio';
 import { fuzzySearch } from '../../utils/fuzzySearch';
 
 interface ResourcesViewProps {
@@ -66,35 +68,10 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
   const [typeFilter, setTypeFilter] = useState<'all' | ResourceType>('all');
   const [search, setSearch] = useState('');
 
-  // Upload form
+  // Upload Studio toggle
   const [showUpload, setShowUpload] = useState(false);
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [targetDivision, setTargetDivision] = useState<'all' | DivisionId>('all');
-  const [targetGrade, setTargetGrade] = useState<string>(
-    currentUser.role === 'teacher' && currentUser.assignedGrade ? String(currentUser.assignedGrade) : ''
-  );
-  const [file, setFile] = useState<File | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [uploadStatus, setUploadStatus] = useState('');
-  const [uploadedBytes, setUploadedBytes] = useState(0);
-  const [totalUploadBytes, setTotalUploadBytes] = useState(0);
   const [restoringId, setRestoringId] = useState<number | null>(null);
-  const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
   const [error, setError] = useState('');
-
-  const isTeleDriveActive = Boolean(
-    uploadCfg?.teledriveEnabled && uploadCfg?.permanentStorageProvider === 'TELEDRIVE'
-  );
-  const isTeleCloudActive = Boolean(
-    !isTeleDriveActive &&
-      uploadCfg?.telecloudEnabled &&
-      (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
-        uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
-        !uploadCfg.driveEnabled)
-  );
-  const isTeleCloudOnly = Boolean(!isTeleDriveActive && uploadCfg?.telecloudEnabled && uploadCfg?.permanentStorageProvider === 'TELECLOUD');
 
   // Preview modal
   const [previewState, setPreviewState] = useState<{
@@ -123,92 +100,20 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
 
   useEffect(() => {
     loadResources();
-    getUploadConfig().then(setUploadCfg).catch(() => {});
   }, []);
 
-  async function handleUpload(e: React.FormEvent) {
-    e.preventDefault();
-    setError('');
-    if (!file) {
-      setError('እባክዎ PDF፣ Word/Excel/PPT፣ ኦዲዮ ወይም ቪዲዮ ፋይል ይምረጡ።');
-      return;
+  function handleBatchCommitted(items: Array<EducationalResource | DepartmentMaterial>) {
+    const created = items.filter((r): r is EducationalResource => Boolean(r && typeof r.id === 'number'));
+    if (created.length > 0) {
+      const createdIds = new Set(created.map((c) => c.id));
+      setResources((prev) => [
+        ...created,
+        ...prev.filter((r) => r && typeof r.id === 'number' && !createdIds.has(r.id)),
+      ]);
+    } else {
+      void loadResources();
     }
-
-    const validationError = validateUploadFile(file, {
-      allowLargeTelecloud: isTeleCloudActive,
-      allowLargeTeledrive: isTeleDriveActive,
-    });
-    if (validationError) {
-      setError(validationError);
-      return;
-    }
-
-    setUploading(true);
-    setUploadProgress(0);
-    setUploadedBytes(0);
-    setTotalUploadBytes(file.size);
-    setUploadStatus(
-      isTeleDriveActive
-        ? 'ፋይሉን በTeleDrive በቋሚነት (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ) በመጫን ላይ...'
-        : isTeleCloudActive
-        ? 'ሙሉ ፋይሉን በቀጥታ ወደ Ethio telecom TeleCloud በመጫን ላይ...'
-        : 'ሙሉ ፋይሉን ወደ Google Drive እና Telegram በመጫን ላይ...'
-    );
-
-    try {
-      const { splitWarning, telegramPartCount: _telegramPartCount, ...uploadedFile } = await uploadOriginalAndTelegramSegments(
-        file,
-        (percent, loaded, total, status) => {
-          setUploadedBytes(loaded ?? Math.round((percent / 100) * file.size));
-          setTotalUploadBytes(total ?? file.size);
-          setUploadProgress(Math.min(96, percent));
-          if (status) setUploadStatus(status);
-        },
-        {
-          grade: targetGrade ? Number(targetGrade) : undefined,
-          storageMode: 'both',
-        }
-      );
-
-      setUploadedBytes(file.size);
-      setUploadProgress(98);
-      setUploadStatus('በማስመዝገብ ላይ...');
-      const res = await apiFetch<{ resource?: EducationalResource }>('/api/resources', {
-        method: 'POST',
-        body: JSON.stringify({
-          title,
-          description,
-          targetDivision,
-          targetGrade: targetGrade || null,
-          ...uploadedFile,
-          groupId: null,
-          partIndex: null,
-          partLabel: null,
-          partFilename: null,
-        }),
-      });
-
-      setUploadProgress(100);
-      if (res?.resource && typeof res.resource.id === 'number') {
-        setResources((prev) => [
-          res.resource!,
-          ...prev.filter((r): r is EducationalResource => Boolean(r && typeof r.id === 'number')),
-        ]);
-      } else {
-        await loadResources();
-      }
-      if (splitWarning) setError(splitWarning);
-      setTitle('');
-      setDescription('');
-      setFile(null);
-      setShowUpload(false);
-    } catch (err: any) {
-      setError(err.message);
-    } finally {
-      setUploading(false);
-      setUploadProgress(null);
-      setUploadStatus('');
-    }
+    setShowUpload(false);
   }
 
   async function handleDeleteGroup(parts: EducationalResource[]) {
@@ -275,11 +180,11 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold text-white">የትምህርት ግብአቶች (PDF፣ Word/Excel/PPT፣ ኦዲዮ እና ቪዲዮ)</h2>
+          <h2 className="text-lg font-bold text-white">የትምህርት ግብአቶች (ሁሉም የፋይል አይነቶች)</h2>
           <p className="mt-0.5 text-xs text-white/70">
             {currentUser.role === 'student'
               ? `ለ${getGradeLabel(currentUser.assignedGrade)} እና ለሁሉም ክፍሎች የተለቀቁ የትምህርት መርጃዎች`
-              : 'ዋናው ፋይል በGoogle Drive ቋሚ ይቀመጣል፤ ትልቅ PDF/Audio/Video በገጽ ወይም በጊዜ ተከፍለው ወደ Telegram ይላካሉ።'}
+              : 'ሰነዶች፣ ቪዲዮ፣ ኦዲዮ፣ ምስሎች፣ ZIP ወይም ማንኛውም ፋይል በአንድ ላይ እስከ 2 GB መጫን እና በሁሉም መሳሪያ መመልከት ይቻላል።'}
           </p>
         </div>
 
@@ -292,146 +197,12 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
       </div>
 
       {showUpload && canUpload && (
-        <form onSubmit={handleUpload} className="glass-card rounded-2xl p-6 space-y-4">
-          <div className="border-b border-white/15 pb-3">
-            <h3 className="text-sm font-bold text-white">አዲስ የትምህርት ግብአት መጫኛ</h3>
-            <p className="text-xs text-white/65">
-              {isTeleCloudActive
-                ? 'PDF፣ Office ሰነዶች፣ ምስሎች፣ Audio ወይም Video (እስከ 2 GB ሙሉ ፋይል በቀጥታ) ይምረጡ'
-                : 'PDF፣ Word/Excel/PPT/ምስሎች (እስከ 70 MB) ወይም Audio / Video (እስከ 250 MB) ፋይል ይምረጡ'}
-            </p>
-            <p className="mt-1 text-[11px] text-amber-200/80">
-              {isTeleDriveActive
-                ? 'ፋይሉ በTeleDrive ውስጥ በቋሚነት ይቀመጣል — በ3 ሳምንት አይሰረዝም፤ የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል።'
-                : isTeleCloudOnly
-                ? 'ሙሉ ፋይሉ ሳይቆራረጥ በአንድ ላይ በEthio telecom TeleCloud Bucket ውስጥ ቋሚ ይቀመጣል።'
-                : isTeleCloudActive
-                ? 'ሙሉ ፋይሉ በEthio telecom TeleCloud ቋሚ ይቀመጣል፤ ለተጨማሪ ጥበቃ Telegram ድልድይም ይሰራል።'
-                : 'ዋናው ፋይል በGoogle Drive (21 ቀን ጊዜያዊ) ይቀመጣል። ከ20 MiB በላይ PDF በገጽ፣ Audio/Video በጊዜ ይከፈላሉ፤ ሌሎች ትልቅ ቅርጸቶች Drive-only ይሆናሉ።'}
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-semibold text-white/80">የትምህርቱ ርዕስ</label>
-              <input
-                type="text"
-                required
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="ለምሳሌ፡ የመጽሐፍ ቅዱስ ጥናት ክፍል 2"
-                className="glass-input mt-1.5 w-full px-3.5 py-2 text-sm"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-white/80">
-                ፋይል ይምረጡ (PDF / Word / Excel / PPT / Audio / Video)
-              </label>
-              <input
-                type="file"
-                required
-                accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.png,.jpg,.jpeg,.webp,audio/*,video/*"
-                onChange={(e) => {
-                  const selected = e.target.files?.[0] || null;
-                  setFile(selected);
-                  setError(
-                    selected
-                      ? validateUploadFile(selected, {
-                          allowLargeTelecloud: isTeleCloudActive,
-                          allowLargeTeledrive: isTeleDriveActive,
-                        }) || ''
-                      : ''
-                  );
-                  setUploadProgress(null);
-                  setUploadedBytes(0);
-                  setTotalUploadBytes(selected?.size || 0);
-                  setUploadStatus('');
-                }}
-                className="glass-input mt-1.5 block w-full px-3 py-1.5 text-xs file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:text-xs file:font-semibold file:text-zinc-950"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-white/80">የሚደርስበት ክፍለ-ደረጃ</label>
-              <select
-                value={targetDivision}
-                onChange={(e) => {
-                  setTargetDivision(e.target.value as 'all' | DivisionId);
-                  setTargetGrade('');
-                }}
-                className="glass-input mt-1.5 w-full px-3.5 py-2 text-sm"
-              >
-                <option value="all" className="bg-slate-900 text-white">
-                  ሁሉም ክፍሎች (ወጣኒ፣ ማእከላዊ፣ ወጣት)
-                </option>
-                {DIVISIONS.map((d) => (
-                  <option key={d.id} value={d.id} className="bg-slate-900 text-white">
-                    {d.label} ({d.rangeLabel})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-white/80">የተወሰነ ክፍል (አማራጭ)</label>
-              <select
-                value={targetGrade}
-                onChange={(e) => setTargetGrade(e.target.value)}
-                className="glass-input mt-1.5 w-full px-3.5 py-2 text-sm"
-              >
-                <option value="" className="bg-slate-900 text-white">በክፍለ-ደረጃው ለሁሉም</option>
-                {GRADES.map((g) => (
-                  <option key={g} value={g} className="bg-slate-900 text-white">
-                    {getGradeLabel(g)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-white/80">አጭር ማብራሪያ</label>
-              <textarea
-                rows={2}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="ስለ ትምህርቱ አጭር መግለጫ..."
-                className="glass-input mt-1.5 w-full px-3.5 py-2 text-sm"
-              />
-            </div>
-          </div>
-
-          {uploading && uploadProgress !== null && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-white/85">
-                <span>
-                  {uploadStatus || 'ፋይሉን በመጫን ላይ...'} · {(uploadedBytes / 1000000).toFixed(1)} /{' '}
-                  {((totalUploadBytes || file?.size || 0) / 1000000).toFixed(1)} MB
-                </span>
-                <span className="font-mono font-semibold tabular-nums">{uploadProgress}%</span>
-              </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
-                <div className="h-full rounded-full bg-amber-300 transition-all duration-200" style={{ width: `${uploadProgress}%` }} />
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-xl border border-red-400/35 bg-red-950/60 px-3.5 py-2 text-xs text-red-100">
-              {error}
-            </div>
-          )}
-
-          <div className="flex justify-end gap-3">
-            <button type="button" onClick={() => setShowUpload(false)} className="glass-btn-secondary">
-              ተወው
-            </button>
-            <button type="submit" disabled={uploading} className="glass-btn-primary">
-              <Upload className="h-3.5 w-3.5" />
-              <span>{uploading ? `በመጫን ላይ (${uploadProgress || 0}%)...` : 'ግብአቱን አስቀምጥ'}</span>
-            </button>
-          </div>
-        </form>
+        <UploadStudio
+          mode="resources"
+          currentUser={currentUser}
+          onBatchCommitted={handleBatchCommitted}
+          onClose={() => setShowUpload(false)}
+        />
       )}
 
       {/* Filter Toolbar */}
@@ -628,7 +399,16 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
                   )}
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {!group.isMultiPart && (
+                    {group.isMultiPart ? (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewState({ item, parts: group.parts })}
+                        className="glass-btn-primary px-3 py-1.5"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>ሁሉንም ክፈት ({group.parts.length})</span>
+                      </button>
+                    ) : (
                       <>
                         <button
                           type="button"
@@ -674,34 +454,99 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
         </div>
       )}
 
-      {previewState && (
-        <MediaPreviewModal
-          isOpen={true}
-          onClose={() => setPreviewState(null)}
-          title={
-            previewState.item.partLabel
-              ? `${previewState.item.title} — ${previewState.item.partLabel}`
-              : previewState.item.title
-          }
-          description={previewState.item.description}
-          fileType={previewState.item.resourceType}
-          fileUrl={previewState.item.fileUrl}
-          fileName={previewState.item.partFilename || previewState.item.fileName}
-          entityKind="resource"
-          entityId={previewState.item.id}
-          telegramParts={previewState.item.telegramParts}
-          parts={previewState.parts?.map((p) => ({
-            id: p.id,
-            label: p.partLabel || p.partFilename || p.fileName,
-            fileName: p.partFilename || p.fileName,
-            fileUrl: p.fileUrl,
-          }))}
-          onSelectPart={(partId) => {
-            const next = previewState.parts?.find((p) => p.id === partId);
-            if (next) setPreviewState({ item: next, parts: previewState.parts });
-          }}
-        />
-      )}
+      {previewState && (() => {
+        const currentItem = previewState.item;
+        const isTdItem = Boolean(
+          currentItem.teledriveBackedUp ||
+            currentItem.providerId === 'TELEDRIVE' ||
+            currentItem.storageMode === 'teledrive' ||
+            currentItem.teledriveFileId
+        );
+        const modalCanDelete =
+          !isReceiver &&
+          (isTdItem
+            ? Number(currentItem.uploadedBy) === Number(currentUser.id)
+            : isLeadershipRole(currentUser.role) || currentItem.uploadedBy === currentUser.id);
+        const partsList = previewState.parts || [];
+        const activePartIdx = partsList.findIndex((p) => p.id === currentItem.id);
+        const flatIdx = filteredGroups.findIndex((g) => g.parts.some((p) => p.id === currentItem.id));
+
+        return (
+          <MediaPreviewModal
+            isOpen={true}
+            onClose={() => setPreviewState(null)}
+            title={
+              currentItem.partLabel ? `${currentItem.title} — ${currentItem.partLabel}` : currentItem.title
+            }
+            description={currentItem.description}
+            fileType={currentItem.resourceType}
+            fileUrl={currentItem.fileUrl}
+            fileName={currentItem.partFilename || currentItem.fileName}
+            fileSize={currentItem.fileSize ?? null}
+            entityKind="resource"
+            entityId={currentItem.id}
+            telegramParts={currentItem.telegramParts}
+            sha256Hash={currentItem.sha256Hash ?? null}
+            remoteChannelId={currentItem.remoteChannelId ?? null}
+            remoteMsgId={currentItem.remoteMsgId ?? null}
+            previewMsgId={currentItem.previewMsgId ?? null}
+            previewCompanionUrl={currentItem.previewCompanionUrl ?? null}
+            canDelete={modalCanDelete}
+            onDelete={
+              modalCanDelete
+                ? async () => {
+                    await apiFetch(`/api/resources/${currentItem.id}`, { method: 'DELETE' });
+                    setResources((prev) => prev.filter((r) => r && r.id !== currentItem.id));
+                    setPreviewState(null);
+                  }
+                : undefined
+            }
+            parts={previewState.parts?.map((p) => ({
+              id: p.id,
+              label: p.partLabel || p.partFilename || p.fileName,
+              fileName: p.partFilename || p.fileName,
+              fileUrl: p.fileUrl,
+            }))}
+            onSelectPart={(partId) => {
+              const next = previewState.parts?.find((p) => p.id === partId);
+              if (next) setPreviewState({ item: next, parts: previewState.parts });
+            }}
+            onPrevItem={
+              partsList.length > 1 && activePartIdx > 0
+                ? () => setPreviewState({ item: partsList[activePartIdx - 1], parts: partsList })
+                : flatIdx > 0
+                  ? () => {
+                      const prevGroup = filteredGroups[flatIdx - 1];
+                      setPreviewState({
+                        item: prevGroup.primary,
+                        parts: prevGroup.isMultiPart ? prevGroup.parts : undefined,
+                      });
+                    }
+                  : undefined
+            }
+            onNextItem={
+              partsList.length > 1 && activePartIdx >= 0 && activePartIdx < partsList.length - 1
+                ? () => setPreviewState({ item: partsList[activePartIdx + 1], parts: partsList })
+                : flatIdx >= 0 && flatIdx < filteredGroups.length - 1
+                  ? () => {
+                      const nextGroup = filteredGroups[flatIdx + 1];
+                      setPreviewState({
+                        item: nextGroup.primary,
+                        parts: nextGroup.isMultiPart ? nextGroup.parts : undefined,
+                      });
+                    }
+                  : undefined
+            }
+            itemIndexLabel={
+              partsList.length > 1 && activePartIdx >= 0
+                ? `Part ${activePartIdx + 1} / ${partsList.length}`
+                : flatIdx >= 0
+                  ? `${flatIdx + 1} / ${filteredGroups.length}`
+                  : undefined
+            }
+          />
+        );
+      })()}
     </div>
   );
 }
