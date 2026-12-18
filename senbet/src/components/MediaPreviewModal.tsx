@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import JSZip from 'jszip';
+import type * as PdfJs from 'pdfjs-dist';
+import type JSZip from 'jszip';
 import {
   Archive,
   ChevronLeft,
@@ -32,12 +31,23 @@ import {
   getStoredToken,
   type FileEntityKind,
 } from '../utils/api';
-import { fetchBrowserTeleDriveRange, getBrowserTeleDriveState, probeMediaWithMediabunny } from '../utils/teledriveClient';
 import { registerStreamBridgeUrl, inferMediaMimeType } from '../utils/streamBridge';
 import type { ResourceType, TelegramPartInfo } from '../types';
 import type { DocxBlock, DocxRun, PptxSlide, SheetData } from '../workers/officePreview.worker';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+let pdfjsModulePromise: Promise<typeof import('pdfjs-dist')> | null = null;
+function loadPdfJs() {
+  if (!pdfjsModulePromise) {
+    pdfjsModulePromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([pdfjs, workerMod]) => {
+      pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return pdfjs;
+    });
+  }
+  return pdfjsModulePromise;
+}
 
 export interface MediaPreviewPart {
   id: number;
@@ -246,70 +256,78 @@ function renderDocxRuns(runs: DocxRun[]) {
   });
 }
 
-// Custom PDFDataRangeTransport for streaming 250 MB PDFs cleanly on mobile & desktop
-class SenbetPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
-  private sourceUrl: string;
-  private localFile: File | null;
-  private channelId: string | null;
-  private msgId: number | null;
-  private token: string | null;
-  private aborted = false;
+// Custom PDFDataRangeTransport factory so pdfjs-dist stays 0 bytes in initial chunks
+function createPdfRangeTransport(
+  pdfjsLib: typeof PdfJs,
+  length: number,
+  initialData: Uint8Array | null,
+  opts: {
+    sourceUrl: string;
+    localFile: File | null;
+    channelId: string | null;
+    msgId: number | null;
+    token: string | null;
+  }
+) {
+  class SenbetPdfRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+    private sourceUrl: string;
+    private localFile: File | null;
+    private channelId: string | null;
+    private msgId: number | null;
+    private token: string | null;
+    private aborted = false;
 
-  constructor(
-    length: number,
-    initialData: Uint8Array | null,
-    opts: {
-      sourceUrl: string;
-      localFile: File | null;
-      channelId: string | null;
-      msgId: number | null;
-      token: string | null;
+    constructor() {
+      super(length, initialData, false);
+      this.sourceUrl = opts.sourceUrl;
+      this.localFile = opts.localFile;
+      this.channelId = opts.channelId;
+      this.msgId = opts.msgId;
+      this.token = opts.token;
     }
-  ) {
-    super(length, initialData, false);
-    this.sourceUrl = opts.sourceUrl;
-    this.localFile = opts.localFile;
-    this.channelId = opts.channelId;
-    this.msgId = opts.msgId;
-    this.token = opts.token;
-  }
 
-  requestDataRange(begin: number, end: number): void {
-    if (this.aborted) return;
-    void (async () => {
-      try {
-        if (this.localFile) {
-          const ab = await this.localFile.slice(begin, end).arrayBuffer();
-          if (!this.aborted) this.onDataRange(begin, new Uint8Array(ab));
-          return;
-        }
-        if (this.channelId && this.msgId && getBrowserTeleDriveState().connected) {
-          try {
-            const res = await fetchBrowserTeleDriveRange(this.channelId, this.msgId, begin, end - 1);
-            if (!this.aborted) {
-              this.onDataRange(begin, res.data);
-              return;
-            }
-          } catch {
-            // Fall through to Worker/Server Range endpoint
+    requestDataRange(begin: number, end: number): void {
+      if (this.aborted) return;
+      void (async () => {
+        try {
+          if (this.localFile) {
+            const ab = await this.localFile.slice(begin, end).arrayBuffer();
+            if (!this.aborted) this.onDataRange(begin, new Uint8Array(ab));
+            return;
           }
+          if (this.channelId && this.msgId) {
+            try {
+              const td = await import('../utils/teledriveClient');
+              if (td.getBrowserTeleDriveState().connected) {
+                const res = await td.fetchBrowserTeleDriveRange(this.channelId, this.msgId, begin, end - 1);
+                if (!this.aborted) {
+                  this.onDataRange(begin, res.data);
+                  return;
+                }
+              }
+            } catch {
+              // Fall through to Worker/Server Range endpoint
+            }
+          }
+          const headers: Record<string, string> = { Range: `bytes=${begin}-${end - 1}` };
+          if (this.token) headers.Authorization = `Bearer ${this.token}`;
+          const res = await fetch(this.sourceUrl, { headers, credentials: 'same-origin' });
+          if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
+          const ab = await res.arrayBuffer();
+          if (!this.aborted) this.onDataRange(begin, new Uint8Array(ab));
+        } catch (err) {
+          console.warn('[PDFDataRangeTransport] Range read failed:', err);
         }
-        const headers: Record<string, string> = { Range: `bytes=${begin}-${end - 1}` };
-        if (this.token) headers.Authorization = `Bearer ${this.token}`;
-        const res = await fetch(this.sourceUrl, { headers, credentials: 'same-origin' });
-        if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
-        const ab = await res.arrayBuffer();
-        if (!this.aborted) this.onDataRange(begin, new Uint8Array(ab));
-      } catch (err) {
-        console.warn('[PDFDataRangeTransport] Range read failed:', err);
-      }
-    })();
+      })();
+    }
+
+    abort(): void {
+      this.aborted = true;
+      super.abort();
+    }
   }
 
-  abort(): void {
-    this.aborted = true;
-    super.abort();
-  }
+  return new SenbetPdfRangeTransport();
 }
 
 export function MediaPreviewModal({
@@ -351,7 +369,7 @@ export function MediaPreviewModal({
   const [mediaDurationSec, setMediaDurationSec] = useState<number | null>(null);
 
   // PDF.js state
-  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<PdfJs.PDFDocumentProxy | null>(null);
   const [pdfPage, setPdfPage] = useState(1);
   const [pdfTotalPages, setPdfTotalPages] = useState(0);
   const [pdfZoom, setPdfZoom] = useState(1);
@@ -506,6 +524,8 @@ export function MediaPreviewModal({
       try {
         // 1. Streaming PDF via PDFDataRangeTransport + disableAutoFetch: true
         if (basePreviewKind === 'pdf') {
+          const pdfjsLib = await loadPdfJs();
+          if (cancelled) return;
           const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 768;
           const rangeChunkSize = isMobileViewport ? 131_072 : 1_048_576; // 128 KiB mobile / 1 MiB desktop
           setStreamModeLabel('PDFDataRangeTransport · disableAutoFetch');
@@ -513,7 +533,7 @@ export function MediaPreviewModal({
           if (localFile) {
             const initLen = Math.min(rangeChunkSize, localFile.size);
             const initBuf = new Uint8Array(await localFile.slice(0, initLen).arrayBuffer());
-            const transport = new SenbetPdfRangeTransport(localFile.size, initBuf, {
+            const transport = createPdfRangeTransport(pdfjsLib, localFile.size, initBuf, {
               sourceUrl: '',
               localFile,
               channelId: null,
@@ -539,33 +559,36 @@ export function MediaPreviewModal({
 
           // Try browser-direct MTProto if connected and remoteMsgId available
           const targetPdfMsgId = isHeavyOfficeWithCompanion ? previewMsgId : remoteMsgId;
-          if (remoteChannelId && targetPdfMsgId && getBrowserTeleDriveState().connected) {
+          if (remoteChannelId && targetPdfMsgId) {
             try {
-              const probe = await fetchBrowserTeleDriveRange(remoteChannelId, targetPdfMsgId, 0, Math.min(rangeChunkSize - 1, 65535));
-              if (!cancelled && probe.totalSize > 0) {
-                setDetectedTotalBytes(probe.totalSize);
-                const transport = new SenbetPdfRangeTransport(probe.totalSize, probe.data, {
-                  sourceUrl: rawPreviewSrc,
-                  localFile: null,
-                  channelId: remoteChannelId,
-                  msgId: targetPdfMsgId,
-                  token,
-                });
-                const task = pdfjsLib.getDocument({
-                  range: transport,
-                  rangeChunkSize,
-                  disableAutoFetch: true,
-                  disableStream: false,
-                });
-                const doc = await task.promise;
-                if (cancelled) {
-                  doc.cleanup().catch(() => {});
+              const td = await import('../utils/teledriveClient');
+              if (td.getBrowserTeleDriveState().connected) {
+                const probe = await td.fetchBrowserTeleDriveRange(remoteChannelId, targetPdfMsgId, 0, Math.min(rangeChunkSize - 1, 65535));
+                if (!cancelled && probe.totalSize > 0) {
+                  setDetectedTotalBytes(probe.totalSize);
+                  const transport = createPdfRangeTransport(pdfjsLib, probe.totalSize, probe.data, {
+                    sourceUrl: rawPreviewSrc,
+                    localFile: null,
+                    channelId: remoteChannelId,
+                    msgId: targetPdfMsgId,
+                    token,
+                  });
+                  const task = pdfjsLib.getDocument({
+                    range: transport,
+                    rangeChunkSize,
+                    disableAutoFetch: true,
+                    disableStream: false,
+                  });
+                  const doc = await task.promise;
+                  if (cancelled) {
+                    doc.cleanup().catch(() => {});
+                    return;
+                  }
+                  setPdfDoc(doc);
+                  setPdfTotalPages(doc.numPages);
+                  setPdfPage(1);
                   return;
                 }
-                setPdfDoc(doc);
-                setPdfTotalPages(doc.numPages);
-                setPdfPage(1);
-                return;
               }
             } catch {
               // Fall back to HTTP Range endpoint
@@ -585,7 +608,7 @@ export function MediaPreviewModal({
           if (headRes.status === 206 && totalBytes > 0) {
             setDetectedTotalBytes(totalBytes);
             const initBytes = new Uint8Array(await headRes.arrayBuffer());
-            const transport = new SenbetPdfRangeTransport(totalBytes, initBytes, {
+            const transport = createPdfRangeTransport(pdfjsLib, totalBytes, initBytes, {
               sourceUrl: rawPreviewSrc,
               localFile: null,
               channelId: remoteChannelId || null,
@@ -635,7 +658,8 @@ export function MediaPreviewModal({
           let probeUnsupported = false;
 
           if (localFile) {
-            const probe = await probeMediaWithMediabunny(localFile).catch(() => null);
+            const td = await import('../utils/teledriveClient').catch(() => null);
+            const probe = td ? await td.probeMediaWithMediabunny(localFile).catch(() => null) : null;
             if (probe?.durationSec) setMediaDurationSec(probe.durationSec);
             if (probe && !probe.supportedByBrowser && !nativeCanPlay) {
               probeUnsupported = true;
@@ -650,6 +674,10 @@ export function MediaPreviewModal({
             return;
           }
 
+          const tdState = remoteChannelId
+            ? (await import('../utils/teledriveClient').catch(() => null))?.getBrowserTeleDriveState()
+            : null;
+          const tdConnected = Boolean(tdState?.connected);
           const companionMsgId = previewMsgId && basePreviewKind === 'video' ? previewMsgId : remoteMsgId;
           const useUrlSource = previewCompanionUrl || (entityKind && entityId ? getEntityPreviewUrl(entityKind, entityId, fileUrl, Boolean(previewMsgId)) : rawPreviewSrc);
           const bridge = await registerStreamBridgeUrl({
@@ -657,8 +685,8 @@ export function MediaPreviewModal({
             mimeType: mime,
             totalSize: knownSize,
             file: localFile || undefined,
-            channelId: remoteChannelId,
-            msgId: companionMsgId,
+            channelId: tdConnected ? remoteChannelId : null,
+            msgId: tdConnected ? companionMsgId : null,
             sourceUrl: useUrlSource,
           });
           if (cancelled) {
@@ -670,7 +698,7 @@ export function MediaPreviewModal({
           setStreamModeLabel(
             localFile
               ? 'Service Worker 206 (Local File.slice)'
-              : remoteChannelId && companionMsgId && getBrowserTeleDriveState().connected
+              : remoteChannelId && companionMsgId && tdConnected
               ? 'Service Worker 206 (Direct MTProto)'
               : 'Service Worker 206 (HTTP Range)'
           );
@@ -760,7 +788,8 @@ export function MediaPreviewModal({
           setTextTruncated(buf.byteLength >= MAX_TEXT_PREVIEW_BYTES || (totalLen !== null && totalLen > MAX_TEXT_PREVIEW_BYTES));
         } else if (basePreviewKind === 'archive') {
           setStreamModeLabel('ZIP Structure Explorer');
-          const zip = await JSZip.loadAsync(buf);
+          const JSZipCtor = (await import('jszip')).default;
+          const zip = await JSZipCtor.loadAsync(buf);
           if (cancelled) return;
           setArchiveZipInstance(zip);
           const list: ArchiveEntryInfo[] = Object.keys(zip.files).map((name) => {
@@ -827,7 +856,7 @@ export function MediaPreviewModal({
     const canvas = pdfCanvasRef.current;
     if (!canvas) return;
     let cancelled = false;
-    let renderTask: pdfjsLib.RenderTask | null = null;
+    let renderTask: PdfJs.RenderTask | null = null;
     setPdfRendering(true);
 
     pdfDoc

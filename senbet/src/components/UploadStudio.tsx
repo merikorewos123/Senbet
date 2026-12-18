@@ -13,6 +13,7 @@ import {
   Pause,
   Play,
   Radio,
+  RotateCcw,
   Trash2,
   Upload,
   Video,
@@ -32,23 +33,26 @@ import {
   type UploadServerConfig,
 } from '../utils/api';
 import {
-  getBrowserTeleDriveState,
-  probeMediaWithMediabunny,
-  reconnectBrowserTeleDriveSilent,
-  streamHashFileSha256,
-  subscribeGlobalFloodWait,
   TELEDRIVE_TG_PART_BYTES,
-  uploadCompanionBufferDirect,
-  uploadFileDirectBrowserMtproto,
   type BrowserTeleDriveState,
-} from '../utils/teledriveClient';
+} from '../utils/teledriveConstants';
 import {
   generateCompanionPdfForHeavyOffice,
   isHighRamDesktop,
   remuxCompanionMp4IfNeeded,
 } from '../utils/companionRendition';
 import { DIVISIONS, getDepartmentLabel, getGradeLabel, GRADES } from '../utils/school';
-import { MediaPreviewModal } from './MediaPreviewModal';
+const MediaPreviewModal = React.lazy(() =>
+  import('./MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal }))
+);
+
+let teledriveClientPromise: Promise<typeof import('../utils/teledriveClient')> | null = null;
+function loadTeleDriveClient() {
+  if (!teledriveClientPromise) {
+    teledriveClientPromise = import('../utils/teledriveClient');
+  }
+  return teledriveClientPromise;
+}
 import type {
   DepartmentId,
   DepartmentMaterial,
@@ -162,13 +166,15 @@ export function UploadStudio({
   const pausedIdsRef = useRef<Set<string>>(new Set());
 
   // TeleDrive Connection State
-  const [browserTd, setBrowserTd] = useState<BrowserTeleDriveState>(() => getBrowserTeleDriveState());
+  const [browserTd, setBrowserTd] = useState<BrowserTeleDriveState>(() => ({ connected: false }));
   const [serverTdStatus, setServerTdStatus] = useState<TeleDrivePublicStatus | null>(null);
   const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
 
   // Dropzone & Queue State
   const [dragOver, setDragOver] = useState(false);
   const [queue, setQueue] = useState<UploadQueueItem[]>([]);
+  const queueRef = useRef<UploadQueueItem[]>([]);
+  queueRef.current = queue;
   const [hadExceededLimit, setHadExceededLimit] = useState(false);
   const [globalFloodSec, setGlobalFloodSec] = useState(0);
 
@@ -199,14 +205,20 @@ export function UploadStudio({
     }
   }, []);
 
-  // Silent TeleDrive reconnect + server status + floodWait subscription
+  // Silent TeleDrive reconnect + server status + floodWait subscription (loaded dynamically)
   useEffect(() => {
     let mounted = true;
-    reconnectBrowserTeleDriveSilent(currentUser.id)
-      .then((state) => {
-        if (mounted) {
-          setBrowserTd(state);
-        }
+    let unsubFlood: (() => void) | null = null;
+
+    loadTeleDriveClient()
+      .then((td) => {
+        if (!mounted) return;
+        unsubFlood = td.subscribeGlobalFloodWait((sec) => {
+          if (mounted) setGlobalFloodSec(sec);
+        });
+        return td.reconnectBrowserTeleDriveSilent(currentUser.id).then((state) => {
+          if (mounted) setBrowserTd(state);
+        });
       })
       .catch(() => {});
 
@@ -222,13 +234,9 @@ export function UploadStudio({
       })
       .catch(() => {});
 
-    const unsubFlood = subscribeGlobalFloodWait((sec) => {
-      if (mounted) setGlobalFloodSec(sec);
-    });
-
     return () => {
       mounted = false;
-      unsubFlood();
+      unsubFlood?.();
     };
   }, [currentUser.id]);
 
@@ -237,6 +245,10 @@ export function UploadStudio({
   const isOver2Gb = totalBytes > MAX_BUNDLE_BYTES;
   const hasInvalidItems = useMemo(
     () => queue.some((it) => it.status === 'over_limit' || it.status === 'blocked'),
+    [queue]
+  );
+  const hasRetryableErrors = useMemo(
+    () => queue.some((it) => it.status === 'error'),
     [queue]
   );
   const uploadedBytesSum = useMemo(
@@ -294,7 +306,7 @@ export function UploadStudio({
         let errorText: string | undefined;
 
         if (preErr) {
-          const isLimit = /250\s*MB|500\s*MB|ገደብ/i.test(preErr) && !/ደህንነት|signature|ፊርማ|HTML|Executable/i.test(preErr);
+          const isLimit = /250\s*MB|500\s*MB|2\s*GB|2,000\s*MB|ገደብ/i.test(preErr) && !/ደህንነት|signature|ፊርማ|HTML|Executable/i.test(preErr);
           initialStatus = isLimit ? 'over_limit' : 'blocked';
           statusText = isLimit ? 'Over Limit' : 'Blocked';
           errorText = preErr;
@@ -359,7 +371,8 @@ export function UploadStudio({
     async (
       item: UploadQueueItem,
       dedupMatches: Record<string, any>,
-      tdState: BrowserTeleDriveState
+      tdState: BrowserTeleDriveState,
+      errorCollector?: string[]
     ): Promise<UploadQueueItem | null> => {
       if (item.status === 'done' && item.result) return item;
       if (pausedIdsRef.current.has(item.id)) return null;
@@ -368,67 +381,70 @@ export function UploadStudio({
       abortControllersRef.current.set(item.id, controller);
 
       try {
-        // 1. Stream-hash SHA-256 in 1 MiB slices (zero-RAM)
         let sha256Hash = item.sha256Hash;
-        if (!sha256Hash) {
-          updateQueueItem(item.id, { status: 'hashing', statusText: 'SHA-256...' });
-          sha256Hash = await streamHashFileSha256(
-            item.file,
-            (pct) => {
-              updateQueueItem(item.id, {
-                status: 'hashing',
-                statusText: `Hashing ${pct}%`,
-              });
-            },
-            controller.signal
-          );
-          updateQueueItem(item.id, { sha256Hash });
-        }
+        let dedupHit = sha256Hash ? dedupMatches[sha256Hash] : undefined;
 
-        // Check dedup (single check if not in batch map yet)
-        let dedupHit = dedupMatches[sha256Hash];
-        if (!dedupHit) {
-          const singleDedup = await checkDedupHashes([sha256Hash]).catch(() => ({} as Record<string, any>));
-          dedupHit = singleDedup[sha256Hash];
-        }
-
-        if (dedupHit && (dedupHit.teledriveFileId || dedupHit.remoteMsgId)) {
-          updateQueueItem(item.id, {
-            status: 'uploading',
-            statusText: 'Instant Dedup',
-            percent: 96,
-          });
-          const reg = await registerDirectTeleDriveUpload({
-            uploadId: crypto.randomUUID(),
-            originalFileName: item.name,
-            mimeType: item.mimeType,
-            fileSize: item.size,
-            teledriveFileId: dedupHit.teledriveFileId,
-            remoteChannelId: dedupHit.remoteChannelId,
-            remoteMsgId: dedupHit.remoteMsgId,
-            previewMsgId: dedupHit.previewMsgId ?? null,
-            sha256Hash,
-            providerId: 'TELEDRIVE',
-            providerEdition: dedupHit.providerEdition || 'senapati484',
-            deptId: mode === 'materials' ? targetDept : undefined,
-            grade: mode === 'resources' && targetGrade ? targetGrade : undefined,
-          });
-          const doneItem: UploadQueueItem = {
-            ...item,
-            sha256Hash,
-            uploadedBytes: item.size,
-            completedParts: item.totalParts,
-            percent: 100,
-            status: 'done',
-            statusText: 'Done (Dedup)',
-            result: reg,
-          };
-          updateQueueItem(item.id, doneItem);
-          return doneItem;
-        }
-
-        // 2. Direct Browser MTProto Path vs Server Fallback Path
+        // Hash + Dedup upfront only for Browser MTProto path so Drive/TeleCloud/Relay starts streaming immediately
         if (tdState.connected) {
+          const tdClient = await loadTeleDriveClient();
+          if (!sha256Hash) {
+            updateQueueItem(item.id, { status: 'hashing', statusText: 'SHA-256...' });
+            sha256Hash = await tdClient.streamHashFileSha256(
+              item.file,
+              (pct) => {
+                updateQueueItem(item.id, {
+                  status: 'hashing',
+                  statusText: `Hashing ${pct}%`,
+                });
+              },
+              controller.signal
+            );
+            updateQueueItem(item.id, { sha256Hash });
+          }
+
+          if (!dedupHit) {
+            dedupHit = dedupMatches[sha256Hash];
+          }
+          if (!dedupHit) {
+            const singleDedup = await checkDedupHashes([sha256Hash]).catch(() => ({} as Record<string, any>));
+            dedupHit = singleDedup[sha256Hash];
+          }
+
+          if (dedupHit && (dedupHit.teledriveFileId || dedupHit.remoteMsgId)) {
+            updateQueueItem(item.id, {
+              status: 'uploading',
+              statusText: 'Instant Dedup',
+              percent: 96,
+            });
+            const reg = await registerDirectTeleDriveUpload({
+              uploadId: crypto.randomUUID(),
+              originalFileName: item.name,
+              mimeType: item.mimeType,
+              fileSize: item.size,
+              teledriveFileId: dedupHit.teledriveFileId,
+              remoteChannelId: dedupHit.remoteChannelId,
+              remoteMsgId: dedupHit.remoteMsgId,
+              previewMsgId: dedupHit.previewMsgId ?? null,
+              sha256Hash,
+              providerId: 'TELEDRIVE',
+              providerEdition: dedupHit.providerEdition || 'senapati484',
+              deptId: mode === 'materials' ? targetDept : undefined,
+              grade: mode === 'resources' && targetGrade ? targetGrade : undefined,
+            });
+            const doneItem: UploadQueueItem = {
+              ...item,
+              sha256Hash,
+              uploadedBytes: item.size,
+              completedParts: item.totalParts,
+              percent: 100,
+              status: 'done',
+              statusText: 'Done (Dedup)',
+              result: reg,
+            };
+            updateQueueItem(item.id, doneItem);
+            return doneItem;
+          }
+
           let previewMsgId: number | null = null;
 
           // Desktop upload-time preview companion rendition (heavy 40-250 MB Office or incompatible MKV/AVI/MOV)
@@ -438,31 +454,39 @@ export function UploadStudio({
               updateQueueItem(item.id, { status: 'uploading', statusText: 'Companion PDF...' });
               const pdfComp = await generateCompanionPdfForHeavyOffice(item.file);
               if (pdfComp) {
-                previewMsgId = await uploadCompanionBufferDirect({
-                  buffer: pdfComp.buffer,
-                  fileName: pdfComp.fileName,
-                  mimeType: pdfComp.mimeType,
-                  channelId: tdState.channelId,
-                }).catch(() => null);
-              }
-            } else if (item.category === 'video') {
-              const probe = await probeMediaWithMediabunny(item.file).catch(() => null);
-              if (probe?.needsRemux) {
-                updateQueueItem(item.id, { status: 'uploading', statusText: 'FastStart Remux...' });
-                const mp4Comp = await remuxCompanionMp4IfNeeded(item.file);
-                if (mp4Comp) {
-                  previewMsgId = await uploadCompanionBufferDirect({
-                    buffer: mp4Comp.buffer,
-                    fileName: mp4Comp.fileName,
-                    mimeType: mp4Comp.mimeType,
+                previewMsgId = await tdClient
+                  .uploadCompanionBufferDirect({
+                    buffer: pdfComp.buffer,
+                    fileName: pdfComp.fileName,
+                    mimeType: pdfComp.mimeType,
                     channelId: tdState.channelId,
-                  }).catch(() => null);
+                  })
+                  .catch(() => null);
+              }
+            } else if (item.category === 'video' && item.size <= 80 * 1024 * 1024) {
+              try {
+                const probe = await tdClient.probeMediaWithMediabunny(item.file).catch(() => null);
+                if (probe?.needsRemux) {
+                  updateQueueItem(item.id, { status: 'uploading', statusText: 'FastStart Remux...' });
+                  const mp4Comp = await remuxCompanionMp4IfNeeded(item.file);
+                  if (mp4Comp) {
+                    previewMsgId = await tdClient
+                      .uploadCompanionBufferDirect({
+                        buffer: mp4Comp.buffer,
+                        fileName: mp4Comp.fileName,
+                        mimeType: mp4Comp.mimeType,
+                        channelId: tdState.channelId,
+                      })
+                      .catch(() => null);
+                  }
                 }
+              } catch {
+                // Non-fatal: continue uploading original video directly
               }
             }
           }
 
-          const remoteRef = await uploadFileDirectBrowserMtproto({
+          const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
             file: item.file,
             sha256Hash,
             previewMsgId,
@@ -536,7 +560,7 @@ export function UploadStudio({
             teledriveFileId: uploaded.teledriveFileId ?? null,
             providerId: uploaded.providerId ?? undefined,
             providerEdition: uploaded.providerEdition ?? undefined,
-            sha256Hash,
+            sha256Hash: sha256Hash ?? null,
           },
         };
         updateQueueItem(item.id, doneItem);
@@ -550,10 +574,12 @@ export function UploadStudio({
           });
           return null;
         }
+        const readableErr = msg || 'Upload failed';
+        errorCollector?.push(readableErr);
         updateQueueItem(item.id, {
           status: 'error',
           statusText: 'Error',
-          errorText: msg || 'Upload failed',
+          errorText: readableErr,
           canRetry: true,
         });
         return null;
@@ -565,41 +591,49 @@ export function UploadStudio({
   );
 
   // Batch Submit Pipeline
-  const handleUploadBatch = async () => {
-    if (!isCanUpload) return;
+  const handleUploadBatch = async (overrideQueue?: UploadQueueItem[]) => {
+    const activeQueue = Array.isArray(overrideQueue) ? overrideQueue : queue;
+    const activeOver2Gb = activeQueue.reduce((s, item) => s + item.size, 0) > MAX_BUNDLE_BYTES;
+    const activeHasInvalid = activeQueue.some((it) => it.status === 'over_limit' || it.status === 'blocked');
+    if (uploadingBatch || activeQueue.length === 0 || activeOver2Gb || activeHasInvalid) return;
     setBatchError('');
     setBatchNotice('');
     setUploadingBatch(true);
 
     try {
-      let currentTd = getBrowserTeleDriveState();
-      if (!currentTd.connected) {
-        currentTd = await reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+      const tdClient = await loadTeleDriveClient().catch(() => null);
+      let currentTd: BrowserTeleDriveState = tdClient ? tdClient.getBrowserTeleDriveState() : { connected: false };
+      if (!currentTd.connected && tdClient) {
+        currentTd = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
         setBrowserTd(currentTd);
       }
 
-      if (!currentTd.connected && !canUploadAnyStorage) {
-        setBatchError('የማከማቻ አገልግሎት (TeleDrive / TeleCloud / Drive) አልተዋቀረም። እባክዎ አስተዳዳሪውን ያናግሩ።');
-        setUploadingBatch(false);
+      const snapshot = activeQueue.filter((it) => it.status !== 'over_limit' && it.status !== 'blocked');
+      const readyItems = snapshot.filter((it) => it.status !== 'done');
+      if (snapshot.length === 0) {
+        setBatchError('እባክዎ መጀመሪያ ቢያንስ አንድ ትክክለኛ ፋይል ያስገቡ።');
         return;
       }
 
-      const snapshot = queue.filter((it) => it.status !== 'over_limit' && it.status !== 'blocked');
-      const readyItems = snapshot.filter((it) => it.status !== 'done');
-
-      // Pre-compute dedup map if browser MTProto is connected or files are ready
+      // Only pre-hash + check dedup upfront when Browser MTProto is connected; Relay/Drive/TeleCloud streams immediately
       const hashesToCheck: string[] = [];
-      for (const it of readyItems) {
-        if (pausedIdsRef.current.has(it.id)) continue;
-        if (!it.sha256Hash) {
-          updateQueueItem(it.id, { status: 'hashing', statusText: 'SHA-256...' });
-          const h = await streamHashFileSha256(it.file, (pct) => {
-            updateQueueItem(it.id, { status: 'hashing', statusText: `Hashing ${pct}%` });
-          });
-          it.sha256Hash = h;
-          updateQueueItem(it.id, { sha256Hash: h, status: 'ready', statusText: 'Ready' });
+      if (currentTd.connected && tdClient) {
+        for (const it of readyItems) {
+          if (pausedIdsRef.current.has(it.id)) continue;
+          if (!it.sha256Hash) {
+            try {
+              updateQueueItem(it.id, { status: 'hashing', statusText: 'SHA-256...' });
+              const h = await tdClient.streamHashFileSha256(it.file, (pct) => {
+                updateQueueItem(it.id, { status: 'hashing', statusText: `Hashing ${pct}%` });
+              });
+              it.sha256Hash = h;
+              updateQueueItem(it.id, { sha256Hash: h, status: 'ready', statusText: 'Ready' });
+            } catch {
+              // Non-fatal: individual worker or relay fallback handles retry/error
+            }
+          }
+          if (it.sha256Hash) hashesToCheck.push(it.sha256Hash);
         }
-        if (it.sha256Hash) hashesToCheck.push(it.sha256Hash);
       }
 
       const dedupMatches = hashesToCheck.length > 0
@@ -610,12 +644,13 @@ export function UploadStudio({
       const concurrency = currentTd.connected ? 3 : 2;
       let cursor = 0;
       const completedResults: UploadQueueItem[] = snapshot.filter((it) => it.status === 'done' && it.result);
+      const itemErrors: string[] = [];
 
       const worker = async () => {
         while (cursor < readyItems.length) {
           const next = readyItems[cursor++];
           if (!next) continue;
-          const res = await processSingleItem(next, dedupMatches, currentTd);
+          const res = await processSingleItem(next, dedupMatches, currentTd, itemErrors);
           if (res?.result) {
             completedResults.push(res);
           }
@@ -627,7 +662,10 @@ export function UploadStudio({
       );
 
       if (completedResults.length === 0) {
-        setBatchError('ምንም ፋይል አልተጫነም። እባክዎ ስህተቱን አይተው እንደገና ይሞክሩ።');
+        setBatchError(
+          itemErrors[0] ||
+            'ምንም ፋይል አልተጫነም። እባክዎ የእያንዳንዱን ፋይል ሁኔታ አይተው እንደገና ይሞክሩ።'
+        );
         return;
       }
 
@@ -654,7 +692,8 @@ export function UploadStudio({
         remoteMsgId: item.result.remoteMsgId ?? null,
         previewMsgId: item.result.previewMsgId ?? null,
         sha256Hash: item.sha256Hash ?? item.result.sha256Hash ?? null,
-        providerEdition: item.result.providerEdition || 'senapati484',
+        providerId: item.result.providerId ?? undefined,
+        providerEdition: item.result.providerEdition ?? undefined,
         partLabel: item.name,
       }));
 
@@ -681,9 +720,9 @@ export function UploadStudio({
         createdRecords = res.materials || [];
       }
 
-      // Keep any paused/failed items in queue, clear committed ones
+      // Keep any paused/failed/newly-added items in queue, clear committed ones
       const committedIds = new Set(orderedCompleted.map((c) => c.id));
-      const remaining = queue.filter((q) => !committedIds.has(q.id));
+      const remaining = queueRef.current.filter((q) => !committedIds.has(q.id));
       setQueue(remaining);
       if (remaining.length === 0) {
         setBatchTitle('');
@@ -699,6 +738,16 @@ export function UploadStudio({
     }
   };
 
+  const handleRetryFailed = () => {
+    const nextQueue = queue.map((it) => {
+      if (it.status !== 'error') return it;
+      pausedIdsRef.current.delete(it.id);
+      return { ...it, status: 'ready' as const, statusText: 'Ready', errorText: undefined };
+    });
+    setQueue(nextQueue);
+    void handleUploadBatch(nextQueue);
+  };
+
   const handleTogglePauseResume = async (item: UploadQueueItem) => {
     if (item.status === 'uploading' || item.status === 'hashing' || item.status === 'throttled') {
       pausedIdsRef.current.add(item.id);
@@ -710,7 +759,8 @@ export function UploadStudio({
       pausedIdsRef.current.delete(item.id);
       updateQueueItem(item.id, { status: 'ready', statusText: 'Ready', errorText: undefined });
       if (uploadingBatch || browserTd.connected) {
-        await processSingleItem(item, {}, getBrowserTeleDriveState());
+        const tdClient = await loadTeleDriveClient().catch(() => null);
+        await processSingleItem(item, {}, tdClient ? tdClient.getBrowserTeleDriveState() : { connected: false });
       }
     }
   };
@@ -813,7 +863,7 @@ export function UploadStudio({
                 Docs: 250 MB
               </span>
               <span className="rounded-full border border-white/20 bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-white/85">
-                Media: 500 MB
+                Media: 2 GB
               </span>
             </div>
           </div>
@@ -864,7 +914,7 @@ export function UploadStudio({
             ) : hasInvalidItems ? (
               <div className="flex items-center gap-2 rounded-xl border border-amber-300/45 bg-amber-950/55 px-3 py-2 text-xs text-amber-100">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
-                <span>የተከለከለ ወይም ከ250/500 MB ገደብ የበለጠ ፋይል አለ — ያስወግዱት።</span>
+                <span>የተከለከለ ወይም ከ250 MB / 2 GB ገደብ የበለጠ ፋይል አለ — ያስወግዱት።</span>
               </div>
             ) : queue.length > 0 ? (
               <div className="flex items-center gap-2 rounded-xl border border-emerald-400/45 bg-emerald-950/55 px-3 py-1.5 text-xs font-semibold text-emerald-200">
@@ -918,9 +968,10 @@ export function UploadStudio({
                         </span>
                       </div>
                       {item.errorText && (
-                        <p className="mt-0.5 truncate text-[10px] text-rose-300" title={item.errorText}>
-                          {item.errorText}
-                        </p>
+                        <div className="mt-1 flex items-start gap-1.5 text-[11px] leading-snug text-rose-200">
+                          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-rose-300" />
+                          <span className="min-w-0 break-words">{item.errorText}</span>
+                        </div>
                       )}
                     </div>
 
@@ -1057,8 +1108,21 @@ export function UploadStudio({
             />
 
             {batchError && (
-              <div className="rounded-xl border border-rose-400/40 bg-rose-950/55 px-3 py-2 text-xs text-rose-100">
-                {batchError}
+              <div className="flex items-start justify-between gap-2.5 rounded-xl border border-rose-400/45 bg-rose-950/60 px-3 py-2 text-xs text-rose-100">
+                <div className="flex min-w-0 items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-300" />
+                  <p className="min-w-0 break-words leading-relaxed">{batchError}</p>
+                </div>
+                {hasRetryableErrors && !uploadingBatch && (
+                  <button
+                    type="button"
+                    onClick={handleRetryFailed}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-rose-300/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/35 whitespace-nowrap"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             )}
             {batchNotice && (
@@ -1133,35 +1197,37 @@ export function UploadStudio({
 
       {/* Local File Preview Overlay */}
       {previewItem && (
-        <MediaPreviewModal
-          isOpen={true}
-          onClose={() => setPreviewQueueIdx(null)}
-          title={previewItem.name}
-          description={batchDescription || `${formatBytes(previewItem.size)} · ${previewItem.totalParts} MTProto parts`}
-          fileType={classifyUploadKind(previewItem.file)}
-          fileUrl=""
-          fileName={previewItem.name}
-          fileSize={previewItem.size}
-          localFile={previewItem.file}
-          sha256Hash={previewItem.sha256Hash}
-          remoteChannelId={previewItem.result?.remoteChannelId}
-          remoteMsgId={previewItem.result?.remoteMsgId}
-          previewMsgId={previewItem.result?.previewMsgId}
-          canDelete={false}
-          onPrevItem={
-            previewQueueIdx !== null && previewQueueIdx > 0
-              ? () => setPreviewQueueIdx(previewQueueIdx - 1)
-              : undefined
-          }
-          onNextItem={
-            previewQueueIdx !== null && previewQueueIdx < queue.length - 1
-              ? () => setPreviewQueueIdx(previewQueueIdx + 1)
-              : undefined
-          }
-          itemIndexLabel={
-            previewQueueIdx !== null ? `${previewQueueIdx + 1} / ${queue.length}` : undefined
-          }
-        />
+        <React.Suspense fallback={null}>
+          <MediaPreviewModal
+            isOpen={true}
+            onClose={() => setPreviewQueueIdx(null)}
+            title={previewItem.name}
+            description={batchDescription || `${formatBytes(previewItem.size)} · ${previewItem.totalParts} MTProto parts`}
+            fileType={classifyUploadKind(previewItem.file)}
+            fileUrl=""
+            fileName={previewItem.name}
+            fileSize={previewItem.size}
+            localFile={previewItem.file}
+            sha256Hash={previewItem.sha256Hash}
+            remoteChannelId={previewItem.result?.remoteChannelId}
+            remoteMsgId={previewItem.result?.remoteMsgId}
+            previewMsgId={previewItem.result?.previewMsgId}
+            canDelete={false}
+            onPrevItem={
+              previewQueueIdx !== null && previewQueueIdx > 0
+                ? () => setPreviewQueueIdx(previewQueueIdx - 1)
+                : undefined
+            }
+            onNextItem={
+              previewQueueIdx !== null && previewQueueIdx < queue.length - 1
+                ? () => setPreviewQueueIdx(previewQueueIdx + 1)
+                : undefined
+            }
+            itemIndexLabel={
+              previewQueueIdx !== null ? `${previewQueueIdx + 1} / ${queue.length}` : undefined
+            }
+          />
+        </React.Suspense>
       )}
     </div>
   );

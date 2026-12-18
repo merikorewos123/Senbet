@@ -44,6 +44,40 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'vendor-react';
+            }
+            if (id.includes('/motion/') || id.includes('/framer-motion/')) {
+              return 'vendor-motion';
+            }
+            if (id.includes('/recharts/') || id.includes('/d3-') || id.includes('/victory-vendor/')) {
+              return 'vendor-charts';
+            }
+            if (id.includes('/pdfjs-dist/') || id.includes('/pdf-lib/')) {
+              return 'vendor-pdf';
+            }
+            if (
+              id.includes('/xlsx/') ||
+              id.includes('/docx/') ||
+              id.includes('/jspdf/') ||
+              id.includes('/html2canvas-pro/') ||
+              id.includes('/jszip/')
+            ) {
+              return 'vendor-exports';
+            }
+            if (id.includes('/telegram/') || id.includes('/mediabunny/') || id.includes('/vite-plugin-node-polyfills/')) {
+              return 'vendor-mtproto';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     server: {
       host: '0.0.0.0',
       port: 3000,

@@ -235,10 +235,10 @@ export interface StoredFileUploadResult {
   retentionPolicy?: 'TEMP_21_DAYS' | 'UNTIL_UPLOADER_DELETED';
 }
 
-export const SINGLE_UPLOAD_LIMIT = 18_874_368; // 18 MiB
+export const SINGLE_UPLOAD_LIMIT = 4 * 1024 * 1024; // 4 MiB safe per-request HTTP chunk ceiling
 export const CHUNK_THRESHOLD = SINGLE_UPLOAD_LIMIT;
 export const DOC_LIMIT_BYTES = 250 * 1024 * 1024; // 250 MiB (262,144,000 bytes)
-export const MEDIA_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MiB (524,288,000 bytes)
+export const MEDIA_LIMIT_BYTES = 2000 * 1024 * 1024; // 2,000 MiB (2 GB Audio & Video)
 export const TELECLOUD_MAX_FILE_BYTES = 2000 * 1024 * 1024; // 2,000 MiB
 export const TELEDRIVE_MAX_FILE_BYTES = 2000 * 1024 * 1024; // 2,000 MiB
 export const TELEDRIVE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts
@@ -256,7 +256,7 @@ export const BLOCKED_UPLOAD_EXTENSIONS = new Set([
 ]);
 const OFFICE_DOC_EXTENSIONS = new Set(['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx']);
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'aac', 'flac', 'opus', 'weba', 'wma', 'amr', 'mid', 'midi', 'mka']);
-const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', '3gp', 'flv', 'wmv', 'ogv', 'mpeg', 'mpg', 'ts']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', '3gp', '3g2', 'flv', 'f4v', 'wmv', 'ogv', 'mpeg', 'mpg', 'ts', 'mts', 'm2ts', 'vob', 'rmvb', 'asf', 'mxf', 'divx']);
 
 export const MAX_BUNDLE_BYTES = 2000 * 1024 * 1024; // 2,000 MiB (2,097,152,000 bytes = 4,000 * 512 KiB)
 
@@ -298,7 +298,7 @@ export function validateUploadFile(
     const mb = Math.round(limit / (1024 * 1024));
     return kind === 'pdf' || kind === 'doc'
       ? `ሰነዶች እና PDF/Office ፋይሎች እስከ ${mb} MB ብቻ ይፈቀዳሉ።`
-      : `የድምጽና ቪዲዮ ፋይሎች እስከ ${mb} MB ብቻ ይፈቀዳሉ።`;
+      : `የድምጽና ቪዲዮ ፋይሎች እስከ 2 GB (${mb} MB) ብቻ ይፈቀዳሉ።`;
   }
   return null;
 }
@@ -356,6 +356,7 @@ function uploadFormDataWithProgress(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
+    xhr.timeout = 180_000;
     const token = getStoredToken();
     if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
     xhr.setRequestHeader('Accept', 'application/json');
@@ -590,37 +591,63 @@ export async function uploadFileToTeleDrive(
 
     const chunkSize = Number(init?.chunkSize || TELEDRIVE_CHUNK_BYTES);
     const totalChunks = Math.max(1, Number(init?.totalChunks || Math.ceil(file.size / chunkSize)));
-    let uploadedBytes = 0;
+    const chunkLoaded = new Array<number>(totalChunks).fill(0);
+    let nextChunk = 0;
+    let completedCount = 0;
+    let maxBytesReported = 0;
+    let aborted = false;
 
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-      const start = chunkIndex * chunkSize;
-      const end = Math.min(file.size, start + chunkSize);
-      const slice = file.slice(start, end, mimeType);
+    const emitChunkProgress = (chunkIdx: number, loadedForChunk: number, chunkLen: number) => {
+      chunkLoaded[chunkIdx] = Math.min(chunkLen, Math.max(chunkLoaded[chunkIdx], loadedForChunk));
+      const summed = Math.min(file.size, chunkLoaded.reduce((acc, v) => acc + v, 0));
+      if (summed > maxBytesReported) maxBytesReported = summed;
+      const pct = Math.min(94, Math.max(2, Math.round((maxBytesReported / Math.max(1, file.size)) * 94)));
+      onProgress?.(
+        pct,
+        maxBytesReported,
+        file.size,
+        `ፋይሉን በTeleDrive በመጫን ላይ (${completedCount}/${totalChunks})...`
+      );
+    };
 
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          const form = new FormData();
-          form.append('uploadId', uploadId);
-          form.append('chunkIndex', String(chunkIndex));
-          form.append('file', slice, file.name);
-          await uploadFormDataWithProgress('/api/files/teledrive/upload-chunk', form, (loaded) => {
-            const currentBytes = Math.min(file.size, uploadedBytes + Math.min(slice.size, loaded));
-            const pct = Math.min(93, Math.max(2, Math.round((currentBytes / Math.max(1, file.size)) * 93)));
-            onProgress?.(pct, currentBytes, file.size, `ፋይሉን በTeleDrive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})...`);
-          });
-          lastErr = null;
-          break;
-        } catch (e) {
-          lastErr = e;
-          if (attempt < 1) await new Promise((resolve) => setTimeout(resolve, 600));
+    const workerCount = Math.min(3, totalChunks);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!aborted) {
+        const chunkIndex = nextChunk++;
+        if (chunkIndex >= totalChunks) return;
+        const start = chunkIndex * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const slice = file.slice(start, end, mimeType);
+
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (aborted) return;
+          try {
+            const form = new FormData();
+            form.append('uploadId', uploadId);
+            form.append('chunkIndex', String(chunkIndex));
+            form.append('file', slice, file.name);
+            await uploadFormDataWithProgress('/api/files/teledrive/upload-chunk', form, (loaded) => {
+              emitChunkProgress(chunkIndex, loaded, slice.size);
+            });
+            lastErr = null;
+            break;
+          } catch (e) {
+            lastErr = e;
+            chunkLoaded[chunkIndex] = 0;
+            if (attempt < 1) await new Promise((resolve) => setTimeout(resolve, 500));
+          }
         }
+        if (lastErr) {
+          aborted = true;
+          throw lastErr;
+        }
+        completedCount += 1;
+        emitChunkProgress(chunkIndex, slice.size, slice.size);
       }
-      if (lastErr) throw lastErr;
-      uploadedBytes += slice.size;
-      const pct = Math.min(94, Math.max(3, Math.round((uploadedBytes / Math.max(1, file.size)) * 94)));
-      onProgress?.(pct, uploadedBytes, file.size, `ፋይሉን በTeleDrive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})...`);
-    }
+    });
+
+    await Promise.all(workers);
 
     onProgress?.(96, file.size, file.size, 'ፋይሉን በTeleDrive ቻናል ላይ በማጠናቀቅ ላይ...');
     const sha256Hash = await computeSmallSha256Hex(file);
@@ -765,51 +792,75 @@ export async function uploadFileToTeleCloudDirect(
   const partSize = init.partSize || 64 * 1024 * 1024;
   const totalParts = init.totalParts || Math.ceil(file.size / partSize);
   const completedParts: Array<{ partNumber: number; etag: string }> = [];
-  let completedBytes = 0;
+  const partLoaded = new Array<number>(totalParts).fill(0);
+  let nextPart = 1;
+  let finishedParts = 0;
+  let maxBytesReported = 0;
+  let aborted = false;
 
-  for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
-    const start = (partNumber - 1) * partSize;
-    const end = Math.min(start + partSize, file.size);
-    const slice = file.slice(start, end);
-    const signed = await apiFetch<{ presignedUrl: string }>('/api/files/telecloud/sign-part', {
-      method: 'POST',
-      body: JSON.stringify({
-        uploadId: init.uploadId,
-        partNumber,
-        forMessage: Boolean(options?.forMessage),
-      }),
-    });
-    let partEtag = '';
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const res = await putBlobToPresignedS3Url(signed.presignedUrl, slice, undefined, (loaded) => {
-          const totalLoaded = Math.min(file.size, completedBytes + loaded);
-          const pct = Math.min(96, Math.round((totalLoaded / Math.max(1, file.size)) * 96));
-          onProgress?.(
-            pct,
-            totalLoaded,
-            file.size,
-            `ሙሉ ፋይሉን ወደ TeleCloud በመጫን ላይ (${partNumber}/${totalParts})`
-          );
-        });
-        partEtag = res.etag;
-        lastErr = null;
-        break;
-      } catch (err) {
-        lastErr = err;
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+  const emitPartProgress = (partIdx: number, loadedForPart: number, partLen: number) => {
+    partLoaded[partIdx] = Math.min(partLen, Math.max(partLoaded[partIdx], loadedForPart));
+    const summed = Math.min(file.size, partLoaded.reduce((acc, v) => acc + v, 0));
+    if (summed > maxBytesReported) maxBytesReported = summed;
+    const pct = Math.min(96, Math.round((maxBytesReported / Math.max(1, file.size)) * 96));
+    onProgress?.(
+      pct,
+      maxBytesReported,
+      file.size,
+      `ሙሉ ፋይሉን ወደ TeleCloud በመጫን ላይ (${finishedParts}/${totalParts})`
+    );
+  };
+
+  const partWorkers = Array.from({ length: Math.min(3, totalParts) }, async () => {
+    while (!aborted) {
+      const partNumber = nextPart++;
+      if (partNumber > totalParts) return;
+      const start = (partNumber - 1) * partSize;
+      const end = Math.min(start + partSize, file.size);
+      const slice = file.slice(start, end);
+      const signed = await apiFetch<{ presignedUrl: string }>('/api/files/telecloud/sign-part', {
+        method: 'POST',
+        body: JSON.stringify({
+          uploadId: init.uploadId,
+          partNumber,
+          forMessage: Boolean(options?.forMessage),
+        }),
+      });
+      let partEtag = '';
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (aborted) return;
+        try {
+          const res = await putBlobToPresignedS3Url(signed.presignedUrl, slice, undefined, (loaded) => {
+            emitPartProgress(partNumber - 1, loaded, slice.size);
+          });
+          partEtag = res.etag;
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          partLoaded[partNumber - 1] = 0;
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        }
       }
+      if (lastErr) {
+        aborted = true;
+        throw lastErr;
+      }
+      if (!partEtag) {
+        aborted = true;
+        throw new Error(
+          `TeleCloud Multipart ክፍል ${partNumber} ETag አልመለሰም (በTeleCloud Bucket CORS ውስጥ ExposeHeaders: ETag መጨመሩን ያረጋግጡ)።`
+        );
+      }
+      finishedParts += 1;
+      emitPartProgress(partNumber - 1, slice.size, slice.size);
+      completedParts.push({ partNumber, etag: partEtag });
     }
-    if (lastErr) throw lastErr;
-    if (!partEtag) {
-      throw new Error(
-        `TeleCloud Multipart ክፍል ${partNumber} ETag አልመለሰም (በTeleCloud Bucket CORS ውስጥ ExposeHeaders: ETag መጨመሩን ያረጋግጡ)።`
-      );
-    }
-    completedParts.push({ partNumber, etag: partEtag });
-    completedBytes = end;
-  }
+  });
+
+  await Promise.all(partWorkers);
+  completedParts.sort((a, b) => a.partNumber - b.partNumber);
 
   onProgress?.(97, file.size, file.size, 'የTeleCloud Multipart Uploadን በማጠናቀቅ ላይ...');
   const completed = await apiFetch<StoredFileUploadResult>('/api/files/telecloud/complete', {
@@ -953,6 +1004,7 @@ export async function uploadFileToStorage(
     form.append('originalName', file.name);
     form.append('mimeType', mimeType);
     if (options?.deptId) form.append('deptId', options.deptId);
+    if (options?.grade != null && options.grade !== '') form.append('grade', String(options.grade));
     if (options?.storageMode) form.append('storageMode', options.storageMode);
     if (options?.skipTelegram) form.append('skipTelegram', 'true');
     if (options?.forMessage) form.append('forMessage', '1');
@@ -964,51 +1016,71 @@ export async function uploadFileToStorage(
     await triggerTelegramRelay(uploadId, file, options);
     onProgress?.(100, file.size, file.size, 'ፋይሉ ወደ Google Drive ተጭኗል።');
   } else {
-    let completedBytes = 0;
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-      const start = chunkIndex * SINGLE_UPLOAD_LIMIT;
-      const end = Math.min(start + SINGLE_UPLOAD_LIMIT, file.size);
-      const chunk = file.slice(start, end, mimeType);
-      const chunkSize = chunk.size;
-      const form = new FormData();
-      form.append('uploadId', uploadId);
-      form.append('chunkIndex', String(chunkIndex));
-      form.append('totalChunks', String(totalChunks));
-      form.append('fileSize', String(file.size));
-      form.append('originalName', file.name);
-      form.append('mimeType', mimeType);
-      if (options?.deptId) form.append('deptId', options.deptId);
-      if (options?.forMessage) form.append('forMessage', '1');
-      form.append('file', chunk, file.name);
+    const chunkLoaded = new Array<number>(totalChunks).fill(0);
+    let nextChunk = 0;
+    let completedCount = 0;
+    let maxBytesReported = 0;
+    let aborted = false;
 
-      let lastError: unknown;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          await uploadFormDataWithProgress('/api/files/upload-chunk', form, (loaded) => {
-            const transferred = Math.min(file.size, completedBytes + Math.min(chunkSize, loaded));
-            onProgress?.(
-              Math.min(92, Math.round((transferred / file.size) * 92)),
-              transferred,
-              file.size,
-              `ሙሉ ፋይሉን ወደ Google Drive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})`
-            );
-          });
-          lastError = null;
-          break;
-        } catch (error) {
-          lastError = error;
-          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
-        }
-      }
-      if (lastError) throw lastError;
-      completedBytes = end;
+    const emitStorageChunkProgress = (chunkIdx: number, loadedForChunk: number, chunkLen: number) => {
+      chunkLoaded[chunkIdx] = Math.min(chunkLen, Math.max(chunkLoaded[chunkIdx], loadedForChunk));
+      const summed = Math.min(file.size, chunkLoaded.reduce((acc, v) => acc + v, 0));
+      if (summed > maxBytesReported) maxBytesReported = summed;
       onProgress?.(
-        Math.min(92, Math.round((completedBytes / file.size) * 92)),
-        completedBytes,
+        Math.min(92, Math.round((maxBytesReported / file.size) * 92)),
+        maxBytesReported,
         file.size,
-        `ወደ Google Drive ተልኳል (${chunkIndex + 1}/${totalChunks})`
+        `ሙሉ ፋይሉን ወደ Google Drive በመጫን ላይ (${completedCount}/${totalChunks})`
       );
-    }
+    };
+
+    const storageWorkers = Array.from({ length: Math.min(3, totalChunks) }, async () => {
+      while (!aborted) {
+        const chunkIndex = nextChunk++;
+        if (chunkIndex >= totalChunks) return;
+        const start = chunkIndex * SINGLE_UPLOAD_LIMIT;
+        const end = Math.min(start + SINGLE_UPLOAD_LIMIT, file.size);
+        const chunk = file.slice(start, end, mimeType);
+        const chunkSize = chunk.size;
+
+        let lastError: unknown;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (aborted) return;
+          try {
+            const form = new FormData();
+            form.append('uploadId', uploadId);
+            form.append('chunkIndex', String(chunkIndex));
+            form.append('totalChunks', String(totalChunks));
+            form.append('chunkSize', String(SINGLE_UPLOAD_LIMIT));
+            form.append('fileSize', String(file.size));
+            form.append('originalName', file.name);
+            form.append('mimeType', mimeType);
+            if (options?.deptId) form.append('deptId', options.deptId);
+            if (options?.grade != null && options.grade !== '') form.append('grade', String(options.grade));
+            if (options?.forMessage) form.append('forMessage', '1');
+            form.append('file', chunk, file.name);
+
+            await uploadFormDataWithProgress('/api/files/upload-chunk', form, (loaded) => {
+              emitStorageChunkProgress(chunkIndex, loaded, chunkSize);
+            });
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            chunkLoaded[chunkIndex] = 0;
+            if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+          }
+        }
+        if (lastError) {
+          aborted = true;
+          throw lastError;
+        }
+        completedCount += 1;
+        emitStorageChunkProgress(chunkIndex, chunkSize, chunkSize);
+      }
+    });
+
+    await Promise.all(storageWorkers);
 
     onProgress?.(95, file.size, file.size, 'ሙሉ ፋይሉን በGoogle Drive ላይ በማጠናቀቅ ላይ...');
     await apiFetch('/api/files/finalize', {
@@ -1600,7 +1672,9 @@ export async function commitResourcesBatch(payload: {
     remoteMsgId?: number | null;
     previewMsgId?: number | null;
     sha256Hash?: string | null;
-    providerEdition?: TeleDriveEdition;
+    providerId?: string | null;
+    providerEdition?: TeleDriveEdition | null;
+    partLabel?: string | null;
   }>;
 }): Promise<{ ok: boolean; resources: EducationalResource[]; count: number }> {
   return apiFetch<{ ok: boolean; resources: EducationalResource[]; count: number }>('/api/resources/batch', {
@@ -1628,7 +1702,9 @@ export async function commitMaterialsBatch(payload: {
     remoteMsgId?: number | null;
     previewMsgId?: number | null;
     sha256Hash?: string | null;
-    providerEdition?: TeleDriveEdition;
+    providerId?: string | null;
+    providerEdition?: TeleDriveEdition | null;
+    partLabel?: string | null;
   }>;
 }): Promise<{ ok: boolean; materials: DepartmentMaterial[]; count: number }> {
   return apiFetch<{ ok: boolean; materials: DepartmentMaterial[]; count: number }>('/api/materials/batch', {

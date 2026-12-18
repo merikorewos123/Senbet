@@ -1,5 +1,4 @@
 import { getStoredToken } from './api';
-import { fetchBrowserTeleDriveRange } from './teledriveClient';
 
 interface ActiveBridgeEntry {
   streamId: string;
@@ -37,6 +36,7 @@ function initSwMessageHandler() {
         return;
       }
       if (entry.mode === 'mtproto' && entry.channelId && entry.msgId) {
+        const { fetchBrowserTeleDriveRange } = await import('./teledriveClient');
         const res = await fetchBrowserTeleDriveRange(entry.channelId, entry.msgId, start, end);
         const copy = res.data.slice().buffer;
         port.postMessage({ buffer: copy, mimeType: res.mimeType || entry.mimeType }, [copy]);
@@ -55,7 +55,21 @@ async function ensureStreamServiceWorker(): Promise<ServiceWorker | null> {
   try {
     const reg = await navigator.serviceWorker.register('/sw-stream.js', { scope: '/' });
     const readyReg = await navigator.serviceWorker.ready;
-    return readyReg.active || reg.active || reg.installing || reg.waiting || null;
+    const sw = readyReg.active || reg.active || reg.installing || reg.waiting || null;
+    if (!sw) return null;
+    if (!navigator.serviceWorker.controller) {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          const onChange = () => {
+            navigator.serviceWorker.removeEventListener('controllerchange', onChange);
+            resolve();
+          };
+          navigator.serviceWorker.addEventListener('controllerchange', onChange);
+        }),
+        new Promise<void>((resolve) => setTimeout(resolve, 450)),
+      ]);
+    }
+    return sw;
   } catch {
     return null;
   }
@@ -99,7 +113,7 @@ export async function registerStreamBridgeUrl(params: {
   const safeName = encodeURIComponent(params.fileName || 'stream.bin');
 
   const sw = await ensureStreamServiceWorker();
-  if (!sw) {
+  if (!sw || !navigator.serviceWorker.controller) {
     if (params.file) {
       const objUrl = URL.createObjectURL(params.file);
       return { url: objUrl, unregister: () => URL.revokeObjectURL(objUrl) };
@@ -107,9 +121,14 @@ export async function registerStreamBridgeUrl(params: {
     return { url: params.sourceUrl || '', unregister: () => {} };
   }
 
+  let canDirectMtproto = false;
+  if (!params.file && params.channelId && params.msgId) {
+    const { getBrowserTeleDriveState } = await import('./teledriveClient');
+    canDirectMtproto = getBrowserTeleDriveState().connected;
+  }
   const mode: ActiveBridgeEntry['mode'] = params.file
     ? 'local-file'
-    : params.channelId && params.msgId
+    : canDirectMtproto
     ? 'mtproto'
     : 'url';
 

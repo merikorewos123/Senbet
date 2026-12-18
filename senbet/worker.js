@@ -43,13 +43,13 @@ const SHARD_SOFT_CAP_BYTES = Math.floor(4.5 * 1024 * 1024 * 1024); // 4.5 GiB (9
 const RESERVATION_LOCK_MS = 15 * 60 * 1000;
 
 const DOC_LIMIT_BYTES = 250 * 1024 * 1024; // 250 MiB (PDF & Office documents)
-const MEDIA_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MiB (Audio & Video media)
+const MEDIA_LIMIT_BYTES = 2000 * 1024 * 1024; // 2,000 MiB (2 GB Audio & Video media)
 const BATCH_MAX_BYTES = 2000 * 1024 * 1024; // 2,000 MiB (4,000 x 512 KiB Telegram MTProto parts)
 const TELECLOUD_MAX_FILE_BYTES = BATCH_MAX_BYTES;
 const BLOCKED_EXT = new Set(["html", "htm", "xhtml", "js", "mjs", "cjs", "exe", "bat", "cmd", "msi", "ps1", "vbs", "com", "scr", "pif"]);
 const DOC_EXT = new Set(["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "tsv", "md", "markdown", "log", "json", "xml", "yml", "yaml", "rtf", "odt", "ods", "odp", "epub", "zip", "rar", "7z", "tar", "gz", "apk", "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tiff", "tif", "avif", "heic"]);
 const AUDIO_EXT = new Set(["mp3", "wav", "m4a", "ogg", "oga", "aac", "flac", "opus", "weba", "wma", "amr", "mid", "midi", "mka"]);
-const VIDEO_EXT = new Set(["mp4", "webm", "mov", "mkv", "avi", "m4v", "3gp", "flv", "wmv", "ogv", "mpeg", "mpg", "ts"]);
+const VIDEO_EXT = new Set(["mp4", "webm", "mov", "mkv", "avi", "m4v", "3gp", "3g2", "flv", "f4v", "wmv", "ogv", "mpeg", "mpg", "ts", "mts", "m2ts", "vob", "rmvb", "asf", "mxf", "divx"]);
 
 const json = (data, status = 200, headers = {}) =>
   new Response(JSON.stringify(data), {
@@ -1600,15 +1600,14 @@ async function getSystemSettings(env) {
 }
 
 function defaultDeptPermission(deptId) {
-  const isChoir = deptId === "choir";
   return {
     deptId,
     allowPdf: true,
     allowExcel: true,
     allowDoc: true,
     allowPpt: true,
-    allowVideo: isChoir,
-    allowAudio: isChoir,
+    allowVideo: true,
+    allowAudio: true,
     allowTelegram: true,
     allowGdriveTemp: true,
     updatedAt: now()
@@ -1669,7 +1668,7 @@ function mimeFor(name) {
     epub: "application/epub+zip",
     apk: "application/vnd.android.package-archive",
     mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg", weba: "audio/webm", m4a: "audio/mp4", aac: "audio/mp4", flac: "audio/flac",
-    mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", avi: "video/x-msvideo", mkv: "video/x-matroska", m4v: "video/mp4", "3gp": "video/3gpp", ogv: "video/ogg",
+    mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", avi: "video/x-msvideo", mkv: "video/x-matroska", m4v: "video/mp4", "3gp": "video/3gpp", "3g2": "video/3gpp2", flv: "video/x-flv", f4v: "video/mp4", wmv: "video/x-ms-wmv", ogv: "video/ogg", mpeg: "video/mpeg", mpg: "video/mpeg", ts: "video/mp2t", mts: "video/mp2t", m2ts: "video/mp2t",
     png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp", ico: "image/x-icon", avif: "image/avif"
   })[e] || "application/octet-stream";
 }
@@ -1725,7 +1724,7 @@ function validateUpload(name, mime, size, options = {}) {
   if (size > limit) {
     if (kind === "audio" || kind === "video") {
       return {
-        error: "የኦዲዮ እና የቪዲዮ ፋይሎች (Audio/Video) ነጠላ ከፍተኛ ገደብ 500 MB ነው።",
+        error: "የኦዲዮ እና የቪዲዮ ፋይሎች (Audio/Video) ነጠላ ከፍተኛ ገደብ 2 GB (2,000 MB) ነው።",
         status: 413
       };
     }
@@ -1814,11 +1813,11 @@ function isSafeGoogleDownloadUrl(rawUrl) {
 async function ensureSeed(env) {
   if (await kvGet(env, "meta:initialized")) return;
   const depts = [
-    ["education","ትምህርት ክፍል","የትምህርት ካሪኩለም፣ የመጽሐፍ ቅዱስና የቤተ ክርስቲያን ታሪክ ትምህርቶች አስተባባሪ",false],
+    ["education","ትምህርት ክፍል","የትምህርት ካሪኩለም፣ የመጽሐፍ ቅዱስና የቤተ ክርስቲያን ታሪክ ትምህርቶች አስተባባሪ",true],
     ["choir","መዝሙር ክፍል","የመዝሙር ልምምድ፣ የበገናና የከበሮ አገልግሎት (PDF፣ ኦዲዮ እና ቪዲዮ ግብአቶች)",true],
-    ["property","ንብረት ክፍል","የሰንበት ትምህርት ቤቱ ንብረቶች፣ መጻሕፍትና ቁሳቁስ አስተዳደር",false],
-    ["charity","በጎ አድራጎት ክፍል","የድጋፍ፣ የጉብኝት እና የበጎ አድራጎት አገልግሎት ማስተባበሪያ",false],
-    ["member_admin","አባላት አስተዳደር ክፍል","የአባላት መረጃ፣ ስነ-ምግባርና ለሁሉም ክፍሎች መልእክት ማስተላለፊያ",false]
+    ["property","ንብረት ክፍል","የሰንበት ትምህርት ቤቱ ንብረቶች፣ መጻሕፍትና ቁሳቁስ አስተዳደር",true],
+    ["charity","በጎ አድራጎት ክፍል","የድጋፍ፣ የጉብኝት እና የበጎ አድራጎት አገልግሎት ማስተባበሪያ",true],
+    ["member_admin","አባላት አስተዳደር ክፍል","የአባላት መረጃ፣ ስነ-ምግባርና ለሁሉም ክፍሎች መልእክት ማስተላለፊያ",true]
   ];
   for (const [id, label, description, allowsMedia] of depts) {
     await put(env, "departments", { id, label, description, allowsMedia, createdAt: now() });
@@ -3609,16 +3608,39 @@ async function uploadTelegramPart(env, actor, body) {
 async function uploadChunkCore(env, actor, body) {
   const blob = body.file;
   const uploadId = String(body.uploadId || "").trim(), chunkIndex = Number(body.chunkIndex), totalChunks = Number(body.totalChunks), fileSize = Number(body.fileSize);
+  const requestedChunkSize = body.chunkSize != null && body.chunkSize !== "" ? Number(body.chunkSize) : UPLOAD_CHUNK_SIZE;
   const originalName = preserveFileName(body.originalName || body.originalFileName || blob?.name), mimeType = String(body.mimeType || blob?.type || mimeFor(originalName)).trim();
   const validation = validateUpload(originalName, mimeType, fileSize);
   if (validation.error) return err(validation.error, 413);
-  if (!blob || typeof blob.arrayBuffer !== "function" || !/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) || !Number.isInteger(chunkIndex) || !Number.isInteger(totalChunks) || !Number.isSafeInteger(fileSize) || fileSize <= 0 || totalChunks !== Math.ceil(fileSize / UPLOAD_CHUNK_SIZE) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+  if (
+    !blob ||
+    typeof blob.arrayBuffer !== "function" ||
+    !/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) ||
+    !Number.isInteger(chunkIndex) ||
+    !Number.isInteger(totalChunks) ||
+    !Number.isSafeInteger(fileSize) ||
+    !Number.isInteger(requestedChunkSize) ||
+    requestedChunkSize < 65536 ||
+    requestedChunkSize > UPLOAD_CHUNK_SIZE ||
+    fileSize <= 0 ||
+    totalChunks !== Math.ceil(fileSize / requestedChunkSize) ||
+    chunkIndex < 0 ||
+    chunkIndex >= totalChunks
+  ) {
     return err("የፋይል ክፍሉ መረጃ ትክክል አይደለም።", 400);
   }
-  if (blob.size > UPLOAD_CHUNK_SIZE) return err("Each upload chunk must be 18 MiB or smaller.", 413);
+  const effectiveChunkSize = requestedChunkSize;
+  if (blob.size > effectiveChunkSize) return err("Upload chunk exceeds negotiated chunk size limit.", 413);
   const stageKey = "upload:" + uploadId;
   const stage = parsePayload(await kvGet(env, stageKey));
-  if (stage && (stage.userId !== actor.id || stage.fileSize !== fileSize || stage.totalChunks !== totalChunks || stage.originalName !== originalName)) {
+  if (
+    stage &&
+    (stage.userId !== actor.id ||
+      stage.fileSize !== fileSize ||
+      stage.totalChunks !== totalChunks ||
+      (stage.chunkSizeBytes || UPLOAD_CHUNK_SIZE) !== effectiveChunkSize ||
+      stage.originalName !== originalName)
+  ) {
     return err("ይህ የመጫኛ መለያ ከዚህ ፋይል ጋር አይዛመድም።", 409);
   }
   const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -3677,6 +3699,7 @@ async function uploadChunkCore(env, actor, body) {
       mimeType,
       fileSize,
       totalChunks,
+      chunkSizeBytes: effectiveChunkSize,
       driveId: providerId,
       providerId,
       storageMode,
@@ -3757,13 +3780,13 @@ async function uploadChunkCore(env, actor, body) {
   }
   if (!driveUploadUrl) return err("ከ35 MB በላይ ለሆነ ፋይል የዘመነ Code.gs ያስፈልጋል።", 502);
 
-  const start = chunkIndex * UPLOAD_CHUNK_SIZE;
+  const start = chunkIndex * effectiveChunkSize;
   const end = start + bytes.byteLength - 1;
   const putRes = await fetch(driveUploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength), "Content-Range": `bytes ${start}-${end}/${fileSize}` }, body: bytes });
   if (chunkIndex < totalChunks - 1) {
     if (putRes.status !== 308 && !putRes.ok) return err(`Google Drive chunked upload failed (HTTP ${putRes.status}).`, 502);
     await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify({ chunkIndex, byteLength: bytes.byteLength, uploadedToDrive: true, driveId }), { expirationTtl: 86400 });
-    await kvPut(env, stageKey, JSON.stringify({ uploadId, userId: actor.id, originalName, mimeType, fileSize, totalChunks, driveId, driveUploadUrl, createdAt: stage?.createdAt || Date.now() }), { expirationTtl: 86400 });
+    await kvPut(env, stageKey, JSON.stringify({ uploadId, userId: actor.id, originalName, mimeType, fileSize, totalChunks, chunkSizeBytes: effectiveChunkSize, driveId, driveUploadUrl, createdAt: stage?.createdAt || Date.now() }), { expirationTtl: 86400 });
     return json({ ok: true, chunkIndex, fileId: `${uploadId}:${chunkIndex}`, driveId });
   }
   const data = await putRes.json().catch(() => null);
@@ -7596,7 +7619,7 @@ async function handler(request, env, ctx) {
     if (!label) return err("እባክዎ የአዲሱን የስራ ክፍል ስም ያስገቡ።");
     const rows = await all(env, "departments"), old = rows.find((d) => d.label.toLowerCase() === label.toLowerCase());
     if (old) return json({ department: old });
-    const d = { id: "dept_" + Date.now().toString(36) + "_" + crypto.randomUUID().slice(0, 4), label, description: String(body.description || "").trim(), allowsMedia: Boolean(body.allowsMedia), createdAt: now() };
+    const d = { id: "dept_" + Date.now().toString(36) + "_" + crypto.randomUUID().slice(0, 4), label, description: String(body.description || "").trim(), allowsMedia: body.allowsMedia !== undefined ? Boolean(body.allowsMedia) : true, createdAt: now() };
     await put(env, "departments", d);
     const p = { ...defaultDeptPermission(d.id), allowVideo: Boolean(d.allowsMedia), allowAudio: Boolean(d.allowsMedia) };
     await put(env, "dept_permissions", p);
@@ -7993,7 +8016,30 @@ async function handler(request, env, ctx) {
       const id = await nextId(env, "resources");
       const tgParts = Array.isArray(storedFile.telegramParts) ? storedFile.telegramParts : [];
       const primaryTgId = storedFile.telegramFileId || tgParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
-      const isPerm = Boolean(storedFile.retentionPolicy === "UNTIL_UPLOADER_DELETED" || storedFile.providerId === "TELEDRIVE" || storedFile.storageMode === "teledrive" || storedFile.teledriveFileId || storedFile.telecloudObjectKey);
+      const hasTeleDrive = storedFile.providerId === "TELEDRIVE" || storedFile.storageMode === "teledrive" || Boolean(storedFile.teledriveFileId);
+      const hasDriveIds = Array.isArray(storedFile.storageChunks) && storedFile.storageChunks.some((c) => Boolean(c?.googleDriveFileId));
+      const inferredProviderId = hasTeleDrive
+        ? "TELEDRIVE"
+        : storedFile.providerId ||
+          (storedFile.telecloudObjectKey
+            ? "TELECLOUD"
+            : hasDriveIds
+            ? "DRIVE"
+            : primaryTgId
+            ? "TELEGRAM_BOT"
+            : "PORTAL_KV");
+      const inferredStorageMode =
+        storedFile.storageMode ||
+        (inferredProviderId === "TELEDRIVE"
+          ? "teledrive"
+          : inferredProviderId === "TELECLOUD"
+          ? "telecloud"
+          : inferredProviderId === "DRIVE"
+          ? "drive_temp"
+          : inferredProviderId === "TELEGRAM_BOT"
+          ? "telegram_perm"
+          : "portal_kv");
+      const isPerm = Boolean(storedFile.retentionPolicy === "UNTIL_UPLOADER_DELETED" || hasTeleDrive || storedFile.telecloudObjectKey || inferredStorageMode === "telegram_perm" || inferredStorageMode === "both_redundant");
       const itemTitle = String(it.title || (batchTitle ? (items.length > 1 ? `${batchTitle} — ${storedFile.fileName}` : batchTitle) : storedFile.fileName)).trim();
       preparedRows.push({
         id,
@@ -8005,10 +8051,10 @@ async function handler(request, env, ctx) {
         fileSize: fSize,
         storageChunks: storedFile.storageChunks,
         uploadId: storedFile.uploadId,
-        driveId: storedFile.driveId || "TELEDRIVE",
-        storageMode: storedFile.storageMode || "teledrive",
-        providerId: storedFile.providerId || "TELEDRIVE",
-        providerEdition: storedFile.providerEdition || "senapati484",
+        driveId: storedFile.driveId || inferredProviderId,
+        storageMode: inferredStorageMode,
+        providerId: inferredProviderId,
+        providerEdition: storedFile.providerEdition ?? (hasTeleDrive ? "senapati484" : null),
         retentionPolicy: isPerm ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS",
         googleDriveFileIds: storedFile.storageChunks.map((c) => c.googleDriveFileId || null),
         telegramFileId: primaryTgId,
@@ -8056,7 +8102,7 @@ async function handler(request, env, ctx) {
       const partPh = preparedRows.map(() => "(?,?,?,?,?,?,?,?,?,?,?,?,?)").join(",");
       const partParams = [];
       for (const r of preparedRows) {
-        partParams.push("resource", String(r.id), Number(r.partIndex ?? 0), r.partLabel || r.title, r.fileName, Number(r.fileSize || 0), r.providerId || "TELEDRIVE", JSON.stringify({ teledriveFileId: r.teledriveFileId, remoteChannelId: r.remoteChannelId, remoteMsgId: r.remoteMsgId, previewMsgId: r.previewMsgId, sha256Hash: r.sha256Hash }), r.driveId || "TELEDRIVE", r.teledriveFileId || null, r.storageMode || "teledrive", sqlDateTime(r.createdAt), null);
+        partParams.push("resource", String(r.id), Number(r.partIndex ?? 0), r.partLabel || r.title, r.fileName, Number(r.fileSize || 0), r.providerId || "PORTAL_KV", JSON.stringify({ teledriveFileId: r.teledriveFileId, remoteChannelId: r.remoteChannelId, remoteMsgId: r.remoteMsgId, previewMsgId: r.previewMsgId, sha256Hash: r.sha256Hash }), r.driveId || r.providerId || "PORTAL_KV", r.teledriveFileId || null, r.storageMode || "portal_kv", sqlDateTime(r.createdAt), null);
       }
       await sql(env, "INSERT INTO senbet_material_parts (parent_kind,parent_id,part_index,part_label,part_filename,byte_length,provider_id,part_ref_json,drive_id,telegram_file_id,storage_mode,created_at,range_unit) VALUES " + partPh + " ON DUPLICATE KEY UPDATE part_ref_json=VALUES(part_ref_json), provider_id=VALUES(provider_id)", partParams).catch(() => {});
     } else {
@@ -8409,7 +8455,30 @@ async function handler(request, env, ctx) {
       const id = await nextId(env, "materials");
       const tgParts = Array.isArray(storedFile.telegramParts) ? storedFile.telegramParts : [];
       const primaryTgMat = storedFile.telegramFileId || tgParts.find((p) => p?.telegramFileId)?.telegramFileId || null;
-      const isPerm = Boolean(storedFile.retentionPolicy === "UNTIL_UPLOADER_DELETED" || storedFile.providerId === "TELEDRIVE" || storedFile.storageMode === "teledrive" || storedFile.teledriveFileId || storedFile.telecloudObjectKey);
+      const hasTeleDrive = storedFile.providerId === "TELEDRIVE" || storedFile.storageMode === "teledrive" || Boolean(storedFile.teledriveFileId);
+      const hasDriveIds = Array.isArray(storedFile.storageChunks) && storedFile.storageChunks.some((c) => Boolean(c?.googleDriveFileId));
+      const inferredProviderId = hasTeleDrive
+        ? "TELEDRIVE"
+        : storedFile.providerId ||
+          (storedFile.telecloudObjectKey
+            ? "TELECLOUD"
+            : hasDriveIds
+            ? "DRIVE"
+            : primaryTgMat
+            ? "TELEGRAM_BOT"
+            : "PORTAL_KV");
+      const inferredStorageMode =
+        storedFile.storageMode ||
+        (inferredProviderId === "TELEDRIVE"
+          ? "teledrive"
+          : inferredProviderId === "TELECLOUD"
+          ? "telecloud"
+          : inferredProviderId === "DRIVE"
+          ? "drive_temp"
+          : inferredProviderId === "TELEGRAM_BOT"
+          ? "telegram_perm"
+          : "portal_kv");
+      const isPerm = Boolean(storedFile.retentionPolicy === "UNTIL_UPLOADER_DELETED" || hasTeleDrive || storedFile.telecloudObjectKey || inferredStorageMode === "telegram_perm" || inferredStorageMode === "both_redundant");
       const itemTitle = String(it.title || (batchTitle ? (items.length > 1 ? `${batchTitle} — ${storedFile.fileName}` : batchTitle) : storedFile.fileName)).trim();
       preparedRows.push({
         id,
@@ -8422,10 +8491,10 @@ async function handler(request, env, ctx) {
         fileSize: fSize,
         storageChunks: storedFile.storageChunks,
         uploadId: storedFile.uploadId,
-        driveId: storedFile.driveId || "TELEDRIVE",
-        storageMode: storedFile.storageMode || "teledrive",
-        providerId: storedFile.providerId || "TELEDRIVE",
-        providerEdition: storedFile.providerEdition || "senapati484",
+        driveId: storedFile.driveId || inferredProviderId,
+        storageMode: inferredStorageMode,
+        providerId: inferredProviderId,
+        providerEdition: storedFile.providerEdition ?? (hasTeleDrive ? "senapati484" : null),
         retentionPolicy: isPerm ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS",
         googleDriveFileIds: storedFile.storageChunks.map((c) => c.googleDriveFileId || null),
         telegramFileId: primaryTgMat,
@@ -8471,7 +8540,7 @@ async function handler(request, env, ctx) {
       const partPh = preparedRows.map(() => "(?,?,?,?,?,?,?,?,?,?,?,?,?)").join(",");
       const partParams = [];
       for (const m of preparedRows) {
-        partParams.push("material", String(m.id), Number(m.partIndex ?? 0), m.partLabel || m.title, m.fileName, Number(m.fileSize || 0), m.providerId || "TELEDRIVE", JSON.stringify({ teledriveFileId: m.teledriveFileId, remoteChannelId: m.remoteChannelId, remoteMsgId: m.remoteMsgId, previewMsgId: m.previewMsgId, sha256Hash: m.sha256Hash }), m.driveId || "TELEDRIVE", m.teledriveFileId || null, m.storageMode || "teledrive", sqlDateTime(m.createdAt), null);
+        partParams.push("material", String(m.id), Number(m.partIndex ?? 0), m.partLabel || m.title, m.fileName, Number(m.fileSize || 0), m.providerId || "PORTAL_KV", JSON.stringify({ teledriveFileId: m.teledriveFileId, remoteChannelId: m.remoteChannelId, remoteMsgId: m.remoteMsgId, previewMsgId: m.previewMsgId, sha256Hash: m.sha256Hash }), m.driveId || m.providerId || "PORTAL_KV", m.teledriveFileId || null, m.storageMode || "portal_kv", sqlDateTime(m.createdAt), null);
       }
       await sql(env, "INSERT INTO senbet_material_parts (parent_kind,parent_id,part_index,part_label,part_filename,byte_length,provider_id,part_ref_json,drive_id,telegram_file_id,storage_mode,created_at,range_unit) VALUES " + partPh + " ON DUPLICATE KEY UPDATE part_ref_json=VALUES(part_ref_json), provider_id=VALUES(provider_id)", partParams).catch(() => {});
     } else {

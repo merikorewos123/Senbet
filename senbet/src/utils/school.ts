@@ -24,7 +24,7 @@ export const DEFAULT_DEPARTMENTS: DepartmentRecord[] = [
     id: 'education',
     label: 'ትምህርት ክፍል',
     description: 'የትምህርት ካሪኩለም፣ የመጽሐፍ ቅዱስና የቤተ ክርስቲያን ታሪክ ትምህርቶች አስተባባሪ',
-    allowsMedia: false,
+    allowsMedia: true,
   },
   {
     id: 'choir',
@@ -36,19 +36,19 @@ export const DEFAULT_DEPARTMENTS: DepartmentRecord[] = [
     id: 'property',
     label: 'ንብረት ክፍል',
     description: 'የሰንበት ትምህርት ቤቱ ንብረቶች፣ መጻሕፍትና ቁሳቁስ አስተዳደር',
-    allowsMedia: false,
+    allowsMedia: true,
   },
   {
     id: 'charity',
     label: 'በጎ አድራጎት ክፍል',
     description: 'የድጋፍ፣ የጉብኝት እና የበጎ አድራጎት አገልግሎት ማስተባበሪያ',
-    allowsMedia: false,
+    allowsMedia: true,
   },
   {
     id: 'member_admin',
     label: 'አባላት አስተዳደር ክፍል',
     description: 'የአባላት መረጃ፣ ስነ-ምግባርና ለሁሉም ክፍሎች መልእክት ማስተላለፊያ',
-    allowsMedia: false,
+    allowsMedia: true,
   },
 ];
 
@@ -71,7 +71,7 @@ export function doesDepartmentAllowMedia(dept: DepartmentId | null | undefined):
     if (found.permissions) return Boolean(found.permissions.allowAudio || found.permissions.allowVideo);
     return Boolean(found.allowsMedia);
   }
-  return dept === 'choir';
+  return true;
 }
 
 export const ROLE_LABELS: Record<UserRole, string> = {

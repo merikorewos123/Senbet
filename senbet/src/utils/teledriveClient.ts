@@ -4,13 +4,29 @@ import { StringSession } from 'telegram/sessions';
 import { ConnectionTCPObfuscated } from 'telegram/network/connection';
 import { returnBigInt, readBigIntFromBuffer, generateRandomBytes } from 'telegram/Helpers';
 import type { RemoteUploadRef, TeleDriveEdition } from '../types';
+import {
+  TELEDRIVE_TG_PART_BYTES,
+  TELEDRIVE_BIG_FILE_THRESHOLD,
+  MAX_PENDING_WRITE_BYTES,
+  GLOBAL_MTPROTO_WORKERS,
+  TELEDRIVE_CATALOG_MARKER,
+  TELEDRIVE_CHANNEL_TITLE,
+  type BrowserTeleDriveState,
+  type StoredVaultPayload,
+  type UploadCheckpoint,
+} from './teledriveConstants';
 
-export const TELEDRIVE_TG_PART_BYTES = 524_288; // 512 KiB
-export const TELEDRIVE_BIG_FILE_THRESHOLD = 10 * 1024 * 1024; // 10 MiB
-export const MAX_PENDING_WRITE_BYTES = 4_194_304; // 4 MB WebSocket write queue ceiling
-export const GLOBAL_MTPROTO_WORKERS = 3;
-export const TELEDRIVE_CATALOG_MARKER = '#SENBET_TELEDRIVE_CATALOG_V3';
-export const TELEDRIVE_CHANNEL_TITLE = 'Senbet TeleDrive Vault';
+export {
+  TELEDRIVE_TG_PART_BYTES,
+  TELEDRIVE_BIG_FILE_THRESHOLD,
+  MAX_PENDING_WRITE_BYTES,
+  GLOBAL_MTPROTO_WORKERS,
+  TELEDRIVE_CATALOG_MARKER,
+  TELEDRIVE_CHANNEL_TITLE,
+  type BrowserTeleDriveState,
+  type StoredVaultPayload,
+  type UploadCheckpoint,
+};
 
 const WEB_DC_HOSTS: Record<number, string> = {
   1: 'pluto.web.telegram.org',
@@ -25,40 +41,6 @@ const IDB_VERSION = 1;
 const STORE_SESSIONS = 'sessions';
 const STORE_CHECKPOINTS = 'checkpoints';
 const VAULT_SECRET_LS_KEY = 'senbet_td_vault_salt_v1';
-
-export interface BrowserTeleDriveState {
-  connected: boolean;
-  apiId?: string;
-  phoneNumber?: string;
-  channelId?: string | null;
-  dcId?: number | null;
-  accountName?: string | null;
-  accountUsername?: string | null;
-  isPremium?: boolean;
-  savedAt?: number;
-}
-
-export interface StoredVaultPayload {
-  apiId: number;
-  apiHash: string;
-  phoneNumber: string;
-  sessionString: string;
-  channelId: string;
-  dcId: number;
-  accountName: string | null;
-  accountUsername: string | null;
-  isPremium: boolean;
-  savedAt: number;
-}
-
-export interface UploadCheckpoint {
-  fingerprint: string;
-  tgFileId: string;
-  totalParts: number;
-  completedParts: number[];
-  isBig: boolean;
-  updatedAt: number;
-}
 
 // ---------------- Bounded 4 MB Async FIFO WebSocket Transport ----------------
 class BoundedPromisedWebSocket {

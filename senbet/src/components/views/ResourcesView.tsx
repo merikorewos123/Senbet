@@ -25,8 +25,12 @@ import {
   ROLE_LABELS,
 } from '../../utils/school';
 import type { DepartmentMaterial, EducationalResource, ResourceType, UserRecord } from '../../types';
-import { MediaPreviewModal } from '../MediaPreviewModal';
-import { UploadStudio } from '../UploadStudio';
+const MediaPreviewModal = React.lazy(() =>
+  import('../MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal }))
+);
+const UploadStudio = React.lazy(() =>
+  import('../UploadStudio').then((m) => ({ default: m.UploadStudio }))
+);
 import { fuzzySearch } from '../../utils/fuzzySearch';
 
 interface ResourcesViewProps {
@@ -197,12 +201,20 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
       </div>
 
       {showUpload && canUpload && (
-        <UploadStudio
-          mode="resources"
-          currentUser={currentUser}
-          onBatchCommitted={handleBatchCommitted}
-          onClose={() => setShowUpload(false)}
-        />
+        <React.Suspense
+          fallback={
+            <div className="glass-card rounded-2xl p-6 text-center text-xs text-white/75">
+              መጫኛ ስቱዲዮ በመክፈት ላይ...
+            </div>
+          }
+        >
+          <UploadStudio
+            mode="resources"
+            currentUser={currentUser}
+            onBatchCommitted={handleBatchCommitted}
+            onClose={() => setShowUpload(false)}
+          />
+        </React.Suspense>
       )}
 
       {/* Filter Toolbar */}
@@ -472,79 +484,81 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
         const flatIdx = filteredGroups.findIndex((g) => g.parts.some((p) => p.id === currentItem.id));
 
         return (
-          <MediaPreviewModal
-            isOpen={true}
-            onClose={() => setPreviewState(null)}
-            title={
-              currentItem.partLabel ? `${currentItem.title} — ${currentItem.partLabel}` : currentItem.title
-            }
-            description={currentItem.description}
-            fileType={currentItem.resourceType}
-            fileUrl={currentItem.fileUrl}
-            fileName={currentItem.partFilename || currentItem.fileName}
-            fileSize={currentItem.fileSize ?? null}
-            entityKind="resource"
-            entityId={currentItem.id}
-            telegramParts={currentItem.telegramParts}
-            sha256Hash={currentItem.sha256Hash ?? null}
-            remoteChannelId={currentItem.remoteChannelId ?? null}
-            remoteMsgId={currentItem.remoteMsgId ?? null}
-            previewMsgId={currentItem.previewMsgId ?? null}
-            previewCompanionUrl={currentItem.previewCompanionUrl ?? null}
-            canDelete={modalCanDelete}
-            onDelete={
-              modalCanDelete
-                ? async () => {
-                    await apiFetch(`/api/resources/${currentItem.id}`, { method: 'DELETE' });
-                    setResources((prev) => prev.filter((r) => r && r.id !== currentItem.id));
-                    setPreviewState(null);
-                  }
-                : undefined
-            }
-            parts={previewState.parts?.map((p) => ({
-              id: p.id,
-              label: p.partLabel || p.partFilename || p.fileName,
-              fileName: p.partFilename || p.fileName,
-              fileUrl: p.fileUrl,
-            }))}
-            onSelectPart={(partId) => {
-              const next = previewState.parts?.find((p) => p.id === partId);
-              if (next) setPreviewState({ item: next, parts: previewState.parts });
-            }}
-            onPrevItem={
-              partsList.length > 1 && activePartIdx > 0
-                ? () => setPreviewState({ item: partsList[activePartIdx - 1], parts: partsList })
-                : flatIdx > 0
-                  ? () => {
-                      const prevGroup = filteredGroups[flatIdx - 1];
-                      setPreviewState({
-                        item: prevGroup.primary,
-                        parts: prevGroup.isMultiPart ? prevGroup.parts : undefined,
-                      });
+          <React.Suspense fallback={null}>
+            <MediaPreviewModal
+              isOpen={true}
+              onClose={() => setPreviewState(null)}
+              title={
+                currentItem.partLabel ? `${currentItem.title} — ${currentItem.partLabel}` : currentItem.title
+              }
+              description={currentItem.description}
+              fileType={currentItem.resourceType}
+              fileUrl={currentItem.fileUrl}
+              fileName={currentItem.partFilename || currentItem.fileName}
+              fileSize={currentItem.fileSize ?? null}
+              entityKind="resource"
+              entityId={currentItem.id}
+              telegramParts={currentItem.telegramParts}
+              sha256Hash={currentItem.sha256Hash ?? null}
+              remoteChannelId={currentItem.remoteChannelId ?? null}
+              remoteMsgId={currentItem.remoteMsgId ?? null}
+              previewMsgId={currentItem.previewMsgId ?? null}
+              previewCompanionUrl={currentItem.previewCompanionUrl ?? null}
+              canDelete={modalCanDelete}
+              onDelete={
+                modalCanDelete
+                  ? async () => {
+                      await apiFetch(`/api/resources/${currentItem.id}`, { method: 'DELETE' });
+                      setResources((prev) => prev.filter((r) => r && r.id !== currentItem.id));
+                      setPreviewState(null);
                     }
                   : undefined
-            }
-            onNextItem={
-              partsList.length > 1 && activePartIdx >= 0 && activePartIdx < partsList.length - 1
-                ? () => setPreviewState({ item: partsList[activePartIdx + 1], parts: partsList })
-                : flatIdx >= 0 && flatIdx < filteredGroups.length - 1
-                  ? () => {
-                      const nextGroup = filteredGroups[flatIdx + 1];
-                      setPreviewState({
-                        item: nextGroup.primary,
-                        parts: nextGroup.isMultiPart ? nextGroup.parts : undefined,
-                      });
-                    }
-                  : undefined
-            }
-            itemIndexLabel={
-              partsList.length > 1 && activePartIdx >= 0
-                ? `Part ${activePartIdx + 1} / ${partsList.length}`
-                : flatIdx >= 0
-                  ? `${flatIdx + 1} / ${filteredGroups.length}`
-                  : undefined
-            }
-          />
+              }
+              parts={previewState.parts?.map((p) => ({
+                id: p.id,
+                label: p.partLabel || p.partFilename || p.fileName,
+                fileName: p.partFilename || p.fileName,
+                fileUrl: p.fileUrl,
+              }))}
+              onSelectPart={(partId) => {
+                const next = previewState.parts?.find((p) => p.id === partId);
+                if (next) setPreviewState({ item: next, parts: previewState.parts });
+              }}
+              onPrevItem={
+                partsList.length > 1 && activePartIdx > 0
+                  ? () => setPreviewState({ item: partsList[activePartIdx - 1], parts: partsList })
+                  : flatIdx > 0
+                    ? () => {
+                        const prevGroup = filteredGroups[flatIdx - 1];
+                        setPreviewState({
+                          item: prevGroup.primary,
+                          parts: prevGroup.isMultiPart ? prevGroup.parts : undefined,
+                        });
+                      }
+                    : undefined
+              }
+              onNextItem={
+                partsList.length > 1 && activePartIdx >= 0 && activePartIdx < partsList.length - 1
+                  ? () => setPreviewState({ item: partsList[activePartIdx + 1], parts: partsList })
+                  : flatIdx >= 0 && flatIdx < filteredGroups.length - 1
+                    ? () => {
+                        const nextGroup = filteredGroups[flatIdx + 1];
+                        setPreviewState({
+                          item: nextGroup.primary,
+                          parts: nextGroup.isMultiPart ? nextGroup.parts : undefined,
+                        });
+                      }
+                    : undefined
+              }
+              itemIndexLabel={
+                partsList.length > 1 && activePartIdx >= 0
+                  ? `Part ${activePartIdx + 1} / ${partsList.length}`
+                  : flatIdx >= 0
+                    ? `${flatIdx + 1} / ${filteredGroups.length}`
+                    : undefined
+              }
+            />
+          </React.Suspense>
         );
       })()}
     </div>

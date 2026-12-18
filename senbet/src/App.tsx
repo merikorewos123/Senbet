@@ -3,15 +3,22 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { apiFetch, getStoredToken, setStoredToken } from './utils/api';
 import { getBrowserConnectionInfo } from './utils/connectionHistory';
 import { isSaveDataMode } from './utils/network';
 import { isStudentRegistrationUrl } from './utils/school';
 import type { SystemSettings, UserRecord } from './types';
-import { PublicPortal } from './components/PublicPortal';
-import { WorkspaceLayout } from './components/WorkspaceLayout';
-import { LoginWelcomeOverlay } from './components/LoginWelcomeOverlay';
+
+const PublicPortal = React.lazy(() =>
+  import('./components/PublicPortal').then((m) => ({ default: m.PublicPortal }))
+);
+const WorkspaceLayout = React.lazy(() =>
+  import('./components/WorkspaceLayout').then((m) => ({ default: m.WorkspaceLayout }))
+);
+const LoginWelcomeOverlay = React.lazy(() =>
+  import('./components/LoginWelcomeOverlay').then((m) => ({ default: m.LoginWelcomeOverlay }))
+);
 
 const DEFAULT_SETTINGS: SystemSettings = {
   ethiopian_calendar: true,
@@ -108,56 +115,60 @@ export default function App() {
     setUser(null);
   }
 
-  if (checkingAuth) {
-    return (
-      <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 to-slate-950 p-6">
-        {!saveData && (
-          <img
-            src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
-            alt=""
-            aria-hidden="true"
-            loading="eager"
-            decoding="async"
-            className="pointer-events-none fixed inset-0 h-full w-full object-cover object-[center_28%]"
-          />
-        )}
-        <div className="glass-card relative z-10 rounded-2xl px-6 py-4 text-sm font-semibold text-white">
-          የሰንበት ትምህርት ቤት መድረክ በመከፈት ላይ ነው...
-        </div>
+  const routeFallback = (
+    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-gradient-to-b from-slate-900 to-slate-950 p-6">
+      {!saveData && (
+        <img
+          src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
+          alt=""
+          aria-hidden="true"
+          loading="eager"
+          decoding="async"
+          className="pointer-events-none fixed inset-0 h-full w-full object-cover object-[center_28%]"
+        />
+      )}
+      <div className="glass-card relative z-10 rounded-2xl px-6 py-4 text-sm font-semibold text-white">
+        የሰንበት ትምህርት ቤት መድረክ በመከፈት ላይ ነው...
       </div>
-    );
+    </div>
+  );
+
+  if (checkingAuth) {
+    return routeFallback;
   }
 
   if (!user || forcePublicRegister) {
     return (
-      <PublicPortal
-        lastConnectionAt={connectionInfo.previousConnectionAt}
-        loggedInUser={user}
-        onExitRegistration={
-          user
-            ? () => {
-                setForcePublicRegister(false);
-                if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
-                  window.history.replaceState(null, '', '/');
+      <Suspense fallback={routeFallback}>
+        <PublicPortal
+          lastConnectionAt={connectionInfo.previousConnectionAt}
+          loggedInUser={user}
+          onExitRegistration={
+            user
+              ? () => {
+                  setForcePublicRegister(false);
+                  if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
+                    window.history.replaceState(null, '', '/');
+                  }
                 }
-              }
-            : undefined
-        }
-        onAuthenticated={(u, settings, options) => {
-          setForcePublicRegister(false);
-          if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
-            window.history.replaceState(null, '', '/');
+              : undefined
           }
-          setShowWelcomeOverlay(Boolean(options?.isFreshLogin));
-          setUser(u);
-          if (settings) setSystemSettings(settings);
-        }}
-      />
+          onAuthenticated={(u, settings, options) => {
+            setForcePublicRegister(false);
+            if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
+              window.history.replaceState(null, '', '/');
+            }
+            setShowWelcomeOverlay(Boolean(options?.isFreshLogin));
+            setUser(u);
+            if (settings) setSystemSettings(settings);
+          }}
+        />
+      </Suspense>
     );
   }
 
   return (
-    <>
+    <Suspense fallback={routeFallback}>
       <WorkspaceLayout
         currentUser={user}
         systemSettings={systemSettings}
@@ -167,11 +178,13 @@ export default function App() {
         onLogout={handleLogout}
       />
       {showWelcomeOverlay && (
-        <LoginWelcomeOverlay
-          user={user}
-          onComplete={() => setShowWelcomeOverlay(false)}
-        />
+        <Suspense fallback={null}>
+          <LoginWelcomeOverlay
+            user={user}
+            onComplete={() => setShowWelcomeOverlay(false)}
+          />
+        </Suspense>
       )}
-    </>
+    </Suspense>
   );
 }

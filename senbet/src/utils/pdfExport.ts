@@ -1,5 +1,4 @@
-import { jsPDF } from 'jspdf';
-import html2canvas from 'html2canvas-pro';
+import type { jsPDF } from 'jspdf';
 import type { AttendanceRecord, ExamResult } from '../types';
 import {
   ATTENDANCE_LABELS,
@@ -49,6 +48,10 @@ export interface PdfTableExportOptions {
 
 export async function exportTableToPdf(options: PdfTableExportOptions): Promise<void> {
   await document.fonts.ready;
+  const [{ jsPDF }, { default: html2canvas }] = await Promise.all([
+    import('jspdf'),
+    import('html2canvas-pro'),
+  ]);
 
   const isLandscape = Boolean(options.landscape || options.headers.length >= 7);
   const pagePxWidth = isLandscape ? 1122 : 794;

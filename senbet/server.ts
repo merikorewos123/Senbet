@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
@@ -54,13 +55,13 @@ const FILE_TTL_MS = 21 * 24 * 60 * 60 * 1000;
 const SHARD_SOFT_CAP_BYTES = Math.floor(4.5 * 1024 * 1024 * 1024);
 
 const DOC_LIMIT_BYTES = 250 * 1024 * 1024; // 250 MiB (PDF & Office docs)
-const MEDIA_LIMIT_BYTES = 500 * 1024 * 1024; // 500 MiB (Audio & Video)
+const MEDIA_LIMIT_BYTES = 2000 * 1024 * 1024; // 2,000 MiB (2 GB Audio & Video)
 const BATCH_MAX_BYTES = 2000 * 1024 * 1024; // 2,000 MiB cumulative batch limit
 const BLOCKED_EXT = new Set(['html', 'htm', 'xhtml', 'js', 'mjs', 'cjs', 'exe', 'bat', 'cmd', 'msi', 'ps1', 'vbs', 'com', 'scr', 'pif']);
 const FILE_LIMITS = { pdf: DOC_LIMIT_BYTES, doc: DOC_LIMIT_BYTES, audio: MEDIA_LIMIT_BYTES, video: MEDIA_LIMIT_BYTES } as const;
 const DOC_EXT = new Set(['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'tsv', 'md', 'markdown', 'log', 'json', 'xml', 'yml', 'yaml', 'rtf', 'odt', 'ods', 'odp', 'epub', 'zip', 'rar', '7z', 'tar', 'gz', 'apk', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'tiff', 'tif', 'avif', 'heic']);
 const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'aac', 'flac', 'opus', 'weba', 'wma', 'amr', 'mid', 'midi', 'mka']);
-const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', '3gp', 'flv', 'wmv', 'ogv', 'mpeg', 'mpg', 'ts']);
+const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', '3gp', '3g2', 'flv', 'f4v', 'wmv', 'ogv', 'mpeg', 'mpg', 'ts', 'mts', 'm2ts', 'vob', 'rmvb', 'asf', 'mxf', 'divx']);
 
 function division(grade: number): 'wetani' | 'maekelawi' | 'wetat' {
   return grade >= 1 && grade <= 4 ? 'wetani' : grade <= 6 ? 'maekelawi' : 'wetat';
@@ -118,7 +119,16 @@ function mimeFor(name: string): string {
     mkv: 'video/x-matroska',
     m4v: 'video/mp4',
     '3gp': 'video/3gpp',
+    '3g2': 'video/3gpp2',
+    flv: 'video/x-flv',
+    f4v: 'video/mp4',
+    wmv: 'video/x-ms-wmv',
     ogv: 'video/ogg',
+    mpeg: 'video/mpeg',
+    mpg: 'video/mpeg',
+    ts: 'video/mp2t',
+    mts: 'video/mp2t',
+    m2ts: 'video/mp2t',
     png: 'image/png',
     jpg: 'image/jpeg',
     jpeg: 'image/jpeg',
@@ -193,7 +203,7 @@ function validateUpload(
     return {
       error:
         kind === 'audio' || kind === 'video'
-          ? 'የኦዲዮ እና የቪዲዮ ፋይሎች (Audio/Video) ነጠላ ከፍተኛ ገደብ 500 MB ነው።'
+          ? 'የኦዲዮ እና የቪዲዮ ፋይሎች (Audio/Video) ነጠላ ከፍተኛ ገደብ 2 GB (2,000 MB) ነው።'
           : 'የPDF እና የOffice ሰነዶች ነጠላ ከፍተኛ ገደብ 250 MB ነው።',
       status: 413,
     };
@@ -1834,6 +1844,7 @@ interface UploadStage {
   mimeType: string;
   fileSize: number;
   totalChunks: number;
+  chunkSizeBytes?: number;
   chunks: Map<number, Buffer | null>;
   googleDriveFileIds: Map<number, string | null>;
   expectedDriveChunks?: number;
@@ -1865,6 +1876,7 @@ interface UploadStage {
   telegramParts?: TelegramPartRecord[];
   telegramPartBuffers?: Map<number, Buffer>;
   tempFilePath?: string | null;
+  tempFileReadyPromise?: Promise<void>;
   uploadedTempChunks?: Set<number>;
   storageKey?: string;
   finalized: boolean;
@@ -1912,15 +1924,14 @@ function defaultSystemSettings() {
 }
 
 function defaultDeptPermission(deptId: string) {
-  const isChoir = deptId === 'choir';
   return {
     deptId,
     allowPdf: true,
     allowExcel: true,
     allowDoc: true,
     allowPpt: true,
-    allowVideo: isChoir,
-    allowAudio: isChoir,
+    allowVideo: true,
+    allowAudio: true,
     allowTelegram: true,
     allowGdriveTemp: true,
     updatedAt: now(),
@@ -2089,11 +2100,11 @@ async function seedDatabase() {
   if (store.users.size > 0) return;
 
   const initialDepts: Array<[string, string, string, boolean]> = [
-    ['education', 'ትምህርት ክፍል', 'የትምህርት ካሪኩለም፣ የመጽሐፍ ቅዱስና የቤተ ክርስቲያን ታሪክ ትምህርቶች አስተባባሪ', false],
+    ['education', 'ትምህርት ክፍል', 'የትምህርት ካሪኩለም፣ የመጽሐፍ ቅዱስና የቤተ ክርስቲያን ታሪክ ትምህርቶች አስተባባሪ', true],
     ['choir', 'መዝሙር ክፍል', 'የመዝሙር ልምምድ፣ የበገናና የከበሮ አገልግሎት (PDF፣ ኦዲዮ እና ቪዲዮ ግብአቶች)', true],
-    ['property', 'ንብረት ክፍል', 'የሰንበት ትምህርት ቤቱ ንብረቶች፣ መጻሕፍትና ቁሳቁስ አስተዳደር', false],
-    ['charity', 'በጎ አድራጎት ክፍል', 'የድጋፍ፣ የጉብኝት እና የበጎ አድራጎት አገልግሎት ማስተባበሪያ', false],
-    ['member_admin', 'አባላት አስተዳደር ክፍል', 'የአባላት መረጃ፣ ስነ-ምግባርና ለሁሉም ክፍሎች መልእክት ማስተላለፊያ', false],
+    ['property', 'ንብረት ክፍል', 'የሰንበት ትምህርት ቤቱ ንብረቶች፣ መጻሕፍትና ቁሳቁስ አስተዳደር', true],
+    ['charity', 'በጎ አድራጎት ክፍል', 'የድጋፍ፣ የጉብኝት እና የበጎ አድራጎት አገልግሎት ማስተባበሪያ', true],
+    ['member_admin', 'አባላት አስተዳደር ክፍል', 'የአባላት መረጃ፣ ስነ-ምግባርና ለሁሉም ክፍሎች መልእክት ማስተላለፊያ', true],
   ];
 
   for (const [id, label, description, allowsMedia] of initialDepts) {
@@ -2823,6 +2834,7 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
       uploadId,
       fileName: existing.fileName,
       mimeType: existing.mimeType,
+      fileSize: existing.fileSize,
       googleDriveFileIds: existing.googleDriveFileIds,
       expectedDriveChunks: existing.expectedDriveChunks,
       telegramFileIds: existing.telegramFileIds,
@@ -2839,6 +2851,7 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
       retentionPolicy: existing.retentionPolicy ?? 'TEMP_21_DAYS',
       remoteChannelId: existing.remoteChannelId ?? null,
       remoteMsgId: existing.remoteMsgId ?? null,
+      previewMsgId: existing.previewMsgId ?? null,
       sha256Hash: existing.sha256Hash ?? null,
       backupStatus: existing.backupStatus,
       telegramParts: existing.telegramParts,
@@ -2951,6 +2964,113 @@ function finalizeToStoredFile(uploadId: string, actorId: number) {
 
 // ---------- Express App ----------
 const app = express();
+app.use((req, res, next) => {
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || req.headers.range) {
+    next();
+    return;
+  }
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (!/\bgzip\b/i.test(acceptEnc)) {
+    next();
+    return;
+  }
+  if (req.path.startsWith('/api/files/') || req.path.startsWith('/api/stream/')) {
+    next();
+    return;
+  }
+
+  const origWrite = res.write.bind(res) as any;
+  const origEnd = res.end.bind(res) as any;
+  let gzip: zlib.Gzip | null = null;
+  let passthrough = false;
+  let decided = false;
+
+  const shouldCompress = () => {
+    const sc = res.statusCode;
+    if (sc === 204 || sc === 206 || sc === 304) return false;
+    if (res.getHeader('Content-Encoding') || res.getHeader('Content-Range')) return false;
+    const len = Number(res.getHeader('Content-Length') || 0);
+    if (len > 0 && len < 1024) return false;
+    const ct = String(res.getHeader('Content-Type') || '').toLowerCase();
+    return (
+      ct.startsWith('text/') ||
+      ct.includes('javascript') ||
+      ct.includes('application/json') ||
+      ct.includes('application/xml') ||
+      ct.includes('image/svg+xml')
+    );
+  };
+
+  const initDecision = (firstLen?: number) => {
+    if (decided) return;
+    decided = true;
+    if ((firstLen != null && firstLen < 1024 && !res.headersSent) || !shouldCompress()) {
+      passthrough = true;
+      return;
+    }
+    res.removeHeader('Content-Length');
+    res.setHeader('Content-Encoding', 'gzip');
+    const existingVary = String(res.getHeader('Vary') || '');
+    if (!/\baccept-encoding\b/i.test(existingVary)) {
+      res.setHeader('Vary', existingVary ? `${existingVary}, Accept-Encoding` : 'Accept-Encoding');
+    }
+    gzip = zlib.createGzip({ level: zlib.constants.Z_BEST_SPEED });
+    gzip.on('data', (chunk: Buffer) => {
+      origWrite(chunk);
+    });
+    gzip.on('end', () => {
+      origEnd();
+    });
+    gzip.on('error', () => {
+      if (!res.writableEnded) origEnd();
+    });
+  };
+
+  (res as any).write = (chunk: any, encoding?: any, cb?: any) => {
+    const enc = typeof encoding === 'string' ? (encoding as BufferEncoding) : undefined;
+    const callback = typeof encoding === 'function' ? encoding : cb;
+    initDecision();
+    if (passthrough || !gzip) {
+      return enc ? origWrite(chunk, enc, callback) : origWrite(chunk, callback);
+    }
+    return enc ? gzip.write(chunk, enc, callback) : gzip.write(chunk, callback);
+  };
+
+  (res as any).end = (chunk?: any, encoding?: any, cb?: any) => {
+    const enc = typeof encoding === 'string' ? (encoding as BufferEncoding) : undefined;
+    const callback = typeof encoding === 'function' ? encoding : cb;
+    const byteLen =
+      chunk == null
+        ? 0
+        : Buffer.isBuffer(chunk)
+          ? chunk.length
+          : typeof chunk === 'string'
+            ? Buffer.byteLength(chunk, enc || 'utf8')
+            : undefined;
+    if (!decided) {
+      initDecision(byteLen);
+    }
+    if (passthrough || !gzip) {
+      return chunk !== undefined
+        ? enc
+          ? origEnd(chunk, enc, callback)
+          : origEnd(chunk, callback)
+        : origEnd(callback);
+    }
+    if (typeof callback === 'function') {
+      res.once('finish', callback);
+    }
+    if (chunk !== undefined) {
+      if (enc) gzip.end(chunk, enc);
+      else gzip.end(chunk);
+    } else {
+      gzip.end();
+    }
+    return res;
+  };
+
+  next();
+});
 app.use(express.json({ limit: '25mb' }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
@@ -5895,9 +6015,6 @@ res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src '
         return;
       }
     }
-  } else if (hasDrive && kind !== 'finance') {
-    res.status(502).json({ error: 'ይህ ፋይል በGoogle Drive ላይ አልተገኘም።' });
-    return;
   } else if (storedFile?.tempFilePath && fs.existsSync(storedFile.tempFilePath)) {
     const stat = fs.statSync(storedFile.tempFilePath);
     const total = stat.size;
@@ -5940,6 +6057,9 @@ res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src '
       return;
     }
     buf = storedFile.buffer;
+  } else if (hasDrive && kind !== 'finance') {
+    res.status(502).json({ error: 'ይህ ፋይል በGoogle Drive ላይ አልተገኘም።' });
+    return;
   }
 
   if (!buf) {
@@ -7365,6 +7485,7 @@ app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file')
   const chunkIndex = Number(body.chunkIndex);
   const totalChunks = Number(body.totalChunks);
   const fileSize = Number(body.fileSize);
+  const requestedChunkSize = body.chunkSize != null && body.chunkSize !== '' ? Number(body.chunkSize) : UPLOAD_CHUNK_SIZE;
   const originalName = preserveFileName(body.originalName || body.originalFileName || file?.originalname);
   const mimeType = String(body.mimeType || file?.mimetype || mimeFor(originalName)).trim();
 
@@ -7380,19 +7501,23 @@ app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file')
     !Number.isInteger(chunkIndex) ||
     !Number.isInteger(totalChunks) ||
     !Number.isSafeInteger(fileSize) ||
+    !Number.isInteger(requestedChunkSize) ||
+    requestedChunkSize < 65_536 ||
+    requestedChunkSize > UPLOAD_CHUNK_SIZE ||
     fileSize <= 0 ||
-    totalChunks !== Math.ceil(fileSize / UPLOAD_CHUNK_SIZE) ||
+    totalChunks !== Math.ceil(fileSize / requestedChunkSize) ||
     chunkIndex < 0 ||
     chunkIndex >= totalChunks
   ) {
     res.status(400).json({ error: 'የፋይል ክፍሉ መረጃ ትክክል አይደለም።' });
     return;
   }
-  if (file.buffer.length > UPLOAD_CHUNK_SIZE) {
-    res.status(413).json({ error: 'Each upload chunk must be 18 MiB or smaller.' });
+  const effectiveChunkSize = requestedChunkSize;
+  if (file.buffer.length > effectiveChunkSize) {
+    res.status(413).json({ error: 'Upload chunk exceeds negotiated chunk size limit.' });
     return;
   }
-  const expectedChunkSize = Math.min(UPLOAD_CHUNK_SIZE, fileSize - chunkIndex * UPLOAD_CHUNK_SIZE);
+  const expectedChunkSize = Math.min(effectiveChunkSize, fileSize - chunkIndex * effectiveChunkSize);
   if (file.buffer.length !== expectedChunkSize) {
     res.status(400).json({ error: 'የፋይል ክፍሉ መጠን ከተጠበቀው ጋር አይዛመድም።' });
     return;
@@ -7406,11 +7531,18 @@ app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file')
   }
 
   let stage = store.uploads.get(uploadId);
-  if (stage && (stage.userId !== req.actor.id || stage.fileSize !== fileSize || stage.totalChunks !== totalChunks || stage.originalName !== originalName)) {
+  if (
+    stage &&
+    (stage.userId !== req.actor.id ||
+      stage.fileSize !== fileSize ||
+      stage.totalChunks !== totalChunks ||
+      (stage.chunkSizeBytes || UPLOAD_CHUNK_SIZE) !== effectiveChunkSize ||
+      stage.originalName !== originalName)
+  ) {
     res.status(409).json({ error: 'ይህ የመጫኛ መለያ ከዚህ ፋይል ጋር አይዛመድም።' });
     return;
   }
-  const useTempDisk = !getValidatedDriveScriptUrl() && fileSize > 32 * 1024 * 1024;
+  const useTempDisk = !getValidatedDriveScriptUrl() && fileSize > 16 * 1024 * 1024;
   if (!stage) {
     const tempFilePath = useTempDisk ? path.join(os.tmpdir(), `senbet-upload-${uploadId}.bin`) : null;
     stage = {
@@ -7420,10 +7552,12 @@ app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file')
       mimeType,
       fileSize,
       totalChunks,
+      chunkSizeBytes: effectiveChunkSize,
       chunks: new Map(),
       googleDriveFileIds: new Map(),
       telegramFileIds: new Map(),
       tempFilePath,
+      tempFileReadyPromise: tempFilePath ? fs.promises.writeFile(tempFilePath, Buffer.alloc(0)) : undefined,
       uploadedTempChunks: tempFilePath ? new Set<number>() : undefined,
       finalized: false,
       createdAt: Date.now(),
@@ -7431,9 +7565,15 @@ app.post('/api/files/upload-chunk', requireAuth, uploadMiddleware.single('file')
     store.uploads.set(uploadId, stage);
   }
   if (stage.tempFilePath) {
-    const handle = await fs.promises.open(stage.tempFilePath, fs.existsSync(stage.tempFilePath) ? 'r+' : 'w+');
+    if (stage.tempFileReadyPromise) {
+      await stage.tempFileReadyPromise;
+    } else if (!fs.existsSync(stage.tempFilePath)) {
+      stage.tempFileReadyPromise = fs.promises.writeFile(stage.tempFilePath, Buffer.alloc(0));
+      await stage.tempFileReadyPromise;
+    }
+    const handle = await fs.promises.open(stage.tempFilePath, 'r+');
     try {
-      await handle.write(file.buffer, 0, file.buffer.length, chunkIndex * UPLOAD_CHUNK_SIZE);
+      await handle.write(file.buffer, 0, file.buffer.length, chunkIndex * effectiveChunkSize);
     } finally {
       await handle.close();
     }
@@ -7722,7 +7862,7 @@ app.post('/api/departments', requireAuth, (req: AuthedRequest, res) => {
     id: `dept_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 4)}`,
     label,
     description: String(req.body?.description || '').trim(),
-    allowsMedia: Boolean(req.body?.allowsMedia),
+    allowsMedia: req.body?.allowsMedia !== undefined ? Boolean(req.body.allowsMedia) : true,
     createdAt: now(),
   };
   store.departments.set(d.id, d);
@@ -8445,12 +8585,37 @@ app.post('/api/resources/batch', requireAuth, (req: AuthedRequest, res) => {
       return;
     }
     const rType = resourceType(stored.fileName, stored.mimeType || mimeFor(stored.fileName), it.resourceType || it.fileType);
-    const isPerm =
-      stored.retentionPolicy === 'UNTIL_UPLOADER_DELETED' ||
+    const hasTeleDrive =
       stored.providerId === 'TELEDRIVE' ||
       stored.storageMode === 'teledrive' ||
-      Boolean(stored.teledriveFileId) ||
-      Boolean(stored.telecloudObjectKey);
+      Boolean(stored.teledriveFileId);
+    const inferredProviderId = hasTeleDrive
+      ? 'TELEDRIVE'
+      : stored.providerId ||
+        (stored.telecloudObjectKey
+          ? 'TELECLOUD'
+          : Array.isArray(stored.googleDriveFileIds) && stored.googleDriveFileIds.length > 0
+          ? 'DRIVE'
+          : Array.isArray(stored.telegramFileIds) && stored.telegramFileIds.length > 0
+          ? 'TELEGRAM_BOT'
+          : 'PORTAL');
+    const inferredStorageMode =
+      stored.storageMode ||
+      (inferredProviderId === 'TELEDRIVE'
+        ? 'teledrive'
+        : inferredProviderId === 'TELECLOUD'
+        ? 'telecloud'
+        : inferredProviderId === 'DRIVE'
+        ? 'drive_temp'
+        : inferredProviderId === 'TELEGRAM_BOT'
+        ? 'telegram_perm'
+        : 'portal');
+    const isPerm =
+      stored.retentionPolicy === 'UNTIL_UPLOADER_DELETED' ||
+      hasTeleDrive ||
+      Boolean(stored.telecloudObjectKey) ||
+      inferredStorageMode === 'telegram_perm' ||
+      inferredStorageMode === 'both_redundant';
     const id = nextId('resources');
     const itemTitle = String(it.title || (batchTitle ? (items.length > 1 ? `${batchTitle} — ${stored.fileName}` : batchTitle) : stored.fileName)).trim();
     const r = {
@@ -8473,9 +8638,9 @@ app.post('/api/resources/batch', requireAuth, (req: AuthedRequest, res) => {
       telecloudEtag: stored.telecloudEtag ?? null,
       telecloudSizeBytes: stored.telecloudSizeBytes ?? null,
       teledriveFileId: stored.teledriveFileId ?? null,
-      providerId: stored.providerId || 'TELEDRIVE',
-      providerEdition: stored.providerEdition || 'senapati484',
-      storageMode: stored.storageMode || 'teledrive',
+      providerId: inferredProviderId,
+      providerEdition: stored.providerEdition ?? (hasTeleDrive ? 'senapati484' : null),
+      storageMode: inferredStorageMode,
       retentionPolicy: isPerm ? 'UNTIL_UPLOADER_DELETED' : 'TEMP_21_DAYS',
       remoteChannelId: stored.remoteChannelId ?? null,
       remoteMsgId: stored.remoteMsgId ?? null,
@@ -8529,7 +8694,11 @@ app.delete('/api/resources/:id', requireAuth, (req: AuthedRequest, res) => {
   }
   if (Array.isArray(r.googleDriveFileIds)) void trashGoogleDriveFiles(r.googleDriveFileIds);
   if (r.telecloudObjectKey) void deleteTeleCloudObjectServer(r);
-  if (r.storageKey) store.storedFiles.delete(r.storageKey);
+  if (r.storageKey) {
+    const sf = store.storedFiles.get(r.storageKey);
+    if (sf?.tempFilePath) void fs.promises.unlink(sf.tempFilePath).catch(() => {});
+    store.storedFiles.delete(r.storageKey);
+  }
   store.resources.delete(id);
   res.json({ ok: true });
 });
@@ -8923,7 +9092,11 @@ function handleDeleteReport(req: AuthedRequest, res: Response) {
   }
   if (Array.isArray(r.googleDriveFileIds)) void trashGoogleDriveFiles(r.googleDriveFileIds);
   if (r.telecloudObjectKey) void deleteTeleCloudObjectServer(r);
-  if (r.storageKey) store.storedFiles.delete(r.storageKey);
+  if (r.storageKey) {
+    const sf = store.storedFiles.get(r.storageKey);
+    if (sf?.tempFilePath) void fs.promises.unlink(sf.tempFilePath).catch(() => {});
+    store.storedFiles.delete(r.storageKey);
+  }
   store.reports.delete(id);
   res.json({ ok: true });
 }
@@ -9231,12 +9404,37 @@ function handleBatchCreateMaterials(req: AuthedRequest, res: Response) {
       return;
     }
     const rType = resourceType(stored.fileName, stored.mimeType || mimeFor(stored.fileName), it.fileType || it.resourceType);
-    const isPerm =
-      stored.retentionPolicy === 'UNTIL_UPLOADER_DELETED' ||
+    const hasTeleDrive =
       stored.providerId === 'TELEDRIVE' ||
       stored.storageMode === 'teledrive' ||
-      Boolean(stored.teledriveFileId) ||
-      Boolean(stored.telecloudObjectKey);
+      Boolean(stored.teledriveFileId);
+    const inferredProviderId = hasTeleDrive
+      ? 'TELEDRIVE'
+      : stored.providerId ||
+        (stored.telecloudObjectKey
+          ? 'TELECLOUD'
+          : Array.isArray(stored.googleDriveFileIds) && stored.googleDriveFileIds.length > 0
+          ? 'DRIVE'
+          : Array.isArray(stored.telegramFileIds) && stored.telegramFileIds.length > 0
+          ? 'TELEGRAM_BOT'
+          : 'PORTAL');
+    const inferredStorageMode =
+      stored.storageMode ||
+      (inferredProviderId === 'TELEDRIVE'
+        ? 'teledrive'
+        : inferredProviderId === 'TELECLOUD'
+        ? 'telecloud'
+        : inferredProviderId === 'DRIVE'
+        ? 'drive_temp'
+        : inferredProviderId === 'TELEGRAM_BOT'
+        ? 'telegram_perm'
+        : 'portal');
+    const isPerm =
+      stored.retentionPolicy === 'UNTIL_UPLOADER_DELETED' ||
+      hasTeleDrive ||
+      Boolean(stored.telecloudObjectKey) ||
+      inferredStorageMode === 'telegram_perm' ||
+      inferredStorageMode === 'both_redundant';
     const id = nextId('materials');
     const itemTitle = String(it.title || (batchTitle ? (items.length > 1 ? `${batchTitle} — ${stored.fileName}` : batchTitle) : stored.fileName)).trim();
     const m = {
@@ -9260,9 +9458,9 @@ function handleBatchCreateMaterials(req: AuthedRequest, res: Response) {
       telecloudEtag: stored.telecloudEtag ?? null,
       telecloudSizeBytes: stored.telecloudSizeBytes ?? null,
       teledriveFileId: stored.teledriveFileId ?? null,
-      providerId: stored.providerId || 'TELEDRIVE',
-      providerEdition: stored.providerEdition || 'senapati484',
-      storageMode: stored.storageMode || 'teledrive',
+      providerId: inferredProviderId,
+      providerEdition: stored.providerEdition ?? (hasTeleDrive ? 'senapati484' : null),
+      storageMode: inferredStorageMode,
       retentionPolicy: isPerm ? 'UNTIL_UPLOADER_DELETED' : 'TEMP_21_DAYS',
       remoteChannelId: stored.remoteChannelId ?? null,
       remoteMsgId: stored.remoteMsgId ?? null,
@@ -9318,7 +9516,11 @@ function handleDeleteMaterial(req: AuthedRequest, res: Response) {
   }
   if (Array.isArray(m.googleDriveFileIds)) void trashGoogleDriveFiles(m.googleDriveFileIds);
   if (m.telecloudObjectKey) void deleteTeleCloudObjectServer(m);
-  if (m.storageKey) store.storedFiles.delete(m.storageKey);
+  if (m.storageKey) {
+    const sf = store.storedFiles.get(m.storageKey);
+    if (sf?.tempFilePath) void fs.promises.unlink(sf.tempFilePath).catch(() => {});
+    store.storedFiles.delete(m.storageKey);
+  }
   store.materials.delete(id);
   res.json({ ok: true });
 }
@@ -10079,8 +10281,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          const rel = path.relative(distDir, filePath).replace(/\\/g, '/');
+          if (rel.startsWith('assets/') || rel.startsWith('fonts/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (rel === 'index.html' || rel === 'sw-stream.js') {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('/{*splat}', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
