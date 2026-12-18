@@ -1,5 +1,4 @@
 import { getStoredToken } from './api';
-import { fetchBrowserTeleDriveRange, getBrowserTeleDriveState } from './teledriveClient';
 
 interface ActiveBridgeEntry {
   streamId: string;
@@ -37,6 +36,7 @@ function initSwMessageHandler() {
         return;
       }
       if (entry.mode === 'mtproto' && entry.channelId && entry.msgId) {
+        const { fetchBrowserTeleDriveRange } = await import('./teledriveClient');
         const res = await fetchBrowserTeleDriveRange(entry.channelId, entry.msgId, start, end);
         const copy = res.data.slice().buffer;
         port.postMessage({ buffer: copy, mimeType: res.mimeType || entry.mimeType }, [copy]);
@@ -121,7 +121,11 @@ export async function registerStreamBridgeUrl(params: {
     return { url: params.sourceUrl || '', unregister: () => {} };
   }
 
-  const canDirectMtproto = Boolean(params.channelId && params.msgId && getBrowserTeleDriveState().connected);
+  let canDirectMtproto = false;
+  if (!params.file && params.channelId && params.msgId) {
+    const { getBrowserTeleDriveState } = await import('./teledriveClient');
+    canDirectMtproto = getBrowserTeleDriveState().connected;
+  }
   const mode: ActiveBridgeEntry['mode'] = params.file
     ? 'local-file'
     : canDirectMtproto

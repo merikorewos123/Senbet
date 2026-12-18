@@ -4,13 +4,29 @@ import { StringSession } from 'telegram/sessions';
 import { ConnectionTCPObfuscated } from 'telegram/network/connection';
 import { returnBigInt, readBigIntFromBuffer, generateRandomBytes } from 'telegram/Helpers';
 import type { RemoteUploadRef, TeleDriveEdition } from '../types';
+import {
+  TELEDRIVE_TG_PART_BYTES,
+  TELEDRIVE_BIG_FILE_THRESHOLD,
+  MAX_PENDING_WRITE_BYTES,
+  GLOBAL_MTPROTO_WORKERS,
+  TELEDRIVE_CATALOG_MARKER,
+  TELEDRIVE_CHANNEL_TITLE,
+  type BrowserTeleDriveState,
+  type StoredVaultPayload,
+  type UploadCheckpoint,
+} from './teledriveConstants';
 
-export const TELEDRIVE_TG_PART_BYTES = 524_288; // 512 KiB
-export const TELEDRIVE_BIG_FILE_THRESHOLD = 10 * 1024 * 1024; // 10 MiB
-export const MAX_PENDING_WRITE_BYTES = 4_194_304; // 4 MB WebSocket write queue ceiling
-export const GLOBAL_MTPROTO_WORKERS = 3;
-export const TELEDRIVE_CATALOG_MARKER = '#SENBET_TELEDRIVE_CATALOG_V3';
-export const TELEDRIVE_CHANNEL_TITLE = 'Senbet TeleDrive Vault';
+export {
+  TELEDRIVE_TG_PART_BYTES,
+  TELEDRIVE_BIG_FILE_THRESHOLD,
+  MAX_PENDING_WRITE_BYTES,
+  GLOBAL_MTPROTO_WORKERS,
+  TELEDRIVE_CATALOG_MARKER,
+  TELEDRIVE_CHANNEL_TITLE,
+  type BrowserTeleDriveState,
+  type StoredVaultPayload,
+  type UploadCheckpoint,
+};
 
 const WEB_DC_HOSTS: Record<number, string> = {
   1: 'pluto.web.telegram.org',
@@ -25,40 +41,6 @@ const IDB_VERSION = 1;
 const STORE_SESSIONS = 'sessions';
 const STORE_CHECKPOINTS = 'checkpoints';
 const VAULT_SECRET_LS_KEY = 'senbet_td_vault_salt_v1';
-
-export interface BrowserTeleDriveState {
-  connected: boolean;
-  apiId?: string;
-  phoneNumber?: string;
-  channelId?: string | null;
-  dcId?: number | null;
-  accountName?: string | null;
-  accountUsername?: string | null;
-  isPremium?: boolean;
-  savedAt?: number;
-}
-
-export interface StoredVaultPayload {
-  apiId: number;
-  apiHash: string;
-  phoneNumber: string;
-  sessionString: string;
-  channelId: string;
-  dcId: number;
-  accountName: string | null;
-  accountUsername: string | null;
-  isPremium: boolean;
-  savedAt: number;
-}
-
-export interface UploadCheckpoint {
-  fingerprint: string;
-  tgFileId: string;
-  totalParts: number;
-  completedParts: number[];
-  isBig: boolean;
-  updatedAt: number;
-}
 
 // ---------------- Bounded 4 MB Async FIFO WebSocket Transport ----------------
 class BoundedPromisedWebSocket {
@@ -671,16 +653,28 @@ export function parseFloodWaitSeconds(err: unknown): number | null {
   return null;
 }
 
+const BROWSER_MTPROTO_AUTH_ERROR_RE =
+  /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED/i;
+
+export function isBrowserMtprotoAuthError(err: unknown): boolean {
+  if (!err) return false;
+  const anyErr = err as { authExpired?: boolean; code?: string | number; errorMessage?: string; message?: string };
+  if (anyErr.authExpired || anyErr.code === 'MTPROTO_AUTH_UNREGISTERED') return true;
+  const msg = String(anyErr.errorMessage || anyErr.message || err || '');
+  return BROWSER_MTPROTO_AUTH_ERROR_RE.test(msg);
+}
+
 function createBrowserTelegramClient(apiId: number, apiHash: string, sessionStr = ''): TelegramClient {
   const session = new StringSession(String(sessionStr || '').trim());
-  const dcId = Number(session.dcId || 4);
+  const rawDc = Number(session.dcId || 4);
+  const dcId = rawDc >= 1 && rawDc <= 5 ? rawDc : 4;
   const addr = String(session.serverAddress || '');
   if (!addr || /^\d+\.\d+\.\d+\.\d+$/.test(addr) || addr.includes(':')) {
     session.setDC(dcId, WEB_DC_HOSTS[dcId] || WEB_DC_HOSTS[4], 443);
   }
   const client = new TelegramClient(session, apiId, apiHash, {
     connectionRetries: 4,
-    requestRetries: 3,
+    requestRetries: 2,
     retryDelay: 500,
     autoReconnect: true,
     useWSS: true,
@@ -707,6 +701,20 @@ const pendingBrowserAuthMap = new Map<string, PendingBrowserAuth>();
 let activeClient: TelegramClient | null = null;
 let activeState: BrowserTeleDriveState = { connected: false };
 let activeVaultPayload: StoredVaultPayload | null = null;
+let activeVaultUserKey: string | null = null;
+
+async function purgeDeadBrowserSession(markExpired = true): Promise<void> {
+  const userKey = activeVaultUserKey;
+  if (userKey) {
+    await clearEncryptedSession(userKey);
+  }
+  if (activeClient) {
+    await activeClient.disconnect().catch(() => {});
+  }
+  activeClient = null;
+  activeVaultPayload = null;
+  activeState = { connected: false, ...(markExpired ? { authExpired: true } : {}) };
+}
 
 async function resolveOrCreateCatalogChannel(client: TelegramClient): Promise<string> {
   try {
@@ -874,6 +882,7 @@ export async function verifyBrowserTeleDriveCode(params: {
     }
     activeClient = client;
     activeVaultPayload = payload;
+    activeVaultUserKey = String(params.userId);
     activeState = {
       connected: true,
       apiId: String(apiId),
@@ -901,23 +910,34 @@ export async function verifyBrowserTeleDriveCode(params: {
 }
 
 export async function reconnectBrowserTeleDriveSilent(userId: number | string): Promise<BrowserTeleDriveState> {
+  const userKey = String(userId);
   if (activeClient && activeClient.connected && activeState.connected) {
     return activeState;
   }
-  const saved = await loadEncryptedSession(String(userId));
+  const saved = await loadEncryptedSession(userKey);
   if (!saved || !saved.sessionString || !saved.apiId || !saved.apiHash) {
     return { connected: false };
   }
+  let client: TelegramClient | null = null;
   try {
-    const client = createBrowserTelegramClient(saved.apiId, saved.apiHash, saved.sessionString);
+    const parsedSession = new StringSession(String(saved.sessionString || '').trim());
+    const keyObj = (parsedSession as any).getAuthKey?.() || (parsedSession as any).authKey;
+    const keyBytes = keyObj?.getKey?.() || (parsedSession as any)._key;
+    if (!keyBytes || keyBytes.length < 128) {
+      await clearEncryptedSession(userKey);
+      return { connected: false, authExpired: true };
+    }
+    client = createBrowserTelegramClient(saved.apiId, saved.apiHash, saved.sessionString);
     await client.connect();
     const authorized = await client.checkAuthorization();
     if (!authorized) {
       await client.disconnect().catch(() => {});
-      return { connected: false };
+      await clearEncryptedSession(userKey);
+      return { connected: false, authExpired: true };
     }
     activeClient = client;
     activeVaultPayload = saved;
+    activeVaultUserKey = userKey;
     activeState = {
       connected: true,
       apiId: String(saved.apiId),
@@ -932,6 +952,13 @@ export async function reconnectBrowserTeleDriveSilent(userId: number | string): 
     return activeState;
   } catch (err) {
     console.warn('[TeleDrive Browser] Silent reconnect failed:', err);
+    if (client) {
+      await client.disconnect().catch(() => {});
+    }
+    if (isBrowserMtprotoAuthError(err)) {
+      await clearEncryptedSession(userKey);
+      return { connected: false, authExpired: true };
+    }
     return { connected: false };
   }
 }
@@ -1208,6 +1235,17 @@ export async function uploadFileDirectBrowserMtproto(params: {
           emit('uploading', `Part ${completedParts}/${totalParts}`);
           break;
         } catch (err) {
+          if (isBrowserMtprotoAuthError(err)) {
+            await clearUploadCheckpoint(fingerprint);
+            await purgeDeadBrowserSession(true);
+            const authErr = new Error(
+              'የTeleDrive Telegram ክፍለ-ጊዜ (AUTH_KEY_UNREGISTERED) ጊዜው አልፏል ወይም ተሰርዟል።'
+            ) as Error & { code?: string; authExpired?: boolean; retryable?: boolean };
+            authErr.code = 'MTPROTO_AUTH_UNREGISTERED';
+            authErr.authExpired = true;
+            authErr.retryable = false;
+            throw authErr;
+          }
           const floodSec = parseFloodWaitSeconds(err);
           if (floodSec !== null) {
             triggerGlobalFloodPause(floodSec);
@@ -1233,25 +1271,41 @@ export async function uploadFileDirectBrowserMtproto(params: {
   );
   await Promise.all(localPool);
 
-  const peer = await resolveTargetPeer(client, channelId);
-  const cleanName = String(file.name || 'file.bin').slice(0, 240);
-  const inputFile = isBig
-    ? new Api.InputFileBig({ id: tgIdBig, parts: totalParts, name: cleanName })
-    : new Api.InputFile({ id: tgIdBig, parts: totalParts, name: cleanName, md5Checksum: '' });
+  let updates: any;
+  try {
+    const peer = await resolveTargetPeer(client, channelId);
+    const cleanName = String(file.name || 'file.bin').slice(0, 240);
+    const inputFile = isBig
+      ? new Api.InputFileBig({ id: tgIdBig, parts: totalParts, name: cleanName })
+      : new Api.InputFile({ id: tgIdBig, parts: totalParts, name: cleanName, md5Checksum: '' });
 
-  const updates = await client.invoke(
-    new Api.messages.SendMedia({
-      peer,
-      media: new Api.InputMediaUploadedDocument({
-        file: inputFile,
-        mimeType,
-        attributes: [new Api.DocumentAttributeFilename({ fileName: cleanName })],
-        forceFile: true,
-      }),
-      message: `${cleanName}${params.sha256Hash ? `\nsha256:${params.sha256Hash}` : ''}`.slice(0, 900),
-      randomId: randomSignedInt64BigInt(),
-    })
-  );
+    updates = await client.invoke(
+      new Api.messages.SendMedia({
+        peer,
+        media: new Api.InputMediaUploadedDocument({
+          file: inputFile,
+          mimeType,
+          attributes: [new Api.DocumentAttributeFilename({ fileName: cleanName })],
+          forceFile: true,
+        }),
+        message: `${cleanName}${params.sha256Hash ? `\nsha256:${params.sha256Hash}` : ''}`.slice(0, 900),
+        randomId: randomSignedInt64BigInt(),
+      })
+    );
+  } catch (err) {
+    if (isBrowserMtprotoAuthError(err)) {
+      await clearUploadCheckpoint(fingerprint);
+      await purgeDeadBrowserSession(true);
+      const authErr = new Error(
+        'የTeleDrive Telegram ክፍለ-ጊዜ (AUTH_KEY_UNREGISTERED) ጊዜው አልፏል ወይም ተሰርዟል።'
+      ) as Error & { code?: string; authExpired?: boolean; retryable?: boolean };
+      authErr.code = 'MTPROTO_AUTH_UNREGISTERED';
+      authErr.authExpired = true;
+      authErr.retryable = false;
+      throw authErr;
+    }
+    throw err;
+  }
 
   const remoteMsgId = extractMsgIdFromUpdates(updates);
   if (!remoteMsgId) {

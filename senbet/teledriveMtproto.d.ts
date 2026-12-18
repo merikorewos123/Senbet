@@ -14,6 +14,9 @@ export interface MtprotoAccountInfo {
 export function normalizePhoneNumber(raw: string): string;
 export function randomTelegramFileIdString(): string;
 export function parseMtprotoFileRef(teledriveFileId: string): { channelId: string; msgId: number } | null;
+export function isMtprotoAuthError(err: unknown): boolean;
+export function normalizeMtprotoRpcError(err: unknown): Error & { code?: string; authExpired?: boolean; retryable?: boolean; originalMessage?: string };
+export function validateMtprotoSessionString(sessionStr: string): { ok: true; session: unknown; dcId: number } | { ok: false; error: Error & { code?: string; authExpired?: boolean; retryable?: boolean } };
 
 export function mtprotoSendLoginCode(params: {
   apiId: number | string;

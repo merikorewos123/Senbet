@@ -16,7 +16,8 @@ const { returnBigInt, readBigIntFromBuffer, generateRandomBytes } = helpersPkg;
 
 export const TELEDRIVE_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const TELEDRIVE_TG_PART_BYTES = 512 * 1024; // 512 KiB (valid up to 2 GiB on Telegram MTProto)
-export const TELEDRIVE_HTTP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts
+export const TELEDRIVE_HTTP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts (Node / direct)
+export const TELEDRIVE_WORKER_HTTP_CHUNK_BYTES = 1 * 1024 * 1024; // 1 MiB = 2 * 512 KiB MTProto parts (Cloudflare Workers safe)
 export const TELEDRIVE_BIG_FILE_THRESHOLD = 10 * 1024 * 1024; // > 10 MiB uses upload.SaveBigFilePart
 
 const WEB_DC_HOSTS = {
@@ -27,7 +28,7 @@ const WEB_DC_HOSTS = {
   5: "flora.web.telegram.org",
 };
 
-function isCloudflareWorker() {
+export function isCloudflareWorker() {
   return (
     typeof WebSocketPair !== "undefined" ||
     (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers")
@@ -201,6 +202,66 @@ function randomSignedInt64BigInt() {
   return readBigIntFromBuffer(generateRandomBytes(8), true, true);
 }
 
+const MTPROTO_AUTH_ERROR_RE =
+  /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED/i;
+
+export function isMtprotoAuthError(err) {
+  if (!err) return false;
+  if (err.authExpired === true || err.code === "MTPROTO_AUTH_UNREGISTERED") return true;
+  const msg = String(err?.errorMessage || err?.message || err || "");
+  return MTPROTO_AUTH_ERROR_RE.test(msg);
+}
+
+export function normalizeMtprotoRpcError(err) {
+  if (!err) return new Error("የTeleDrive MTProto ስህተት ተከስቷል።");
+  const rawMsg = String(err?.errorMessage || err?.message || err || "");
+  if (isMtprotoAuthError(err)) {
+    const wrapped = new Error(
+      `የTeleDrive Telegram ክፍለ-ጊዜ (Session) ጊዜው አልፏል ወይም ተሰርዟል (${rawMsg.includes("AUTH_KEY") ? "AUTH_KEY_UNREGISTERED" : "SESSION_REVOKED"})። እባክዎ በTeleDrive ቅንብሮች እንደገና ይግቡ።`
+    );
+    wrapped.code = "MTPROTO_AUTH_UNREGISTERED";
+    wrapped.authExpired = true;
+    wrapped.retryable = false;
+    wrapped.originalMessage = rawMsg;
+    return wrapped;
+  }
+  return err instanceof Error ? err : new Error(rawMsg);
+}
+
+export function validateMtprotoSessionString(sessionStr) {
+  const cleaned = String(sessionStr || "").trim();
+  if (!cleaned) {
+    const e = new Error("የTeleDrive Telegram Session ባዶ ነው። እባክዎ በTeleDrive ክፍል እንደገና ይግቡ።");
+    e.code = "MTPROTO_AUTH_UNREGISTERED";
+    e.authExpired = true;
+    e.retryable = false;
+    return { ok: false, error: e };
+  }
+  try {
+    const parsed = new StringSession(cleaned);
+    const dcId = Number(parsed.dcId || 0);
+    const authKeyObj = typeof parsed.getAuthKey === "function" ? parsed.getAuthKey() : parsed.authKey;
+    const keyBytes =
+      (authKeyObj && typeof authKeyObj.getKey === "function" ? authKeyObj.getKey() : null) ||
+      parsed._key ||
+      null;
+    if (!dcId || dcId < 1 || dcId > 5 || !keyBytes || keyBytes.length < 128) {
+      const e = new Error("የTeleDrive Telegram Session መረጃ የተበላሸ ወይም ያልተጠናቀቀ ነው (AUTH_KEY_UNREGISTERED)።");
+      e.code = "MTPROTO_AUTH_UNREGISTERED";
+      e.authExpired = true;
+      e.retryable = false;
+      return { ok: false, error: e };
+    }
+    return { ok: true, session: parsed, dcId };
+  } catch (parseErr) {
+    const e = new Error(`የTeleDrive Telegram Session ማንበብ አልተቻለም: ${String(parseErr?.message || parseErr)}`);
+    e.code = "MTPROTO_AUTH_UNREGISTERED";
+    e.authExpired = true;
+    e.retryable = false;
+    return { ok: false, error: e };
+  }
+}
+
 function createTelegramClientInstance(apiId, apiHash, sessionStr = "") {
   const numApiId = Number(apiId);
   const cleanHash = String(apiHash || "").trim();
@@ -211,11 +272,20 @@ function createTelegramClientInstance(apiId, apiHash, sessionStr = "") {
     throw new Error("ትክክለኛ Telegram API Hash ያስገቡ።");
   }
 
-  const session = new StringSession(String(sessionStr || "").trim());
+  const trimmedSession = String(sessionStr || "").trim();
+  if (trimmedSession) {
+    const check = validateMtprotoSessionString(trimmedSession);
+    if (!check.ok) {
+      throw check.error;
+    }
+  }
+
+  const session = new StringSession(trimmedSession);
   const useWorkerWss = isCloudflareWorker();
 
   if (useWorkerWss) {
-    const dcId = Number(session.dcId || 4);
+    const rawDc = Number(session.dcId || 4);
+    const dcId = rawDc >= 1 && rawDc <= 5 ? rawDc : 4;
     const addr = String(session.serverAddress || "");
     if (!addr || /^\d+\.\d+\.\d+\.\d+$/.test(addr) || addr.includes(":")) {
       session.setDC(dcId, WEB_DC_HOSTS[dcId] || WEB_DC_HOSTS[4], 443);
@@ -224,7 +294,7 @@ function createTelegramClientInstance(apiId, apiHash, sessionStr = "") {
 
   const client = new TelegramClient(session, numApiId, cleanHash, {
     connectionRetries: 3,
-    requestRetries: 3,
+    requestRetries: 2,
     retryDelay: 500,
     autoReconnect: !useWorkerWss,
     ...(useWorkerWss
@@ -243,12 +313,28 @@ function createTelegramClientInstance(apiId, apiHash, sessionStr = "") {
   return client;
 }
 
+async function withTimeout(promise, ms, message) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function withPooledOrTempClient({ apiId, apiHash, sessionString }, fn) {
   if (isCloudflareWorker()) {
     const client = createTelegramClientInstance(apiId, apiHash, sessionString);
-    await client.connect();
     try {
-      return await fn(client);
+      await withTimeout(client.connect(), 15000, "የTelegram MTProto ግንኙነት ጊዜው አልፏል።");
+      return await withTimeout(fn(client), 22000, "የTelegram MTProto ጥያቄ ጊዜው አልፏል።");
+    } catch (err) {
+      throw normalizeMtprotoRpcError(err);
     } finally {
       await client.disconnect().catch(() => {});
     }
@@ -269,10 +355,14 @@ async function withPooledOrTempClient({ apiId, apiHash, sessionString }, fn) {
     }
     return await fn(client);
   } catch (err) {
-    if (String(err?.message || "").includes("disconnected") || String(err?.message || "").includes("CONNECTION")) {
+    const msg = String(err?.message || "");
+    if (isMtprotoAuthError(err) || msg.includes("disconnected") || msg.includes("CONNECTION")) {
       nodeClientPool.delete(poolKey);
+      try {
+        await entry?.client?.disconnect?.();
+      } catch {}
     }
-    throw err;
+    throw normalizeMtprotoRpcError(err);
   }
 }
 
@@ -554,28 +644,41 @@ export async function mtprotoSaveFileChunkParts({
   }
 
   return withPooledOrTempClient({ apiId, apiHash, sessionString }, async (client) => {
-    const concurrency = isCloudflareWorker() ? 4 : 3;
+    const invokePart = (filePart, slice) =>
+      isBig
+        ? client.invoke(
+            new Api.upload.SaveBigFilePart({
+              fileId: tgIdBig,
+              filePart,
+              fileTotalParts: Number(totalTgParts),
+              bytes: slice,
+            })
+          )
+        : client.invoke(
+            new Api.upload.SaveFilePart({
+              fileId: tgIdBig,
+              filePart,
+              bytes: slice,
+            })
+          );
+
+    const concurrency = isCloudflareWorker() ? 2 : 3;
     for (let i = 0; i < tasks.length; i += concurrency) {
       const batch = tasks.slice(i, i + concurrency);
       await Promise.all(
-        batch.map(({ filePart, slice }) =>
-          isBig
-            ? client.invoke(
-                new Api.upload.SaveBigFilePart({
-                  fileId: tgIdBig,
-                  filePart,
-                  fileTotalParts: Number(totalTgParts),
-                  bytes: slice,
-                })
-              )
-            : client.invoke(
-                new Api.upload.SaveFilePart({
-                  fileId: tgIdBig,
-                  filePart,
-                  bytes: slice,
-                })
-              )
-        )
+        batch.map(async ({ filePart, slice }) => {
+          try {
+            await invokePart(filePart, slice);
+          } catch (err) {
+            const floodSec = parseFloodWaitSeconds(err);
+            if (floodSec > 0 && floodSec <= 4) {
+              await new Promise((r) => setTimeout(r, floodSec * 1000 + 150));
+              await invokePart(filePart, slice);
+              return;
+            }
+            throw err;
+          }
+        })
       );
     }
     return { ok: true, savedParts: tasks.length };

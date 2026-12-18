@@ -1,16 +1,3 @@
-import {
-  AlignmentType,
-  Document,
-  HeadingLevel,
-  Packer,
-  Paragraph,
-  Table,
-  TableCell,
-  TableRow,
-  TextRun,
-  WidthType,
-} from 'docx';
-import * as XLSX from 'xlsx';
 import { exportTableToPdf } from './pdfExport';
 import { ethiopianToIso, parseEthiopianDateString } from './ethiopianCalendar';
 import type { AttendanceStatus } from '../types';
@@ -50,6 +37,18 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 }
 
 export async function exportRowsToDOCX(payload: Omit<UniversalExportPayload, 'format'>): Promise<void> {
+  const {
+    AlignmentType,
+    Document,
+    HeadingLevel,
+    Packer,
+    Paragraph,
+    Table,
+    TableCell,
+    TableRow,
+    TextRun,
+    WidthType,
+  } = await import('docx');
   const headerCells = payload.headers.map(
     (h) =>
       new TableCell({
@@ -143,7 +142,8 @@ export async function exportRowsToDOCX(payload: Omit<UniversalExportPayload, 'fo
   triggerBlobDownload(blob, name);
 }
 
-export function exportRowsToXLSX(payload: Omit<UniversalExportPayload, 'format'>): void {
+export async function exportRowsToXLSX(payload: Omit<UniversalExportPayload, 'format'>): Promise<void> {
+  const XLSX = await import('xlsx');
   const wb = XLSX.utils.book_new();
   const sheetData: Array<Array<string | number>> = [
     [sanitizeExportCell(payload.title)],
@@ -183,7 +183,7 @@ export async function exportUniversal(payload: UniversalExportPayload): Promise<
     await exportRowsToDOCX(payload);
     return;
   }
-  exportRowsToXLSX(payload);
+  await exportRowsToXLSX(payload);
 }
 
 export interface ImportedAttendanceCell {
@@ -218,6 +218,7 @@ export async function parseAttendanceExcel(
   file: File,
   fallbackDate: string
 ): Promise<ImportedAttendanceCell[]> {
+  const XLSX = await import('xlsx');
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, { type: 'array' });
   const sheetName = wb.SheetNames[0];
