@@ -16,8 +16,7 @@ const { returnBigInt, readBigIntFromBuffer, generateRandomBytes } = helpersPkg;
 
 export const TELEDRIVE_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const TELEDRIVE_TG_PART_BYTES = 512 * 1024; // 512 KiB (valid up to 2 GiB on Telegram MTProto)
-export const TELEDRIVE_HTTP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts (Node / direct)
-export const TELEDRIVE_WORKER_HTTP_CHUNK_BYTES = 1 * 1024 * 1024; // 1 MiB = 2 * 512 KiB MTProto parts (Cloudflare Workers safe)
+export const TELEDRIVE_HTTP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts
 export const TELEDRIVE_BIG_FILE_THRESHOLD = 10 * 1024 * 1024; // > 10 MiB uses upload.SaveBigFilePart
 
 const WEB_DC_HOSTS = {
@@ -28,7 +27,7 @@ const WEB_DC_HOSTS = {
   5: "flora.web.telegram.org",
 };
 
-export function isCloudflareWorker() {
+function isCloudflareWorker() {
   return (
     typeof WebSocketPair !== "undefined" ||
     (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers")
@@ -244,26 +243,12 @@ function createTelegramClientInstance(apiId, apiHash, sessionStr = "") {
   return client;
 }
 
-async function withTimeout(promise, ms, message) {
-  let timer = null;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), ms);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
 async function withPooledOrTempClient({ apiId, apiHash, sessionString }, fn) {
   if (isCloudflareWorker()) {
     const client = createTelegramClientInstance(apiId, apiHash, sessionString);
+    await client.connect();
     try {
-      await withTimeout(client.connect(), 15000, "የTelegram MTProto ግንኙነት ጊዜው አልፏል።");
-      return await withTimeout(fn(client), 22000, "የTelegram MTProto ጥያቄ ጊዜው አልፏል።");
+      return await fn(client);
     } finally {
       await client.disconnect().catch(() => {});
     }
@@ -569,41 +554,28 @@ export async function mtprotoSaveFileChunkParts({
   }
 
   return withPooledOrTempClient({ apiId, apiHash, sessionString }, async (client) => {
-    const invokePart = (filePart, slice) =>
-      isBig
-        ? client.invoke(
-            new Api.upload.SaveBigFilePart({
-              fileId: tgIdBig,
-              filePart,
-              fileTotalParts: Number(totalTgParts),
-              bytes: slice,
-            })
-          )
-        : client.invoke(
-            new Api.upload.SaveFilePart({
-              fileId: tgIdBig,
-              filePart,
-              bytes: slice,
-            })
-          );
-
-    const concurrency = isCloudflareWorker() ? 2 : 3;
+    const concurrency = isCloudflareWorker() ? 4 : 3;
     for (let i = 0; i < tasks.length; i += concurrency) {
       const batch = tasks.slice(i, i + concurrency);
       await Promise.all(
-        batch.map(async ({ filePart, slice }) => {
-          try {
-            await invokePart(filePart, slice);
-          } catch (err) {
-            const floodSec = parseFloodWaitSeconds(err);
-            if (floodSec > 0 && floodSec <= 4) {
-              await new Promise((r) => setTimeout(r, floodSec * 1000 + 150));
-              await invokePart(filePart, slice);
-              return;
-            }
-            throw err;
-          }
-        })
+        batch.map(({ filePart, slice }) =>
+          isBig
+            ? client.invoke(
+                new Api.upload.SaveBigFilePart({
+                  fileId: tgIdBig,
+                  filePart,
+                  fileTotalParts: Number(totalTgParts),
+                  bytes: slice,
+                })
+              )
+            : client.invoke(
+                new Api.upload.SaveFilePart({
+                  fileId: tgIdBig,
+                  filePart,
+                  bytes: slice,
+                })
+              )
+        )
       );
     }
     return { ok: true, savedParts: tasks.length };

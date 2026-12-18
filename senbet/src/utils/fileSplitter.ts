@@ -1,4 +1,5 @@
-import type { PDFDocument } from 'pdf-lib';
+import { PDFDocument } from 'pdf-lib';
+import * as XLSX from 'xlsx';
 import { formatTimestampForFile, formatTimestampLabel, splitMediaFile } from './mediaSplitter';
 
 export const SPLIT_THRESHOLD_BYTES = 18_000_000;
@@ -52,13 +53,8 @@ function assertValidPdfBytes(bytes: Uint8Array, label: string): void {
   }
 }
 
-async function buildPdfSubset(
-  PDFDocumentCtor: typeof PDFDocument,
-  srcDoc: PDFDocument,
-  fromIdx: number,
-  toIdx: number
-): Promise<Uint8Array> {
-  const subDoc = await PDFDocumentCtor.create();
+async function buildPdfSubset(srcDoc: PDFDocument, fromIdx: number, toIdx: number): Promise<Uint8Array> {
+  const subDoc = await PDFDocument.create();
   const indices: number[] = [];
   for (let i = fromIdx; i <= toIdx; i++) indices.push(i);
   const copied = await subDoc.copyPages(srcDoc, indices);
@@ -76,9 +72,8 @@ async function splitPdfByPageRange(
   const { base } = stripExtension(file.name);
   onProgress?.('PDF ገጾችን በማዘጋጀት ላይ...', 5);
 
-  const { PDFDocument: PDFDocumentCtor } = await import('pdf-lib');
   const srcBytes = await file.arrayBuffer();
-  const srcDoc = await PDFDocumentCtor.load(srcBytes, { ignoreEncryption: true });
+  const srcDoc = await PDFDocument.load(srcBytes, { ignoreEncryption: true });
   const totalPages = srcDoc.getPageCount();
   if (totalPages === 0) {
     throw new Error('የተመረጠው PDF ፋይል ምንም ገጽ የለውም።');
@@ -97,7 +92,7 @@ async function splitPdfByPageRange(
     const estPages = Math.max(1, Math.floor(targetEstimateBytes / avgBytesPerPage));
     let bestEnd = Math.min(totalPages - 1, startIdx + estPages - 1);
 
-    let bestBytes = await buildPdfSubset(PDFDocumentCtor, srcDoc, startIdx, bestEnd);
+    let bestBytes = await buildPdfSubset(srcDoc, startIdx, bestEnd);
 
     while (bestBytes.byteLength > maxPartBytes && bestEnd > startIdx) {
       const currentPages = bestEnd - startIdx + 1;
@@ -107,7 +102,7 @@ async function splitPdfByPageRange(
         Math.min(currentPages - 1, Math.floor(targetEstimateBytes / actualPerPage))
       );
       bestEnd = startIdx + adjustedPages - 1;
-      bestBytes = await buildPdfSubset(PDFDocumentCtor, srcDoc, startIdx, bestEnd);
+      bestBytes = await buildPdfSubset(srcDoc, startIdx, bestEnd);
     }
 
     const pagesInPart = bestEnd - startIdx + 1;
@@ -152,7 +147,7 @@ async function splitExcelByRowRange(
 ): Promise<PreparedUploadPart[]> {
   const { base } = stripExtension(file.name);
   onProgress?.('Excel ሰንጠረዡን በረድፍ ክፍሎች በማዘጋጀት ላይ...', 10);
-  const [XLSX, buf] = await Promise.all([import('xlsx'), file.arrayBuffer()]);
+  const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, { type: 'array' });
   const sheetName = wb.SheetNames[0];
   if (!sheetName) {

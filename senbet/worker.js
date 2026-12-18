@@ -8,7 +8,6 @@ import {
   TELEDRIVE_MAX_FILE_BYTES,
   TELEDRIVE_TG_PART_BYTES,
   TELEDRIVE_HTTP_CHUNK_BYTES,
-  TELEDRIVE_WORKER_HTTP_CHUNK_BYTES,
   TELEDRIVE_BIG_FILE_THRESHOLD,
   randomTelegramFileIdString,
   parseMtprotoFileRef,
@@ -940,55 +939,6 @@ async function kvDelete(env, key) {
   if (!hasTiDbConfig(env)) return rawKvDelete(env, key);
   await sql(env, "DELETE FROM senbet_kv WHERE key_name = ?", [key]);
   if (!(await migrationDone(env)) && env?.SENBET_DB) await env.SENBET_DB.delete(key);
-}
-
-async function kvListKeysByPrefix(env, prefix) {
-  const keys = new Set();
-  if (hasTiDbConfig(env)) {
-    const escaped = String(prefix || "").replace(/[\\%_]/g, "\\$&");
-    const rows = await sql(
-      env,
-      "SELECT key_name FROM senbet_kv WHERE key_name LIKE ? AND (expires_at IS NULL OR expires_at > ?)",
-      [`${escaped}%`, Date.now()]
-    );
-    for (const r of rows) {
-      if (r?.key_name) keys.add(String(r.key_name));
-    }
-    if (!(await migrationDone(env)) && env?.SENBET_DB) {
-      let cursor = undefined;
-      for (let page = 0; page < 5; page++) {
-        const listed = await env.SENBET_DB.list({ prefix, ...(cursor ? { cursor } : {}) });
-        for (const k of listed?.keys || []) {
-          if (k?.name) keys.add(String(k.name));
-        }
-        if (listed?.list_complete || !listed?.cursor) break;
-        cursor = listed.cursor;
-      }
-    }
-    return [...keys];
-  }
-  if (env?.SENBET_DB) {
-    let cursor = undefined;
-    for (let page = 0; page < 5; page++) {
-      const listed = await env.SENBET_DB.list({ prefix, ...(cursor ? { cursor } : {}) });
-      for (const k of listed?.keys || []) {
-        if (k?.name) keys.add(String(k.name));
-      }
-      if (listed?.list_complete || !listed?.cursor) break;
-      cursor = listed.cursor;
-    }
-    return [...keys];
-  }
-  const nowMs = Date.now();
-  for (const [k, entry] of MEMORY_KV.entries()) {
-    if (!k.startsWith(prefix)) continue;
-    if (entry?.expiresAt && entry.expiresAt <= nowMs) {
-      MEMORY_KV.delete(k);
-      continue;
-    }
-    keys.add(k);
-  }
-  return [...keys];
 }
 
 const MEMORY_BLOB_KV = new Map();
@@ -2742,33 +2692,6 @@ async function uploadToTeleDriveStorage(env, tdCfg, { blob, fileName, mimeType, 
   let remoteMsgId = null;
   let remoteChannelId = tdCfg.channelId || null;
 
-  // On Cloudflare Workers Free (10 ms CPU ceiling), prefer fast Bot API fetch for <=20 MiB files
-  // before attempting pure-JS GramJS MTProto AES-IGE handshakes.
-  if (tdCfg.botToken && tdCfg.channelId && blob.size <= TELEGRAM_MAX_FILE_BYTES) {
-    try {
-      const primaryMethod = detectTelegramUploadMethod(fileName, mimeType, blob.size);
-      const methods = primaryMethod.endpoint === "sendDocument" ? [primaryMethod] : [primaryMethod, { endpoint: "sendDocument", field: "document" }];
-      for (const methodCfg of methods) {
-        const form = new FormData();
-        form.append("chat_id", tdCfg.channelId);
-        form.append("caption", `${String(fileName || "").slice(0, 900)} | sha256:${String(sha256Hash || "").slice(0, 16)}`);
-        form.append(methodCfg.field, blob, fileName);
-        const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tdCfg.botToken)}/${methodCfg.endpoint}`, {
-          method: "POST",
-          body: form
-        });
-        const data = await res.json().catch(() => null);
-        const fid = extractTelegramFileId(data?.result);
-        if (res.ok && data?.ok && fid) {
-          telegramFileId = String(fid);
-          remoteMsgId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
-          teledriveFileId = `tgmsg:${remoteMsgId || telegramFileId}`;
-          return { teledriveFileId, telegramFileId, remoteChannelId, remoteMsgId, sha256Hash };
-        }
-      }
-    } catch {}
-  }
-
   const useInternalMtproto = Boolean(
     tdCfg.apiId &&
       tdCfg.apiHash &&
@@ -2812,6 +2735,29 @@ async function uploadToTeleDriveStorage(env, tdCfg, { blob, fileName, mimeType, 
         teledriveFileId = String(data?.id || data?.file?.id || data?.fileId);
       }
     } catch {}
+  }
+
+  if (tdCfg.botToken && tdCfg.channelId && blob.size <= TELEGRAM_MAX_FILE_BYTES) {
+    const primaryMethod = detectTelegramUploadMethod(fileName, mimeType, blob.size);
+    const methods = primaryMethod.endpoint === "sendDocument" ? [primaryMethod] : [primaryMethod, { endpoint: "sendDocument", field: "document" }];
+    for (const methodCfg of methods) {
+      const form = new FormData();
+      form.append("chat_id", tdCfg.channelId);
+      form.append("caption", `${String(fileName || "").slice(0, 900)} | sha256:${String(sha256Hash || "").slice(0, 16)}`);
+      form.append(methodCfg.field, blob, fileName);
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tdCfg.botToken)}/${methodCfg.endpoint}`, {
+        method: "POST",
+        body: form
+      });
+      const data = await res.json().catch(() => null);
+      const fid = extractTelegramFileId(data?.result);
+      if (res.ok && data?.ok && fid) {
+        telegramFileId = String(fid);
+        remoteMsgId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
+        if (!teledriveFileId) teledriveFileId = `tgmsg:${remoteMsgId || telegramFileId}`;
+        break;
+      }
+    }
   }
 
   if (!teledriveFileId && !telegramFileId) {
@@ -3116,13 +3062,6 @@ async function rehydrateTelegramToDrive(env, target, entityTable, filename, cont
   const tgParts = Array.isArray(target.telegramParts) ? target.telegramParts : [];
   let tgIds = tgParts.length > 0 ? tgParts.map((p) => p.telegramFileId).filter(Boolean) : (Array.isArray(target.telegramFileIds) ? target.telegramFileIds.filter(Boolean) : []);
   if (!tgIds.length && target.telegramFileId) tgIds = [String(target.telegramFileId)];
-  if (!tgIds.length && Array.isArray(target.storageChunks)) {
-    tgIds = target.storageChunks
-      .slice()
-      .sort((a, b) => Number(a?.chunkIndex || 0) - Number(b?.chunkIndex || 0))
-      .map((c) => c?.telegramFileId)
-      .filter(Boolean);
-  }
   if (!tgIds.length) return null;
   const buffers = [];
   for (const fid of tgIds) {
@@ -3360,41 +3299,19 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
     if (isTeleDriveOwnedRecord(target)) {
       return err("ይህ TeleDrive ፋይል አልተገኘም።", 404);
     }
-    // Serve Portal KV + Telegram stored fallback chunks (supports mixed KV/Telegram multi-chunk streaming & Range)
-    const portalChunks = Array.isArray(target.storageChunks)
-      ? target.storageChunks
-          .filter((c) => Boolean(c?.kvBlobKey || c?.telegramFileId))
-          .sort((a, b) => Number(a.chunkIndex) - Number(b.chunkIndex))
+    // Serve KV-stored fallback chunks (with Range + multi-chunk streaming support) if present
+    const kvChunks = Array.isArray(target.storageChunks)
+      ? target.storageChunks.filter((c) => Boolean(c?.kvBlobKey)).sort((a, b) => Number(a.chunkIndex) - Number(b.chunkIndex))
       : [];
-    if (portalChunks.length > 0) {
-      const readPortalChunkBytes = async (chunkMeta, checkPdf = false) => {
-        if (chunkMeta?.kvBlobKey) {
-          const kvBytes = await kvGetChunkBytes(env, chunkMeta.kvBlobKey).catch(() => null);
-          if (kvBytes) {
-            if (checkPdf && !hasPdfSignature(kvBytes)) throw new Error("INVALID_PDF_SIGNATURE");
-            return kvBytes;
-          }
-        }
-        if (chunkMeta?.telegramFileId) {
-          return telegramChunkBytes(env, chunkMeta.telegramFileId, checkPdf);
-        }
-        return null;
-      };
-      if (portalChunks.length === 1) {
-        let bytes = null;
-        try {
-          bytes = await readPortalChunkBytes(portalChunks[0], expectPdf);
-        } catch (e) {
-          if (String(e?.message || "") === "INVALID_PDF_SIGNATURE") {
-            return err("ፋይሉ ትክክለኛ የPDF ቅርጸት የለውም።", 502);
-          }
-          bytes = null;
-        }
+    if (kvChunks.length > 0) {
+      if (kvChunks.length === 1) {
+        const bytes = await kvGetChunkBytes(env, kvChunks[0].kvBlobKey);
         if (bytes) {
+          if (expectPdf && !hasPdfSignature(bytes)) return err("ፋይሉ ትክክለኛ የPDF ቅርጸት የለውም።", 502);
           return bytesRangeResponse(request, bytes, contentType, disposition(type, filename));
         }
       } else {
-        const totalSize = portalChunks.reduce((s, c) => s + Number(c.byteLength || 0), 0);
+        const totalSize = kvChunks.reduce((s, c) => s + Number(c.byteLength || 0), 0);
         const range = request.headers.get("range");
         let start = 0;
         let end = totalSize > 0 ? totalSize - 1 : 0;
@@ -3407,32 +3324,24 @@ async function storedFileResponse(request, env, target, type, filename, entityTa
             isPartial = start >= 0 && start <= end && end < totalSize;
           }
         }
-        let streamIdx = 0;
-        let streamOffset = 0;
         const stream = new ReadableStream({
-          async pull(controller) {
+          async start(controller) {
             try {
-              while (streamIdx < portalChunks.length) {
-                const c = portalChunks[streamIdx++];
+              let offset = 0;
+              for (const c of kvChunks) {
                 const chunkLen = Number(c.byteLength || 0);
-                const chunkEnd = streamOffset + chunkLen - 1;
-                if (totalSize > 0 && chunkLen > 0 && chunkEnd < start) {
-                  streamOffset += chunkLen;
+                const chunkEnd = offset + chunkLen - 1;
+                if (totalSize > 0 && chunkEnd < start) {
+                  offset += chunkLen;
                   continue;
                 }
-                if (totalSize > 0 && streamOffset > end) {
-                  controller.close();
-                  return;
-                }
-                const bytes = await readPortalChunkBytes(c, false);
-                if (!bytes) throw new Error("Missing portal storage chunk");
-                const sliceStart = Math.max(0, start - streamOffset);
-                const sliceEnd = totalSize > 0 ? Math.min(bytes.byteLength, end - streamOffset + 1) : bytes.byteLength;
-                streamOffset += bytes.byteLength;
-                if (sliceEnd > sliceStart) {
-                  controller.enqueue(bytes.subarray(sliceStart, sliceEnd));
-                  return;
-                }
+                if (totalSize > 0 && offset > end) break;
+                const bytes = await kvGetChunkBytes(env, c.kvBlobKey);
+                if (!bytes) throw new Error("Missing KV chunk");
+                const sliceStart = Math.max(0, start - offset);
+                const sliceEnd = totalSize > 0 ? Math.min(bytes.byteLength, end - offset + 1) : bytes.byteLength;
+                if (sliceEnd > sliceStart) controller.enqueue(bytes.subarray(sliceStart, sliceEnd));
+                offset += bytes.byteLength;
               }
               controller.close();
             } catch (e) {
@@ -3696,101 +3605,7 @@ async function uploadTelegramPart(env, actor, body) {
   return json({ ok: true, partIndex, telegramFileId: tgFileId, partFilename, partLabel }, 201);
 }
 
-async function savePortalOrTelegramChunk(env, actor, {
-  uploadId,
-  chunkIndex,
-  totalChunks,
-  effectiveChunkSize,
-  fileSize,
-  originalName,
-  mimeType,
-  bytes,
-  stage,
-  body,
-  fallbackUsed = false
-}) {
-  const stageKey = "upload:" + uploadId;
-  const tgCfg = await getTelegramConfig(env).catch(() => ({ botToken: "", chatId: "" }));
-  const useTelegram = Boolean(tgCfg.botToken && tgCfg.chatId && body?.storageMode !== "gdrive_temp" && !body?.skipTelegram);
-  let tgFileId = null;
-  let tgMsgId = null;
-  let tgBackedAt = null;
-  if (useTelegram) {
-    try {
-      const partName = totalChunks === 1 ? originalName : `${originalName}.part${chunkIndex + 1}`;
-      const storedTg = await telegramStoreChunkWithMeta(env, { blob: new Blob([bytes], { type: mimeType }), fileName: partName, mimeType });
-      tgFileId = storedTg.fileId;
-      tgMsgId = storedTg.messageId ?? null;
-      tgBackedAt = storedTg.backedUpAt ?? now();
-    } catch {}
-  }
-
-  let kvBlobKey = null;
-  if (!tgFileId) {
-    kvBlobKey = `${stageKey}:blob:${chunkIndex}`;
-    await kvPutChunkBytes(env, kvBlobKey, bytes);
-  }
-
-  const chunkRecord = {
-    chunkIndex,
-    byteLength: bytes.byteLength,
-    driveId: tgFileId ? "TELEGRAM" : "KV",
-    googleDriveFileId: null,
-    telegramFileId: tgFileId,
-    kvBlobKey
-  };
-  await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
-
-  const existingChunks = Array.isArray(stage?.chunks) ? stage.chunks.filter((c) => c && c.chunkIndex !== chunkIndex) : [];
-  const nextChunks = [...existingChunks, chunkRecord].sort((a, b) => a.chunkIndex - b.chunkIndex);
-  const allTgIds = nextChunks.map((c) => c.telegramFileId || null).filter(Boolean);
-  const providerId = allTgIds.length > 0 ? "TELEGRAM_BOT" : "PORTAL_KV";
-  const storageMode = allTgIds.length > 0 ? "telegram_perm" : "kv_local";
-  const backupStatus = allTgIds.length > 0 ? "telegram_backed_up" : "portal_saved";
-  const nextStage = {
-    ...(stage || {}),
-    uploadId,
-    userId: actor.id,
-    originalName,
-    mimeType,
-    fileSize,
-    totalChunks,
-    chunkSizeBytes: effectiveChunkSize,
-    driveId: providerId,
-    providerId,
-    storageMode,
-    retentionPolicy: "UNTIL_UPLOADER_DELETED",
-    googleDriveFileId: null,
-    telegramFileId: allTgIds[0] || stage?.telegramFileId || null,
-    telegramMessageId: tgMsgId ?? stage?.telegramMessageId ?? null,
-    telegramBackedUpAt: tgBackedAt ?? stage?.telegramBackedUpAt ?? null,
-    telegramFileIds: nextChunks.map((c) => c.telegramFileId || null),
-    telegramParts: totalChunks === 1 && allTgIds[0]
-      ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: allTgIds[0] }]
-      : (stage?.telegramParts || []),
-    telegramPartCount: totalChunks === 1 && allTgIds[0] ? 1 : (stage?.telegramPartCount || 0),
-    telegramPermanent: totalChunks === 1 && Boolean(allTgIds[0]),
-    backupStatus,
-    chunks: nextChunks,
-    createdAt: stage?.createdAt || Date.now()
-  };
-  await kvPut(env, stageKey, JSON.stringify(nextStage), { expirationTtl: 86400 });
-  return json({
-    ok: true,
-    chunkIndex,
-    fileId: `${uploadId}:${chunkIndex}`,
-    googleDriveFileId: null,
-    driveId: providerId,
-    providerId,
-    storageMode,
-    telegramFileId: tgFileId,
-    telegramMessageId: tgMsgId,
-    backupStatus,
-    fallbackUsed
-  });
-}
-
-async function uploadChunkCore(env, actor, body, options = {}) {
+async function uploadChunkCore(env, actor, body) {
   const blob = body.file;
   const uploadId = String(body.uploadId || "").trim(), chunkIndex = Number(body.chunkIndex), totalChunks = Number(body.totalChunks), fileSize = Number(body.fileSize);
   const requestedChunkSize = body.chunkSize != null && body.chunkSize !== "" ? Number(body.chunkSize) : UPLOAD_CHUNK_SIZE;
@@ -3835,125 +3650,152 @@ async function uploadChunkCore(env, actor, body, options = {}) {
   }
 
   const driveConfigs = await resolveDriveConfigs(env);
-  const forcePortalFallback = Boolean(
-    options?.fallbackToPortal ||
-      body?.fallback === "portal" ||
-      body?.storageMode === "kv_local" ||
-      body?.storageMode === "telegram_perm" ||
-      stage?.driveId === "TELEGRAM_BOT" ||
-      stage?.driveId === "PORTAL_KV"
-  );
-  if (!driveConfigs.length || forcePortalFallback) {
-    return savePortalOrTelegramChunk(env, actor, {
-      uploadId,
+  if (!driveConfigs.length) {
+    // Fallback storage when Google Drive is not configured:
+    // 1. Try Telegram Bot Vault per <=18 MiB chunk if configured and not skipped
+    // 2. Otherwise store chunk binary in KV/TiDB blob storage
+    const tgCfg = await getTelegramConfig(env).catch(() => ({ botToken: "", chatId: "" }));
+    const useTelegram = Boolean(tgCfg.botToken && tgCfg.chatId && body.storageMode !== "gdrive_temp" && !body.skipTelegram);
+    let tgFileId = null;
+    let tgMsgId = null;
+    let tgBackedAt = null;
+    if (useTelegram) {
+      try {
+        const partName = totalChunks === 1 ? originalName : `${originalName}.part${chunkIndex + 1}`;
+        const storedTg = await telegramStoreChunkWithMeta(env, { blob: new Blob([bytes], { type: mimeType }), fileName: partName, mimeType });
+        tgFileId = storedTg.fileId;
+        tgMsgId = storedTg.messageId ?? null;
+        tgBackedAt = storedTg.backedUpAt ?? now();
+      } catch {}
+    }
+
+    let kvBlobKey = null;
+    if (!tgFileId) {
+      kvBlobKey = `${stageKey}:blob:${chunkIndex}`;
+      await kvPutChunkBytes(env, kvBlobKey, bytes);
+    }
+
+    const chunkRecord = {
       chunkIndex,
-      totalChunks,
-      effectiveChunkSize,
-      fileSize,
+      byteLength: bytes.byteLength,
+      driveId: tgFileId ? "TELEGRAM" : "KV",
+      googleDriveFileId: null,
+      telegramFileId: tgFileId,
+      kvBlobKey
+    };
+    await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
+
+    const existingChunks = Array.isArray(stage?.chunks) ? stage.chunks.filter((c) => c && c.chunkIndex !== chunkIndex) : [];
+    const nextChunks = [...existingChunks, chunkRecord].sort((a, b) => a.chunkIndex - b.chunkIndex);
+    const allTgIds = nextChunks.map((c) => c.telegramFileId || null).filter(Boolean);
+    const providerId = allTgIds.length > 0 ? "TELEGRAM_BOT" : "PORTAL_KV";
+    const storageMode = allTgIds.length > 0 ? "telegram_perm" : "kv_local";
+    const backupStatus = allTgIds.length > 0 ? "telegram_backed_up" : "portal_saved";
+    const nextStage = {
+      ...(stage || {}),
+      uploadId,
+      userId: actor.id,
       originalName,
       mimeType,
+      fileSize,
+      totalChunks,
+      chunkSizeBytes: effectiveChunkSize,
+      driveId: providerId,
+      providerId,
+      storageMode,
+      retentionPolicy: "UNTIL_UPLOADER_DELETED",
+      googleDriveFileId: null,
+      telegramFileId: allTgIds[0] || stage?.telegramFileId || null,
+      telegramMessageId: tgMsgId ?? stage?.telegramMessageId ?? null,
+      telegramBackedUpAt: tgBackedAt ?? stage?.telegramBackedUpAt ?? null,
+      telegramFileIds: nextChunks.map((c) => c.telegramFileId || null),
+      telegramParts: totalChunks === 1 && allTgIds[0]
+        ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: allTgIds[0] }]
+        : (stage?.telegramParts || []),
+      telegramPartCount: totalChunks === 1 && allTgIds[0] ? 1 : (stage?.telegramPartCount || 0),
+      telegramPermanent: totalChunks === 1 && Boolean(allTgIds[0]),
+      backupStatus,
+      chunks: nextChunks,
+      createdAt: stage?.createdAt || Date.now()
+    };
+    await kvPut(env, stageKey, JSON.stringify(nextStage), { expirationTtl: 86400 });
+    return json({ ok: true, chunkIndex, fileId: `${uploadId}:${chunkIndex}`, googleDriveFileId: null, driveId: providerId, telegramFileId: tgFileId, telegramMessageId: tgMsgId, backupStatus });
+  }
+
+  let driveId = stage?.driveId || body.preferredDriveId || null;
+  if (!driveId || driveId === "TELEGRAM_BOT" || driveId === "PORTAL_KV") {
+    const sel = await selectDriveForUpload(env, fileSize);
+    if (sel.error || !sel.drive) return err(sel.error || "Google Drive አልተዋቀረም።", sel.status || 503);
+    driveId = sel.drive.driveId;
+  }
+  const driveCfg = await getDriveConfigForId(env, driveId);
+  if (!driveCfg) return err("Google Drive አልተዋቀረም።", 503);
+
+  let googleDriveFileId = null;
+  if (totalChunks === 1) {
+    const uploaded = await uploadBufferToDrive(env, {
       bytes,
-      stage,
-      body,
-      fallbackUsed: forcePortalFallback && driveConfigs.length > 0
+      fileName: originalName,
+      mimeType,
+      deptId: body.deptId || actor.department || "",
+      grade: body.grade || "",
+      skipTelegram: body.storageMode === "gdrive_temp" || Boolean(body.skipTelegram),
+      preferredDriveId: driveId
     });
+    googleDriveFileId = uploaded.driveFileId; driveId = uploaded.driveId;
+    const tgId = uploaded.telegramFileId || null;
+    const tgMsgId = uploaded.telegramMessageId ?? null;
+    const tgBackedAt = uploaded.telegramBackedUpAt ?? (tgId ? now() : null);
+    const backupStatus = computeBackupStatus({ googleDriveFileIds: [googleDriveFileId], telegramFileId: tgId });
+    const chunkRecord = { chunkIndex: 0, byteLength: fileSize, uploadedToDrive: true, driveId, telegramFileId: tgId, googleDriveFileId };
+    await kvPut(env, `${stageKey}:chunk:0`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
+    await kvPut(env, stageKey, JSON.stringify({
+      uploadId,
+      userId: actor.id,
+      originalName,
+      mimeType,
+      fileSize,
+      totalChunks: 1,
+      driveId,
+      googleDriveFileId,
+      telegramFileId: tgId,
+      telegramMessageId: tgMsgId,
+      telegramBackedUpAt: tgBackedAt,
+      telegramFileIds: tgId ? [tgId] : [],
+      telegramParts: tgId ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: tgId }] : [],
+      telegramPartCount: tgId ? 1 : 0,
+      telegramStatus: tgId ? "sent" : undefined,
+      backupStatus,
+      chunks: [chunkRecord],
+      createdAt: Date.now()
+    }), { expirationTtl: 86400 });
+    return json({ ok: true, chunkIndex: 0, fileId: googleDriveFileId, googleDriveFileId, driveId, telegramFileId: tgId, telegramMessageId: tgMsgId, backupStatus });
   }
 
-  try {
-    let driveId = stage?.driveId || body.preferredDriveId || null;
-    if (!driveId || driveId === "TELEGRAM_BOT" || driveId === "PORTAL_KV") {
-      const sel = await selectDriveForUpload(env, fileSize);
-      if (sel.error || !sel.drive) {
-        throw new Error(sel.error || "Google Drive አልተዋቀረም።");
-      }
-      driveId = sel.drive.driveId;
-    }
-    const driveCfg = await getDriveConfigForId(env, driveId);
-    if (!driveCfg) throw new Error("Google Drive አልተዋቀረም።");
-
-    let googleDriveFileId = null;
-    if (totalChunks === 1) {
-      const uploaded = await uploadBufferToDrive(env, {
-        bytes,
-        fileName: originalName,
-        mimeType,
-        deptId: body.deptId || actor.department || "",
-        grade: body.grade || "",
-        skipTelegram: body.storageMode === "gdrive_temp" || Boolean(body.skipTelegram),
-        preferredDriveId: driveId
-      });
-      googleDriveFileId = uploaded.driveFileId; driveId = uploaded.driveId;
-      const tgId = uploaded.telegramFileId || null;
-      const tgMsgId = uploaded.telegramMessageId ?? null;
-      const tgBackedAt = uploaded.telegramBackedUpAt ?? (tgId ? now() : null);
-      const backupStatus = computeBackupStatus({ googleDriveFileIds: [googleDriveFileId], telegramFileId: tgId });
-      const chunkRecord = { chunkIndex: 0, byteLength: fileSize, uploadedToDrive: true, driveId, telegramFileId: tgId, googleDriveFileId };
-      await kvPut(env, `${stageKey}:chunk:0`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
-      await kvPut(env, stageKey, JSON.stringify({
-        uploadId,
-        userId: actor.id,
-        originalName,
-        mimeType,
-        fileSize,
-        totalChunks: 1,
-        driveId,
-        googleDriveFileId,
-        telegramFileId: tgId,
-        telegramMessageId: tgMsgId,
-        telegramBackedUpAt: tgBackedAt,
-        telegramFileIds: tgId ? [tgId] : [],
-        telegramParts: tgId ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: tgId }] : [],
-        telegramPartCount: tgId ? 1 : 0,
-        telegramStatus: tgId ? "sent" : undefined,
-        backupStatus,
-        chunks: [chunkRecord],
-        createdAt: Date.now()
-      }), { expirationTtl: 86400 });
-      return json({ ok: true, chunkIndex: 0, fileId: googleDriveFileId, googleDriveFileId, driveId, telegramFileId: tgId, telegramMessageId: tgMsgId, backupStatus });
-    }
-
-    let driveUploadUrl = stage?.driveUploadUrl || null;
-    if (chunkIndex === 0 && !driveUploadUrl) {
-      const tgCfgForSess = await getTelegramConfig(env);
-      const sess = await callDriveScript(env, driveCfg, { action: "createUploadSession", fileName: originalName, mimeType, fileSize, folderId: tgCfgForSess.folderId || undefined, deptId: body.deptId || "", grade: body.grade || "" }).catch(() => null);
-      if (sess?.uploadUrl) driveUploadUrl = sess.uploadUrl;
-    }
-    if (!driveUploadUrl) throw new Error("የGoogle Drive መጫኛ ክፍለ-ጊዜ መፍጠር አልተቻለም።");
-
-    const start = chunkIndex * effectiveChunkSize;
-    const end = start + bytes.byteLength - 1;
-    const putRes = await fetch(driveUploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength), "Content-Range": `bytes ${start}-${end}/${fileSize}` }, body: bytes });
-    if (chunkIndex < totalChunks - 1) {
-      if (putRes.status !== 308 && !putRes.ok) throw new Error(`Google Drive chunked upload failed (HTTP ${putRes.status}).`);
-      await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify({ chunkIndex, byteLength: bytes.byteLength, uploadedToDrive: true, driveId }), { expirationTtl: 86400 });
-      await kvPut(env, stageKey, JSON.stringify({ uploadId, userId: actor.id, originalName, mimeType, fileSize, totalChunks, chunkSizeBytes: effectiveChunkSize, driveId, driveUploadUrl, createdAt: stage?.createdAt || Date.now() }), { expirationTtl: 86400 });
-      return json({ ok: true, chunkIndex, fileId: `${uploadId}:${chunkIndex}`, driveId });
-    }
-    const data = await putRes.json().catch(() => null);
-    if (!putRes.ok || !(data?.id || data?.fileId)) throw new Error(`Google Drive final chunk failed (HTTP ${putRes.status}).`);
-    googleDriveFileId = String(data.id || data.fileId);
-    const chunkRecord = { chunkIndex, byteLength: bytes.byteLength, uploadedToDrive: true, driveId, googleDriveFileId };
-    await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
-    await kvPut(env, stageKey, JSON.stringify({ uploadId, userId: actor.id, originalName, mimeType, fileSize, totalChunks, driveId, googleDriveFileId, chunks: [{ chunkIndex: 0, byteLength: fileSize, driveId, googleDriveFileId, telegramFileId: null }], createdAt: stage?.createdAt || Date.now() }), { expirationTtl: 86400 });
-    return json({ ok: true, chunkIndex, fileId: googleDriveFileId, googleDriveFileId, driveId });
-  } catch (driveErr) {
-    if (chunkIndex === 0 || totalChunks === 1) {
-      return savePortalOrTelegramChunk(env, actor, {
-        uploadId,
-        chunkIndex,
-        totalChunks,
-        effectiveChunkSize,
-        fileSize,
-        originalName,
-        mimeType,
-        bytes,
-        stage,
-        body,
-        fallbackUsed: true
-      });
-    }
-    return err(String(driveErr?.message || "Google Drive upload failed."), 502, { retryable: true, suggestPortalRestart: true });
+  let driveUploadUrl = stage?.driveUploadUrl || null;
+  if (chunkIndex === 0 && !driveUploadUrl) {
+    const tgCfgForSess = await getTelegramConfig(env);
+    const sess = await callDriveScript(env, driveCfg, { action: "createUploadSession", fileName: originalName, mimeType, fileSize, folderId: tgCfgForSess.folderId || undefined, deptId: body.deptId || "", grade: body.grade || "" }).catch(() => null);
+    if (sess?.uploadUrl) driveUploadUrl = sess.uploadUrl;
   }
+  if (!driveUploadUrl) return err("ከ35 MB በላይ ለሆነ ፋይል የዘመነ Code.gs ያስፈልጋል።", 502);
+
+  const start = chunkIndex * effectiveChunkSize;
+  const end = start + bytes.byteLength - 1;
+  const putRes = await fetch(driveUploadUrl, { method: "PUT", headers: { "Content-Type": mimeType || "application/octet-stream", "Content-Length": String(bytes.byteLength), "Content-Range": `bytes ${start}-${end}/${fileSize}` }, body: bytes });
+  if (chunkIndex < totalChunks - 1) {
+    if (putRes.status !== 308 && !putRes.ok) return err(`Google Drive chunked upload failed (HTTP ${putRes.status}).`, 502);
+    await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify({ chunkIndex, byteLength: bytes.byteLength, uploadedToDrive: true, driveId }), { expirationTtl: 86400 });
+    await kvPut(env, stageKey, JSON.stringify({ uploadId, userId: actor.id, originalName, mimeType, fileSize, totalChunks, chunkSizeBytes: effectiveChunkSize, driveId, driveUploadUrl, createdAt: stage?.createdAt || Date.now() }), { expirationTtl: 86400 });
+    return json({ ok: true, chunkIndex, fileId: `${uploadId}:${chunkIndex}`, driveId });
+  }
+  const data = await putRes.json().catch(() => null);
+  if (!putRes.ok || !(data?.id || data?.fileId)) return err(`Google Drive final chunk failed (HTTP ${putRes.status}).`, 502);
+  googleDriveFileId = String(data.id || data.fileId);
+  const chunkRecord = { chunkIndex, byteLength: bytes.byteLength, uploadedToDrive: true, driveId, googleDriveFileId };
+  await kvPut(env, `${stageKey}:chunk:${chunkIndex}`, JSON.stringify(chunkRecord), { expirationTtl: 86400 });
+  await kvPut(env, stageKey, JSON.stringify({ uploadId, userId: actor.id, originalName, mimeType, fileSize, totalChunks, driveId, googleDriveFileId, chunks: [{ chunkIndex: 0, byteLength: fileSize, driveId, googleDriveFileId, telegramFileId: null }], createdAt: stage?.createdAt || Date.now() }), { expirationTtl: 86400 });
+  return json({ ok: true, chunkIndex, fileId: googleDriveFileId, googleDriveFileId, driveId });
 }
 
 async function finalizeUpload(env, actor, uploadId, body, ctx) {
@@ -3963,51 +3805,17 @@ async function finalizeUpload(env, actor, uploadId, body, ctx) {
   if (stage.userId !== actor.id) return err("ፈቃድ የለዎትም።", 403);
   const driveId = stage.driveId || "D1";
   const driveFileId = stage.googleDriveFileId || null;
-  let fallbackChunks = Array.isArray(stage.chunks) ? stage.chunks.filter((c) => Boolean(c?.kvBlobKey || c?.telegramFileId)) : [];
-  const totalExpected = Number(stage.totalChunks || 1);
-  if (!driveFileId && fallbackChunks.length < totalExpected) {
-    const chunkKeys = await kvListKeysByPrefix(env, `${key}:chunk:`).catch(() => []);
-    if (chunkKeys.length >= totalExpected) {
-      const recovered = [];
-      for (const ck of chunkKeys) {
-        const rec = parsePayload(await kvGet(env, ck));
-        if (rec && (rec.kvBlobKey || rec.telegramFileId)) recovered.push(rec);
-      }
-      recovered.sort((a, b) => Number(a.chunkIndex) - Number(b.chunkIndex));
-      if (recovered.length >= totalExpected) {
-        fallbackChunks = recovered;
-        stage.chunks = recovered;
-      }
-    }
-  }
-  const hasCompleteFallback = fallbackChunks.length >= totalExpected;
+  const fallbackChunks = Array.isArray(stage.chunks) ? stage.chunks.filter((c) => Boolean(c?.kvBlobKey || c?.telegramFileId)) : [];
+  const hasCompleteFallback = fallbackChunks.length >= Number(stage.totalChunks || 1);
   if (!driveFileId && !hasCompleteFallback) {
     return err("ሁሉም የፋይል ክፍሎች ገና አልተጫኑም።", 409);
   }
 
-  let existingTgId = stage.telegramFileId || (Array.isArray(stage.telegramFileIds) && stage.telegramFileIds[0] ? stage.telegramFileIds[0] : null);
+  const existingTgId = stage.telegramFileId || (Array.isArray(stage.telegramFileIds) && stage.telegramFileIds[0] ? stage.telegramFileIds[0] : null);
   if (driveFileId) {
     stage.chunks = [{ chunkIndex: 0, byteLength: stage.fileSize, driveId, googleDriveFileId: driveFileId, telegramFileId: existingTgId }];
     stage.storageMode = String(body?.storageMode || stage.storageMode || "dual");
   } else {
-    stage.chunks = fallbackChunks;
-    const chunkTgIds = fallbackChunks.map((c) => c?.telegramFileId || null).filter(Boolean);
-    if (!existingTgId && chunkTgIds.length > 0) existingTgId = chunkTgIds[0];
-    if (chunkTgIds.length > 0) {
-      stage.telegramFileId = existingTgId;
-      stage.telegramFileIds = fallbackChunks.map((c) => c?.telegramFileId || null);
-      if (fallbackChunks.length === 1 && (!Array.isArray(stage.telegramParts) || !stage.telegramParts.length)) {
-        stage.telegramParts = [{ partIndex: 0, partLabel: stage.originalName, partFilename: stage.originalName, telegramFileId: chunkTgIds[0] }];
-        stage.telegramPartCount = 1;
-        stage.telegramPermanent = true;
-      }
-      stage.providerId = stage.providerId || "TELEGRAM_BOT";
-      stage.driveId = stage.driveId || "TELEGRAM_BOT";
-    } else {
-      stage.providerId = stage.providerId || "PORTAL_KV";
-      stage.driveId = stage.driveId || "PORTAL_KV";
-    }
-    stage.retentionPolicy = stage.retentionPolicy || "UNTIL_UPLOADER_DELETED";
     stage.storageMode = stage.storageMode || (existingTgId ? "telegram_perm" : "kv_local");
   }
   stage.telegramSegmented = Boolean(body?.skipTelegram) || Boolean(stage.telegramSegmented);
@@ -4024,10 +3832,7 @@ async function finalizeUpload(env, actor, uploadId, body, ctx) {
     mimeType: stage.mimeType,
     fileSize: stage.fileSize,
     totalChunks: stage.totalChunks,
-    driveId: stage.driveId || driveId,
-    providerId: stage.providerId || (driveFileId ? "DRIVE" : existingTgId ? "TELEGRAM_BOT" : "PORTAL_KV"),
-    storageMode: stage.storageMode,
-    retentionPolicy: stage.retentionPolicy || "TEMP_21_DAYS",
+    driveId,
     googleDriveFileId: driveFileId,
     telegramFileId: existingTgId,
     telegramMessageId: stage.telegramMessageId ?? null,
@@ -7164,8 +6969,7 @@ async function handler(request, env, ctx) {
   }
   if (path === "/api/files/upload-chunk" && method === "POST") {
     if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
-    const fallbackToPortal = url.searchParams.get("fallback") === "portal" || body?.fallback === "portal";
-    return uploadChunkCore(env, actor, body, { fallbackToPortal });
+    return uploadChunkCore(env, actor, body);
   }
   if (path === "/api/files/finalize" && method === "POST") {
     if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
@@ -7179,28 +6983,12 @@ async function handler(request, env, ctx) {
     }
     if (!file) return err("ፋይል አልተሰጠም።", 400);
     const uploadId = String(body.uploadId || crypto.randomUUID());
-    const fallbackToPortal = url.searchParams.get("fallback") === "portal" || body?.fallback === "portal";
-    const chunkRes = await uploadChunkCore(
-      env,
-      actor,
-      { ...body, file, uploadId, chunkIndex: 0, totalChunks: 1, fileSize: file.size, originalName: body.originalName || body.originalFileName || file.name, mimeType: body.mimeType || file.type },
-      { fallbackToPortal }
-    );
+    const chunkRes = await uploadChunkCore(env, actor, { ...body, file, uploadId, chunkIndex: 0, totalChunks: 1, fileSize: file.size, originalName: body.originalName || body.originalFileName || file.name, mimeType: body.mimeType || file.type });
     if (!chunkRes.ok) return chunkRes;
     const chunkData = await chunkRes.json().catch(() => ({}));
     const finRes = await finalizeUpload(env, actor, uploadId, body, ctx);
     if (!finRes.ok) return finRes;
-    const finData = await finRes.json().catch(() => ({}));
-    return json({
-      ...finData,
-      fileId: chunkData.fileId,
-      googleDriveFileId: chunkData.googleDriveFileId ?? finData.googleDriveFileId ?? null,
-      driveId: chunkData.driveId || finData.driveId,
-      providerId: chunkData.providerId || finData.providerId,
-      telegramFileId: chunkData.telegramFileId || finData.telegramFileId || null,
-      fallbackUsed: Boolean(chunkData.fallbackUsed),
-      ok: true
-    }, 201);
+    return json({ ...(await finRes.json()), fileId: chunkData.fileId, googleDriveFileId: chunkData.googleDriveFileId, driveId: chunkData.driveId, telegramFileId: chunkData.telegramFileId || null, ok: true }, 201);
   }
 
   // TeleCloud S3 Direct Full-File Upload Endpoints (Single PUT <= 256 MiB / Multipart > 256 MiB)
@@ -7400,7 +7188,7 @@ async function handler(request, env, ctx) {
       if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
     }
 
-    const httpChunkSize = TELEDRIVE_WORKER_HTTP_CHUNK_BYTES; // 1 MiB = 2 * 512 KiB MTProto parts (Cloudflare Workers safe)
+    const httpChunkSize = TELEDRIVE_HTTP_CHUNK_BYTES; // 4 MiB = 8 * 512 KiB MTProto parts
     const totalHttpChunks = Math.max(1, Math.ceil(fileSize / httpChunkSize));
     const totalTgParts = Math.max(1, Math.ceil(fileSize / TELEDRIVE_TG_PART_BYTES));
     const isBig = fileSize > TELEDRIVE_BIG_FILE_THRESHOLD;
@@ -7437,9 +7225,7 @@ async function handler(request, env, ctx) {
       chunkSize: httpChunkSize,
       totalChunks: totalHttpChunks,
       totalTgParts,
-      maxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
-      recommendedConcurrency: 1,
-      runtime: "cloudflare-worker"
+      maxFileBytes: TELEDRIVE_MAX_FILE_BYTES
     }, 201);
   }
 
@@ -7465,9 +7251,8 @@ async function handler(request, env, ctx) {
     if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) {
       return err("ባዶ የፋይል ክፍል መጫን አይቻልም።", 400);
     }
-    const chunkLimitBytes = Number(stage.httpChunkSize || TELEDRIVE_WORKER_HTTP_CHUNK_BYTES) + 1024;
-    if (blob.size > chunkLimitBytes) {
-      return err("የፋይል ክፍሉ መጠን ከተፈቀደው ገደብ በላይ ነው።", 413);
+    if (blob.size > TELEDRIVE_HTTP_CHUNK_BYTES + 1024) {
+      return err("የፋይል ክፍሉ መጠን ከ 4 MB በላይ ነው።", 413);
     }
     const bytes = new Uint8Array(await blob.arrayBuffer());
     try {
@@ -7477,21 +7262,24 @@ async function handler(request, env, ctx) {
         sessionString: tdCfg.sessionString,
         tgFileId: stage.tgFileId,
         chunkIndex,
-        httpChunkSize: Number(stage.httpChunkSize || TELEDRIVE_WORKER_HTTP_CHUNK_BYTES),
+        httpChunkSize: Number(stage.httpChunkSize || TELEDRIVE_HTTP_CHUNK_BYTES),
         totalTgParts: Number(stage.totalTgParts || 1),
         isBig: Boolean(stage.isBig),
         bytes
       });
-      await kvPut(env, `${stageKey}:tdchunk:${chunkIndex}`, "1", { expirationTtl: 86400 });
+      const setIdx = new Set(Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices : []);
+      setIdx.add(chunkIndex);
+      stage.uploadedChunkIndices = [...setIdx].sort((a, b) => a - b);
+      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
       return json({
         ok: true,
         chunkIndex,
+        uploadedChunks: stage.uploadedChunkIndices.length,
         totalChunks: stage.totalChunks,
         savedParts: saved.savedParts
       });
     } catch (e) {
-      const emsg = String(e?.message || "የTeleDrive ክፍል መጫን አልተሳካም።");
-      return err(emsg, 502, { retryable: true, chunkIndex });
+      return err(String(e?.message || "የTeleDrive ክፍል መጫን አልተሳካም።"), 502);
     }
   }
 
@@ -7506,15 +7294,9 @@ async function handler(request, env, ctx) {
     if (!stage || stage.userId !== actor.id || stage.storageMode !== "teledrive") {
       return err("የመጫኛ ክፍለ-ጊዜው አልተገኘም።", 404);
     }
-    const totalChunksExpected = Number(stage.totalChunks || 1);
-    const doneSet = new Set(Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices : []);
-    const markerKeys = await kvListKeysByPrefix(env, `${stageKey}:tdchunk:`).catch(() => []);
-    for (const mk of markerKeys) {
-      const idx = Number(mk.slice(mk.lastIndexOf(":") + 1));
-      if (Number.isInteger(idx) && idx >= 0 && idx < totalChunksExpected) doneSet.add(idx);
-    }
-    if (doneSet.size < totalChunksExpected) {
-      return err(`ሁሉም የፋይሉ ክፍሎች አልተጫኑም (${doneSet.size}/${totalChunksExpected})።`, 400);
+    const uploadedCount = Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices.length : 0;
+    if (uploadedCount < Number(stage.totalChunks || 1)) {
+      return err(`ሁሉም የፋይሉ ክፍሎች አልተጫኑም (${uploadedCount}/${stage.totalChunks})።`, 400);
     }
     const sha256Hash = String(body.sha256Hash || "").trim() || "";
     try {
@@ -7530,7 +7312,6 @@ async function handler(request, env, ctx) {
         mimeType: stage.mimeType,
         caption: `${String(stage.originalName || "").slice(0, 900)}${sha256Hash ? ` | sha256:${sha256Hash.slice(0, 16)}` : ""}`
       });
-      stage.uploadedChunkIndices = [...doneSet].sort((a, b) => a - b);
       stage.teledriveFileId = completed.teledriveFileId;
       stage.remoteChannelId = completed.remoteChannelId;
       stage.remoteMsgId = completed.remoteMsgId;
@@ -7564,7 +7345,7 @@ async function handler(request, env, ctx) {
         backupStatus: "teledrive_backed_up"
       });
     } catch (e) {
-      return err(String(e?.message || "TeleDrive ፋይሉን ማጠናቀቅ አልተቻለም።"), 502, { retryable: true });
+      return err(String(e?.message || "TeleDrive ፋይሉን ማጠናቀቅ አልተቻለም።"), 502);
     }
   }
 
@@ -7573,6 +7354,9 @@ async function handler(request, env, ctx) {
       return err("ፈቃድ የለዎትም።", 403);
     }
     const tdCfg = await getTeleDriveConfig(env);
+    if (!tdCfg.enabled || !tdCfg.configured) {
+      return err("የTeleDrive ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
+    }
     let blob = body.file;
     if (!blob && typeof body.base64 === "string") {
       try { blob = new Blob([bytesFromBase64(body.base64)], { type: body.mimeType || "application/octet-stream" }); } catch { return err("Base64 ፋይሉ ትክክል አይደለም።", 400); }
@@ -7598,57 +7382,12 @@ async function handler(request, env, ctx) {
     }
 
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const magicErr = verifyUploadMagicBytes(originalName, mimeType, bytes);
-    if (magicErr) return err(magicErr, 400);
-
     const sha256Hash = await sha256HexBytes(bytes);
-    let storedTd = null;
-    if (tdCfg.enabled && tdCfg.configured) {
-      try {
-        storedTd = await uploadToTeleDriveStorage(env, tdCfg, { blob: new Blob([bytes], { type: mimeType }), fileName: originalName, mimeType, sha256Hash }, url.origin);
-      } catch {
-        storedTd = null;
-      }
-    }
-
-    if (!storedTd) {
-      if (fileSize <= UPLOAD_CHUNK_SIZE) {
-        const portalRes = await savePortalOrTelegramChunk(env, actor, {
-          uploadId,
-          chunkIndex: 0,
-          totalChunks: 1,
-          effectiveChunkSize: Math.max(65536, fileSize),
-          fileSize,
-          originalName,
-          mimeType,
-          bytes,
-          stage: null,
-          body,
-          fallbackUsed: true
-        });
-        if (!portalRes.ok) return portalRes;
-        const finRes = await finalizeUpload(env, actor, uploadId, { ...body, storageMode: undefined }, ctx);
-        if (!finRes.ok) return finRes;
-        const finData = await finRes.json().catch(() => ({}));
-        return json({
-          ok: true,
-          uploadId,
-          originalFileName: originalName,
-          mimeType,
-          fileSize,
-          providerId: finData.providerId || "PORTAL_KV",
-          providerEdition: null,
-          retentionPolicy: "UNTIL_UPLOADER_DELETED",
-          teledriveFileId: null,
-          telegramFileId: finData.telegramFileId || null,
-          remoteChannelId: null,
-          remoteMsgId: finData.telegramMessageId ?? null,
-          sha256Hash,
-          backupStatus: finData.backupStatus || "portal_saved",
-          fallbackUsed: true
-        }, 201);
-      }
-      return err("የTeleDrive ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
+    let storedTd;
+    try {
+      storedTd = await uploadToTeleDriveStorage(env, tdCfg, { blob: new Blob([bytes], { type: mimeType }), fileName: originalName, mimeType, sha256Hash }, url.origin);
+    } catch (e) {
+      return err(String(e?.message || "ወደ TeleDrive መጫን አልተቻለም።"), 502);
     }
 
     const stageKey = "upload:" + uploadId;
@@ -7828,7 +7567,7 @@ async function handler(request, env, ctx) {
 
   if (path === "/api/files/upload-config" && method === "GET") {
     const allowedCaller = UPLOADER_ROLES.includes(actor.role) || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
-    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: BATCH_MAX_BYTES, docLimitBytes: DOC_LIMIT_BYTES, mediaLimitBytes: MEDIA_LIMIT_BYTES, batchMaxBytes: BATCH_MAX_BYTES, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, runtime: "cloudflare-worker", workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES, recommendedChunkConcurrency: 1, drives: [] });
+    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: BATCH_MAX_BYTES, docLimitBytes: DOC_LIMIT_BYTES, mediaLimitBytes: MEDIA_LIMIT_BYTES, batchMaxBytes: BATCH_MAX_BYTES, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, drives: [] });
     const configs = await resolveDriveConfigs(env);
     const tgCfg = await getTelegramConfig(env);
     const tcCfg = await getTeleCloudConfig(env);
@@ -7855,9 +7594,6 @@ async function handler(request, env, ctx) {
       permanentStorageProvider,
       telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
       serverMediaSplit: false,
-      runtime: "cloudflare-worker",
-      workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES,
-      recommendedChunkConcurrency: 1,
       driveCount: configs.length
     });
   }

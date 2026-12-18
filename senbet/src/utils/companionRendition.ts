@@ -1,4 +1,7 @@
-import { TELEDRIVE_TG_PART_BYTES } from './teledriveConstants';
+import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
+import { TELEDRIVE_TG_PART_BYTES } from './teledriveClient';
 
 export function isHighRamDesktop(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -26,7 +29,6 @@ export async function generateCompanionPdfForHeavyOffice(file: File): Promise<{
   if (file.size <= 40 * 1024 * 1024) return null;
 
   try {
-    const { jsPDF } = await import('jspdf');
     const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
     doc.setFontSize(14);
     doc.text(file.name.slice(0, 72), 40, 48);
@@ -57,7 +59,6 @@ export async function generateCompanionPdfForHeavyOffice(file: File): Promise<{
     // Bounded read (<= 45 MB slice if ZIP/XML, or first 2 MB text scan) to avoid browser OOM
     if (ext === 'xlsx' || ext === 'xls') {
       if (file.size <= 64 * 1024 * 1024) {
-        const XLSX = await import('xlsx');
         const ab = await file.arrayBuffer();
         const wb = XLSX.read(new Uint8Array(ab), { type: 'array', sheetRows: 120 });
         for (const sheetName of wb.SheetNames.slice(0, 6)) {
@@ -74,7 +75,6 @@ export async function generateCompanionPdfForHeavyOffice(file: File): Promise<{
       }
     } else if (ext === 'docx' || ext === 'pptx') {
       if (file.size <= 80 * 1024 * 1024) {
-        const { default: JSZip } = await import('jszip');
         const ab = await file.arrayBuffer();
         const zip = await JSZip.loadAsync(ab);
         if (ext === 'docx') {

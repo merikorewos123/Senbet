@@ -55,9 +55,7 @@ import {
   syncDepartmentsRegistry,
 } from '../../utils/school';
 import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
-const MediaPreviewModal = React.lazy(() =>
-  import('../MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal }))
-);
+import { MediaPreviewModal } from '../MediaPreviewModal';
 import type {
   DepartmentRecord,
   DirectMessageRecord,
@@ -1510,19 +1508,17 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
       )}
 
       {previewTarget && (
-        <React.Suspense fallback={null}>
-          <MediaPreviewModal
-            isOpen={true}
-            onClose={() => setPreviewTarget(null)}
-            title={previewTarget.title}
-            description={previewTarget.description}
-            fileType={previewTarget.fileType}
-            fileUrl={previewTarget.fileUrl}
-            fileName={previewTarget.fileName}
-            entityKind="message"
-            entityId={previewTarget.id}
-          />
-        </React.Suspense>
+        <MediaPreviewModal
+          isOpen={true}
+          onClose={() => setPreviewTarget(null)}
+          title={previewTarget.title}
+          description={previewTarget.description}
+          fileType={previewTarget.fileType}
+          fileUrl={previewTarget.fileUrl}
+          fileName={previewTarget.fileName}
+          entityKind="message"
+          entityId={previewTarget.id}
+        />
       )}
     </div>
   );

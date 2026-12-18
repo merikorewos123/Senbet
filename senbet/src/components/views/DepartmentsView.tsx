@@ -37,12 +37,8 @@ import type {
   SubDepartment,
   UserRecord,
 } from '../../types';
-const MediaPreviewModal = React.lazy(() =>
-  import('../MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal }))
-);
-const UploadStudio = React.lazy(() =>
-  import('../UploadStudio').then((m) => ({ default: m.UploadStudio }))
-);
+import { MediaPreviewModal } from '../MediaPreviewModal';
+import { UploadStudio } from '../UploadStudio';
 
 interface MaterialGroup {
   key: string;
@@ -723,21 +719,13 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       {subTab === 'materials' && (
         <div className="space-y-6">
           {(isDeptHead || isAdmin) && (
-            <React.Suspense
-              fallback={
-                <div className="glass-card rounded-2xl p-6 text-center text-xs text-white/75">
-                  መጫኛ ስቱዲዮ በመክፈት ላይ...
-                </div>
-              }
-            >
-              <UploadStudio
-                mode="materials"
-                currentUser={currentUser}
-                departments={departments}
-                deptPermission={currentDeptPerm}
-                onBatchCommitted={handleMaterialsBatchCommitted}
-              />
-            </React.Suspense>
+            <UploadStudio
+              mode="materials"
+              currentUser={currentUser}
+              departments={departments}
+              deptPermission={currentDeptPerm}
+              onBatchCommitted={handleMaterialsBatchCommitted}
+            />
           )}
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -1097,73 +1085,71 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
         };
 
         return (
-          <React.Suspense fallback={null}>
-            <MediaPreviewModal
-              isOpen={true}
-              onClose={() => setPreviewItem(null)}
-              title={previewItem.title}
-              description={previewItem.description}
-              fileType={previewItem.fileType}
-              fileUrl={previewItem.fileUrl}
-              fileName={previewItem.fileName}
-              fileSize={previewItem.fileSize ?? null}
-              entityKind={previewItem.entityKind}
-              entityId={previewItem.entityId}
-              telegramParts={previewItem.telegramParts}
-              sha256Hash={previewItem.sha256Hash ?? null}
-              remoteChannelId={previewItem.remoteChannelId ?? null}
-              remoteMsgId={previewItem.remoteMsgId ?? null}
-              previewMsgId={previewItem.previewMsgId ?? null}
-              previewCompanionUrl={previewItem.previewCompanionUrl ?? null}
-              canDelete={modalCanDelete}
-              onDelete={
-                modalCanDelete
-                  ? async () => {
-                      await apiFetch(`/api/dept-materials/${previewItem.entityId}`, { method: 'DELETE' });
-                      setMaterials((prev) => prev.filter((m) => m && m.id !== previewItem.entityId));
-                      setPreviewItem(null);
+          <MediaPreviewModal
+            isOpen={true}
+            onClose={() => setPreviewItem(null)}
+            title={previewItem.title}
+            description={previewItem.description}
+            fileType={previewItem.fileType}
+            fileUrl={previewItem.fileUrl}
+            fileName={previewItem.fileName}
+            fileSize={previewItem.fileSize ?? null}
+            entityKind={previewItem.entityKind}
+            entityId={previewItem.entityId}
+            telegramParts={previewItem.telegramParts}
+            sha256Hash={previewItem.sha256Hash ?? null}
+            remoteChannelId={previewItem.remoteChannelId ?? null}
+            remoteMsgId={previewItem.remoteMsgId ?? null}
+            previewMsgId={previewItem.previewMsgId ?? null}
+            previewCompanionUrl={previewItem.previewCompanionUrl ?? null}
+            canDelete={modalCanDelete}
+            onDelete={
+              modalCanDelete
+                ? async () => {
+                    await apiFetch(`/api/dept-materials/${previewItem.entityId}`, { method: 'DELETE' });
+                    setMaterials((prev) => prev.filter((m) => m && m.id !== previewItem.entityId));
+                    setPreviewItem(null);
+                  }
+                : undefined
+            }
+            parts={previewItem.materialParts?.map((p) => ({
+              id: p.id,
+              label: p.partLabel || p.partFilename || p.fileName,
+              fileName: p.partFilename || p.fileName,
+              fileUrl: p.fileUrl,
+            }))}
+            onSelectPart={(partId) => {
+              const next = previewItem.materialParts?.find((p) => p.id === partId);
+              if (next) openMat(next, previewItem.materialParts);
+            }}
+            onPrevItem={
+              partsList.length > 1 && activePartIdx > 0
+                ? () => openMat(partsList[activePartIdx - 1], partsList)
+                : flatIdx > 0
+                  ? () => {
+                      const prevG = materialGroups[flatIdx - 1];
+                      openMat(prevG.primary, prevG.isMultiPart ? prevG.parts : undefined);
                     }
                   : undefined
-              }
-              parts={previewItem.materialParts?.map((p) => ({
-                id: p.id,
-                label: p.partLabel || p.partFilename || p.fileName,
-                fileName: p.partFilename || p.fileName,
-                fileUrl: p.fileUrl,
-              }))}
-              onSelectPart={(partId) => {
-                const next = previewItem.materialParts?.find((p) => p.id === partId);
-                if (next) openMat(next, previewItem.materialParts);
-              }}
-              onPrevItem={
-                partsList.length > 1 && activePartIdx > 0
-                  ? () => openMat(partsList[activePartIdx - 1], partsList)
-                  : flatIdx > 0
-                    ? () => {
-                        const prevG = materialGroups[flatIdx - 1];
-                        openMat(prevG.primary, prevG.isMultiPart ? prevG.parts : undefined);
-                      }
-                    : undefined
-              }
-              onNextItem={
-                partsList.length > 1 && activePartIdx >= 0 && activePartIdx < partsList.length - 1
-                  ? () => openMat(partsList[activePartIdx + 1], partsList)
-                  : flatIdx >= 0 && flatIdx < materialGroups.length - 1
-                    ? () => {
-                        const nextG = materialGroups[flatIdx + 1];
-                        openMat(nextG.primary, nextG.isMultiPart ? nextG.parts : undefined);
-                      }
-                    : undefined
-              }
-              itemIndexLabel={
-                partsList.length > 1 && activePartIdx >= 0
-                  ? `Part ${activePartIdx + 1} / ${partsList.length}`
-                  : flatIdx >= 0
-                    ? `${flatIdx + 1} / ${materialGroups.length}`
-                    : undefined
-              }
-            />
-          </React.Suspense>
+            }
+            onNextItem={
+              partsList.length > 1 && activePartIdx >= 0 && activePartIdx < partsList.length - 1
+                ? () => openMat(partsList[activePartIdx + 1], partsList)
+                : flatIdx >= 0 && flatIdx < materialGroups.length - 1
+                  ? () => {
+                      const nextG = materialGroups[flatIdx + 1];
+                      openMat(nextG.primary, nextG.isMultiPart ? nextG.parts : undefined);
+                    }
+                  : undefined
+            }
+            itemIndexLabel={
+              partsList.length > 1 && activePartIdx >= 0
+                ? `Part ${activePartIdx + 1} / ${partsList.length}`
+                : flatIdx >= 0
+                  ? `${flatIdx + 1} / ${materialGroups.length}`
+                  : undefined
+            }
+          />
         );
       })()}
     </div>

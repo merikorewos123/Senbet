@@ -35,87 +35,33 @@ export function setStoredToken(token: string | null) {
   }
 }
 
-function createHttpError(message: string, status?: number, retryable = false): Error {
-  const err = new Error(message) as Error & { status?: number; retryable?: boolean };
-  if (status != null) err.status = status;
-  err.retryable = retryable;
-  return err;
-}
-
-function isRetryableUploadError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const anyErr = err as { status?: number; retryable?: boolean; message?: string };
-  if (anyErr.retryable) return true;
-  if (anyErr.status != null && [408, 429, 502, 503, 504].includes(Number(anyErr.status))) return true;
-  const msg = String(anyErr.message || '');
-  return /HTTP\s*(429|502|503|504)|ኔትወርክ|ጊዜው አልፏል|መጨናነቅ|network|timeout|Failed to fetch/i.test(msg);
-}
-
-export function shouldAutoFallbackToPortal(err: unknown): boolean {
-  if (!err) return false;
-  const anyErr = err as { status?: number; message?: string; name?: string };
-  const msg = String(anyErr?.message || err || '');
-  if (!msg && anyErr?.status == null) return false;
-  if (/^(Paused|Cancelled|Aborted)$/i.test(msg) || /Paused|Cancelled|abort/i.test(msg) || anyErr?.name === 'AbortError') {
-    return false;
-  }
-  const status = anyErr?.status != null ? Number(anyErr.status) : null;
-  if (status !== null && [400, 401, 403, 413, 415].includes(status)) {
-    return false;
-  }
-  if (/የደህንነት ገደብ|ፈቃድ የለዎትም|አልተፈቀደም|ከተፈቀደው ገደብ|ባዶ ያልሆነ|ትክክለኛ PDF|ትክክለኛ የ|Base64/i.test(msg)) {
-    return false;
-  }
-  if (status !== null && [404, 408, 429, 500, 502, 503, 504].includes(status)) {
-    return true;
-  }
-  return /HTTP\s*(404|408|429|500|502|503|504)|Error\s*1102|CORS|network|timeout|Failed to fetch|ኔትወርክ|ጊዜው አልፏል|መጨናነቅ|አገልጋይ|TeleDrive|TeleCloud|Google Drive|MTProto|አልነቃም|አልተዋቀረም|አልተቻለም|አልተነበበም|HTML ምላሽ/i.test(
-    msg
-  );
-}
-
 export async function apiFetch<T = any>(
   url: string,
-  options: RequestInit & { retryOnTransient?: boolean } = {}
+  options: RequestInit = {}
 ): Promise<T> {
-  const { retryOnTransient = false, ...fetchOptions } = options;
   const token = getStoredToken();
-  const headers = new Headers(fetchOptions.headers || {});
+  const headers = new Headers(options.headers || {});
 
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
+  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json');
   }
 
-  const method = String(fetchOptions.method || 'GET').toUpperCase();
+  const method = String(options.method || 'GET').toUpperCase();
   const canRetryGet = method === 'GET' || method === 'HEAD';
-  const canRetry = canRetryGet || retryOnTransient;
-  const maxAttempts = canRetry ? 3 : 1;
+  const maxAttempts = canRetryGet ? 2 : 1;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        ...fetchOptions,
-        headers,
-      });
-    } catch (fetchErr) {
-      if (canRetry && attempt < maxAttempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
-        continue;
-      }
-      throw createHttpError(
-        (fetchErr as Error)?.message || 'የኔትወርክ ግንኙነት ተቋርጧል። እባክዎ እንደገና ይሞክሩ።',
-        undefined,
-        true
-      );
-    }
+    const res = await fetch(url, {
+      ...options,
+      headers,
+    });
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const rawText = await res.text().catch(() => '');
@@ -126,11 +72,11 @@ export async function apiFetch<T = any>(
       /^<html[\s>]/i.test(trimmedText);
 
     if (
-      canRetry &&
+      canRetryGet &&
       attempt < maxAttempts - 1 &&
-      (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504 || (res.ok && looksHtml))
+      (res.status === 502 || res.status === 503 || res.status === 504 || (res.ok && looksHtml))
     ) {
-      await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+      await new Promise((resolve) => setTimeout(resolve, 450));
       continue;
     }
 
@@ -146,25 +92,17 @@ export async function apiFetch<T = any>(
     }
 
     if (!res.ok) {
-      const retryableStatus = [408, 429, 502, 503, 504].includes(res.status);
       if (data && typeof data.error === 'string' && data.error.trim()) {
         const traceSuffix = data.traceId ? ` [Trace: ${data.traceId}]` : '';
-        throw createHttpError(`${data.error}${traceSuffix}`, res.status, Boolean(data.retryable || retryableStatus));
+        throw new Error(`${data.error}${traceSuffix}`);
       }
       if (res.status === 413) {
-        throw createHttpError('የፋይሉ መጠን ለፋይሉ አይነት ከተፈቀደው ገደብ በልጧል።', res.status, false);
-      }
-      if (res.status === 503) {
-        throw createHttpError(
-          'የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።',
-          res.status,
-          true
-        );
+        throw new Error('የፋይሉ መጠን ለፋይሉ አይነት ከተፈቀደው ገደብ በልጧል።');
       }
       if (res.status === 502 || res.status === 504) {
-        throw createHttpError('የአገልጋይ ግንኙነት ጊዜው አልፏል ወይም ተቋርጧል። እባክዎ እንደገና ይሞክሩ።', res.status, true);
+        throw new Error('የአገልጋይ ግንኙነት ጊዜው አልፏል ወይም ተቋርጧል። እባክዎ እንደገና ይሞክሩ።');
       }
-      throw createHttpError(`የአገልጋይ ስህተት (HTTP ${res.status}) ተከስቷል።`, res.status, retryableStatus);
+      throw new Error(`የአገልጋይ ስህተት (HTTP ${res.status}) ተከስቷል።`);
     }
 
     if (jsonParseFailed && res.status !== 204) {
@@ -413,12 +351,8 @@ export async function preFlightValidateFile(file: File): Promise<string | null> 
 function uploadFormDataWithProgress(
   url: string,
   form: FormData,
-  onProgress: (loaded: number, total: number) => void,
-  signal?: AbortSignal
+  onProgress: (loaded: number, total: number) => void
 ): Promise<any> {
-  if (signal?.aborted) {
-    return Promise.reject(new Error('Paused'));
-  }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
@@ -426,38 +360,14 @@ function uploadFormDataWithProgress(
     const token = getStoredToken();
     if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
     xhr.setRequestHeader('Accept', 'application/json');
-
-    const cleanup = () => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-    };
-    const onAbort = () => {
-      cleanup();
-      try {
-        xhr.abort();
-      } catch {
-        // ignore
-      }
-      reject(new Error('Paused'));
-    };
-    if (signal) {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
         onProgress(event.loaded, event.total);
       }
     };
-    xhr.onerror = () => {
-      cleanup();
-      reject(createHttpError('የኔትወርክ ግንኙነት ተቋርጧል። እባክዎ እንደገና ይሞክሩ።', undefined, true));
-    };
-    xhr.ontimeout = () => {
-      cleanup();
-      reject(createHttpError('የፋይል መጫኛ ጊዜው አልፏል።', 504, true));
-    };
+    xhr.onerror = () => reject(new Error('የኔትወርክ ግንኙነት ተቋርጧል። እባክዎ እንደገና ይሞክሩ።'));
+    xhr.ontimeout = () => reject(new Error('የፋይል መጫኛ ጊዜው አልፏል።'));
     xhr.onload = () => {
-      cleanup();
       const trimmed = (xhr.responseText || '').replace(/^\uFEFF/, '').trim();
       let data: any = null;
       try {
@@ -466,34 +376,19 @@ function uploadFormDataWithProgress(
         data = null;
       }
       if (xhr.status < 200 || xhr.status >= 300) {
-        const retryableStatus = [408, 429, 502, 503, 504].includes(xhr.status);
         if (typeof data?.error === 'string' && data.error.trim()) {
-          reject(createHttpError(data.error, xhr.status, Boolean(data?.retryable || retryableStatus)));
+          reject(new Error(data.error));
         } else if (xhr.status === 413) {
-          reject(createHttpError('የፋይሉ መጠን ለፋይሉ አይነት ከተፈቀደው ገደብ በልጧል።', xhr.status, false));
-        } else if (xhr.status === 503) {
-          reject(
-            createHttpError(
-              'የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።',
-              xhr.status,
-              true
-            )
-          );
+          reject(new Error('የፋይሉ መጠን ለፋይሉ አይነት ከተፈቀደው ገደብ በልጧል።'));
         } else if (xhr.status === 502 || xhr.status === 504) {
-          reject(
-            createHttpError(
-              'የማከማቻ አገልግሎት ጊዜው አልፏል ወይም ምላሽ አልሰጠም። እባክዎ እንደገና ይሞክሩ።',
-              xhr.status,
-              true
-            )
-          );
+          reject(new Error('የማከማቻ አገልግሎት ጊዜው አልፏል ወይም ምላሽ አልሰጠም። እባክዎ እንደገና ይሞክሩ።'));
         } else {
-          reject(createHttpError('የአገልጋይ ስህተት (HTTP ' + xhr.status + ') ተከስቷል።', xhr.status, retryableStatus));
+          reject(new Error('የአገልጋይ ስህተት (HTTP ' + xhr.status + ') ተከስቷል።'));
         }
         return;
       }
       if (!data || typeof data !== 'object') {
-        reject(createHttpError('የአገልጋዩ ምላሽ በትክክል አልተነበበም። እባክዎ እንደገና ይሞክሩ።', xhr.status, true));
+        reject(new Error('የአገልጋዩ ምላሽ በትክክል አልተነበበም። እባክዎ እንደገና ይሞክሩ።'));
         return;
       }
       resolve(data);
@@ -524,9 +419,6 @@ export interface UploadServerConfig {
   telecloudMaxFileBytes: number;
   serverMediaSplit: boolean;
   driveCount: number;
-  runtime?: 'cloudflare-worker' | 'node';
-  workerSafeChunkBytes?: number;
-  recommendedChunkConcurrency?: number;
 }
 
 export type UploadConfigInfo = UploadServerConfig;
@@ -567,9 +459,6 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
           telecloudMaxFileBytes: Number(res?.telecloudMaxFileBytes || TELECLOUD_MAX_FILE_BYTES),
           serverMediaSplit: Boolean(res?.serverMediaSplit),
           driveCount: Number(res?.driveCount || 0),
-          runtime: res?.runtime === 'cloudflare-worker' ? 'cloudflare-worker' : 'node',
-          workerSafeChunkBytes: Number(res?.workerSafeChunkBytes || SINGLE_UPLOAD_LIMIT),
-          recommendedChunkConcurrency: Number(res?.recommendedChunkConcurrency || (res?.runtime === 'cloudflare-worker' ? 1 : 3)),
         }))
         .catch(() => {
           cachedUploadConfigs.delete(cacheKey);
@@ -587,9 +476,6 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
             telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
             serverMediaSplit: false,
             driveCount: 0,
-            runtime: 'node' as const,
-            workerSafeChunkBytes: SINGLE_UPLOAD_LIMIT,
-            recommendedChunkConcurrency: 1,
           };
         })
     );
@@ -658,8 +544,6 @@ export interface UploadStorageOptions {
   skipTelegram?: boolean;
   telegramSegmented?: boolean;
   forMessage?: boolean;
-  signal?: AbortSignal;
-  forcePortalFallback?: boolean;
 }
 
 async function computeSmallSha256Hex(file: File): Promise<string> {
@@ -692,12 +576,8 @@ export async function uploadFileToTeleDrive(
       uploadId: string;
       chunkSize: number;
       totalChunks: number;
-      recommendedConcurrency?: number;
-      runtime?: 'cloudflare-worker' | 'node';
     }>('/api/files/teledrive/upload-init', {
       method: 'POST',
-      retryOnTransient: true,
-      signal: options?.signal,
       body: JSON.stringify({
         uploadId,
         originalFileName: file.name,
@@ -709,115 +589,44 @@ export async function uploadFileToTeleDrive(
       }),
     });
 
-    const isWorkerRuntime = init?.runtime === 'cloudflare-worker' || cfg?.runtime === 'cloudflare-worker';
-    const chunkSize = Number(init?.chunkSize || (isWorkerRuntime ? 1024 * 1024 : TELEDRIVE_CHUNK_BYTES));
+    const chunkSize = Number(init?.chunkSize || TELEDRIVE_CHUNK_BYTES);
     const totalChunks = Math.max(1, Number(init?.totalChunks || Math.ceil(file.size / chunkSize)));
-    const chunkLoaded = new Array<number>(totalChunks).fill(0);
-    let nextChunk = 0;
-    let completedCount = 0;
-    let maxBytesReported = 0;
-    let aborted = false;
+    let uploadedBytes = 0;
 
-    const initialConcurrency = Math.max(
-      1,
-      Math.min(3, Number(init?.recommendedConcurrency || (isWorkerRuntime ? 1 : 3)), totalChunks)
-    );
-    let maxAllowedConcurrency = initialConcurrency;
-    let activeWorkersCount = 0;
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const slice = file.slice(start, end, mimeType);
 
-    const emitChunkProgress = (chunkIdx: number, loadedForChunk: number, chunkLen: number, customStatus?: string) => {
-      chunkLoaded[chunkIdx] = Math.min(chunkLen, Math.max(chunkLoaded[chunkIdx], loadedForChunk));
-      const summed = Math.min(file.size, chunkLoaded.reduce((acc, v) => acc + v, 0));
-      if (summed > maxBytesReported) maxBytesReported = summed;
-      const pct = Math.min(94, Math.max(2, Math.round((maxBytesReported / Math.max(1, file.size)) * 94)));
-      onProgress?.(
-        pct,
-        maxBytesReported,
-        file.size,
-        customStatus || `ፋይሉን በTeleDrive በመጫን ላይ (${completedCount}/${totalChunks})...`
-      );
-    };
-
-    const workers = Array.from({ length: initialConcurrency }, async (_, workerIdx) => {
-      while (!aborted) {
-        if (options?.signal?.aborted) {
-          aborted = true;
-          throw new Error('Paused');
-        }
-        // If throttled due to 503/502, extra workers yield cleanly so concurrency steps down to 1
-        if (workerIdx >= maxAllowedConcurrency) return;
-        const chunkIndex = nextChunk++;
-        if (chunkIndex >= totalChunks) return;
-        const start = chunkIndex * chunkSize;
-        const end = Math.min(file.size, start + chunkSize);
-        const slice = file.slice(start, end, mimeType);
-
-        activeWorkersCount += 1;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          let lastErr: unknown = null;
-          const maxRetries = 6;
-          for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-            if (aborted || options?.signal?.aborted) {
-              throw new Error('Paused');
-            }
-            try {
-              const form = new FormData();
-              form.append('uploadId', uploadId);
-              form.append('chunkIndex', String(chunkIndex));
-              form.append('file', slice, file.name);
-              await uploadFormDataWithProgress(
-                '/api/files/teledrive/upload-chunk',
-                form,
-                (loaded) => {
-                  emitChunkProgress(chunkIndex, loaded, slice.size);
-                },
-                options?.signal
-              );
-              lastErr = null;
-              break;
-            } catch (e) {
-              lastErr = e;
-              chunkLoaded[chunkIndex] = 0;
-              if (options?.signal?.aborted || /Paused|Cancelled|abort/i.test(String((e as Error)?.message || ''))) {
-                throw e;
-              }
-              const retryable = isRetryableUploadError(e);
-              if (retryable) {
-                maxAllowedConcurrency = 1;
-              }
-              if (!retryable || attempt >= maxRetries - 1) {
-                break;
-              }
-              const backoffMs = Math.min(10_000, 750 * Math.pow(2, attempt)) + Math.round(Math.random() * 250);
-              emitChunkProgress(
-                chunkIndex,
-                0,
-                slice.size,
-                `አገልጋዩ ተጨናንቋል — ክፍል ${chunkIndex + 1}/${totalChunks} ዳግም በመሞከር ላይ (${attempt + 1}/${maxRetries - 1})...`
-              );
-              await new Promise((resolve) => setTimeout(resolve, backoffMs));
-            }
-          }
-          if (lastErr) {
-            aborted = true;
-            throw lastErr;
-          }
-          completedCount += 1;
-          emitChunkProgress(chunkIndex, slice.size, slice.size);
-        } finally {
-          activeWorkersCount = Math.max(0, activeWorkersCount - 1);
+          const form = new FormData();
+          form.append('uploadId', uploadId);
+          form.append('chunkIndex', String(chunkIndex));
+          form.append('file', slice, file.name);
+          await uploadFormDataWithProgress('/api/files/teledrive/upload-chunk', form, (loaded) => {
+            const currentBytes = Math.min(file.size, uploadedBytes + Math.min(slice.size, loaded));
+            const pct = Math.min(93, Math.max(2, Math.round((currentBytes / Math.max(1, file.size)) * 93)));
+            onProgress?.(pct, currentBytes, file.size, `ፋይሉን በTeleDrive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})...`);
+          });
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (attempt < 1) await new Promise((resolve) => setTimeout(resolve, 600));
         }
       }
-    });
-
-    await Promise.all(workers);
+      if (lastErr) throw lastErr;
+      uploadedBytes += slice.size;
+      const pct = Math.min(94, Math.max(3, Math.round((uploadedBytes / Math.max(1, file.size)) * 94)));
+      onProgress?.(pct, uploadedBytes, file.size, `ፋይሉን በTeleDrive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})...`);
+    }
 
     onProgress?.(96, file.size, file.size, 'ፋይሉን በTeleDrive ቻናል ላይ በማጠናቀቅ ላይ...');
     const sha256Hash = await computeSmallSha256Hex(file);
     const completed = await apiFetch<any>('/api/files/teledrive/upload-complete', {
       method: 'POST',
-      retryOnTransient: true,
-      signal: options?.signal,
       body: JSON.stringify({ uploadId, sha256Hash }),
     });
     onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleDrive በቋሚነት ተቀምጧል (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል)።');
@@ -848,15 +657,10 @@ export async function uploadFileToTeleDrive(
   if (options?.forMessage) form.append('forMessage', '1');
   form.append('file', file, file.name);
 
-  const res = await uploadFormDataWithProgress(
-    '/api/files/teledrive/upload',
-    form,
-    (loaded, total) => {
-      const pct = Math.min(95, Math.max(5, Math.round((loaded / Math.max(1, total)) * 95)));
-      onProgress?.(pct, loaded, total, 'ፋይሉን በTeleDrive በመጫን ላይ...');
-    },
-    options?.signal
-  );
+  const res = await uploadFormDataWithProgress('/api/files/teledrive/upload', form, (loaded, total) => {
+    const pct = Math.min(95, Math.max(5, Math.round((loaded / Math.max(1, total)) * 95)));
+    onProgress?.(pct, loaded, total, 'ፋይሉን በTeleDrive በመጫን ላይ...');
+  });
   onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleDrive በቋሚነት ተቀምጧል (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል)።');
   return {
     uploadId: String(res?.uploadId || uploadId),
@@ -962,75 +766,51 @@ export async function uploadFileToTeleCloudDirect(
   const partSize = init.partSize || 64 * 1024 * 1024;
   const totalParts = init.totalParts || Math.ceil(file.size / partSize);
   const completedParts: Array<{ partNumber: number; etag: string }> = [];
-  const partLoaded = new Array<number>(totalParts).fill(0);
-  let nextPart = 1;
-  let finishedParts = 0;
-  let maxBytesReported = 0;
-  let aborted = false;
+  let completedBytes = 0;
 
-  const emitPartProgress = (partIdx: number, loadedForPart: number, partLen: number) => {
-    partLoaded[partIdx] = Math.min(partLen, Math.max(partLoaded[partIdx], loadedForPart));
-    const summed = Math.min(file.size, partLoaded.reduce((acc, v) => acc + v, 0));
-    if (summed > maxBytesReported) maxBytesReported = summed;
-    const pct = Math.min(96, Math.round((maxBytesReported / Math.max(1, file.size)) * 96));
-    onProgress?.(
-      pct,
-      maxBytesReported,
-      file.size,
-      `ሙሉ ፋይሉን ወደ TeleCloud በመጫን ላይ (${finishedParts}/${totalParts})`
-    );
-  };
-
-  const partWorkers = Array.from({ length: Math.min(3, totalParts) }, async () => {
-    while (!aborted) {
-      const partNumber = nextPart++;
-      if (partNumber > totalParts) return;
-      const start = (partNumber - 1) * partSize;
-      const end = Math.min(start + partSize, file.size);
-      const slice = file.slice(start, end);
-      const signed = await apiFetch<{ presignedUrl: string }>('/api/files/telecloud/sign-part', {
-        method: 'POST',
-        body: JSON.stringify({
-          uploadId: init.uploadId,
-          partNumber,
-          forMessage: Boolean(options?.forMessage),
-        }),
-      });
-      let partEtag = '';
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (aborted) return;
-        try {
-          const res = await putBlobToPresignedS3Url(signed.presignedUrl, slice, undefined, (loaded) => {
-            emitPartProgress(partNumber - 1, loaded, slice.size);
-          });
-          partEtag = res.etag;
-          lastErr = null;
-          break;
-        } catch (err) {
-          lastErr = err;
-          partLoaded[partNumber - 1] = 0;
-          if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-        }
+  for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+    const start = (partNumber - 1) * partSize;
+    const end = Math.min(start + partSize, file.size);
+    const slice = file.slice(start, end);
+    const signed = await apiFetch<{ presignedUrl: string }>('/api/files/telecloud/sign-part', {
+      method: 'POST',
+      body: JSON.stringify({
+        uploadId: init.uploadId,
+        partNumber,
+        forMessage: Boolean(options?.forMessage),
+      }),
+    });
+    let partEtag = '';
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await putBlobToPresignedS3Url(signed.presignedUrl, slice, undefined, (loaded) => {
+          const totalLoaded = Math.min(file.size, completedBytes + loaded);
+          const pct = Math.min(96, Math.round((totalLoaded / Math.max(1, file.size)) * 96));
+          onProgress?.(
+            pct,
+            totalLoaded,
+            file.size,
+            `ሙሉ ፋይሉን ወደ TeleCloud በመጫን ላይ (${partNumber}/${totalParts})`
+          );
+        });
+        partEtag = res.etag;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
       }
-      if (lastErr) {
-        aborted = true;
-        throw lastErr;
-      }
-      if (!partEtag) {
-        aborted = true;
-        throw new Error(
-          `TeleCloud Multipart ክፍል ${partNumber} ETag አልመለሰም (በTeleCloud Bucket CORS ውስጥ ExposeHeaders: ETag መጨመሩን ያረጋግጡ)።`
-        );
-      }
-      finishedParts += 1;
-      emitPartProgress(partNumber - 1, slice.size, slice.size);
-      completedParts.push({ partNumber, etag: partEtag });
     }
-  });
-
-  await Promise.all(partWorkers);
-  completedParts.sort((a, b) => a.partNumber - b.partNumber);
+    if (lastErr) throw lastErr;
+    if (!partEtag) {
+      throw new Error(
+        `TeleCloud Multipart ክፍል ${partNumber} ETag አልመለሰም (በTeleCloud Bucket CORS ውስጥ ExposeHeaders: ETag መጨመሩን ያረጋግጡ)።`
+      );
+    }
+    completedParts.push({ partNumber, etag: partEtag });
+    completedBytes = end;
+  }
 
   onProgress?.(97, file.size, file.size, 'የTeleCloud Multipart Uploadን በማጠናቀቅ ላይ...');
   const completed = await apiFetch<StoredFileUploadResult>('/api/files/telecloud/complete', {
@@ -1153,214 +933,104 @@ export async function uploadFileToStorage(
   const validationError = validateUploadFile(file);
   if (validationError) throw new Error(validationError);
 
-  const cfg = await getUploadConfig(options?.forMessage ? 'message' : undefined).catch(() => null);
-  const isWorkerRuntime = cfg?.runtime === 'cloudflare-worker';
-  const effectiveChunkSize = isWorkerRuntime
-    ? Math.max(256 * 1024, Math.min(SINGLE_UPLOAD_LIMIT, cfg?.workerSafeChunkBytes || 1024 * 1024))
-    : SINGLE_UPLOAD_LIMIT;
-  const effectiveThreshold = isWorkerRuntime ? Math.min(CHUNK_THRESHOLD, effectiveChunkSize) : CHUNK_THRESHOLD;
   const uploadId = crypto.randomUUID();
   const mimeType = file.type || 'application/octet-stream';
-  const totalChunks = file.size > effectiveThreshold ? Math.ceil(file.size / effectiveChunkSize) : 1;
-  const usePortalFallback = Boolean(options?.forcePortalFallback);
+  const totalChunks = file.size > CHUNK_THRESHOLD ? Math.ceil(file.size / SINGLE_UPLOAD_LIMIT) : 1;
+  onProgress?.(0, 0, file.size, 'ወደ Google Drive ለመጫን በማዘጋጀት ላይ...');
 
-  try {
-    onProgress?.(
-      0,
-      0,
-      file.size,
-      usePortalFallback ? 'በተለዋጭ የፖርታል/Telegram ማከማቻ በመጫን ላይ...' : 'ወደ ማከማቻ ለመጫን በማዘጋጀት ላይ...'
-    );
+  const uploadedDirectly = await tryDirectDriveUpload(file, uploadId, mimeType, onProgress, options);
+  if (uploadedDirectly) {
+    await triggerTelegramRelay(uploadId, file, options);
+    onProgress?.(100, file.size, file.size, 'ፋይሉ ወደ Google Drive ተጭኗል።');
+    return { uploadId, originalFileName: file.name, mimeType };
+  }
 
-    if (!usePortalFallback) {
-      const uploadedDirectly = await tryDirectDriveUpload(file, uploadId, mimeType, onProgress, options);
-      if (uploadedDirectly) {
-        await triggerTelegramRelay(uploadId, file, options);
-        onProgress?.(100, file.size, file.size, 'ፋይሉ ወደ Google Drive ተጭኗል።');
-        return { uploadId, originalFileName: file.name, mimeType };
-      }
-    }
+  if (file.size <= CHUNK_THRESHOLD) {
+    const form = new FormData();
+    form.append('uploadId', uploadId);
+    form.append('chunkIndex', '0');
+    form.append('totalChunks', '1');
+    form.append('fileSize', String(file.size));
+    form.append('originalName', file.name);
+    form.append('mimeType', mimeType);
+    if (options?.deptId) form.append('deptId', options.deptId);
+    if (options?.grade != null && options.grade !== '') form.append('grade', String(options.grade));
+    if (options?.storageMode) form.append('storageMode', options.storageMode);
+    if (options?.skipTelegram) form.append('skipTelegram', 'true');
+    if (options?.forMessage) form.append('forMessage', '1');
+    form.append('file', file, file.name);
 
-    if (file.size <= effectiveThreshold) {
+    await uploadFormDataWithProgress('/api/files/upload', form, (loaded, total) => {
+      onProgress?.(Math.min(95, Math.round((loaded / total) * 95)), loaded, file.size, 'ሙሉ ፋይሉን ወደ Google Drive በመጫን ላይ...');
+    });
+    await triggerTelegramRelay(uploadId, file, options);
+    onProgress?.(100, file.size, file.size, 'ፋይሉ ወደ Google Drive ተጭኗል።');
+  } else {
+    let completedBytes = 0;
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * SINGLE_UPLOAD_LIMIT;
+      const end = Math.min(start + SINGLE_UPLOAD_LIMIT, file.size);
+      const chunk = file.slice(start, end, mimeType);
+      const chunkSize = chunk.size;
       const form = new FormData();
       form.append('uploadId', uploadId);
-      form.append('chunkIndex', '0');
-      form.append('totalChunks', '1');
+      form.append('chunkIndex', String(chunkIndex));
+      form.append('totalChunks', String(totalChunks));
+      form.append('chunkSize', String(SINGLE_UPLOAD_LIMIT));
       form.append('fileSize', String(file.size));
       form.append('originalName', file.name);
       form.append('mimeType', mimeType);
       if (options?.deptId) form.append('deptId', options.deptId);
       if (options?.grade != null && options.grade !== '') form.append('grade', String(options.grade));
-      if (options?.storageMode) form.append('storageMode', options.storageMode);
-      if (options?.skipTelegram) form.append('skipTelegram', 'true');
       if (options?.forMessage) form.append('forMessage', '1');
-      if (usePortalFallback) form.append('fallback', 'portal');
-      form.append('file', file, file.name);
+      form.append('file', chunk, file.name);
 
-      const uploadRes = await uploadFormDataWithProgress(
-        usePortalFallback ? '/api/files/upload?fallback=portal' : '/api/files/upload',
-        form,
-        (loaded, total) => {
-          onProgress?.(
-            Math.min(95, Math.round((loaded / total) * 95)),
-            loaded,
-            file.size,
-            usePortalFallback ? 'ፋይሉን በተለዋጭ ማከማቻ በመጫን ላይ...' : 'ፋይሉን በመጫን ላይ...'
-          );
-        },
-        options?.signal
-      );
-      if (uploadRes?.providerId !== 'PORTAL_KV' && uploadRes?.providerId !== 'TELEGRAM_BOT') {
-        await triggerTelegramRelay(uploadId, file, options);
-      }
-      onProgress?.(100, file.size, file.size, 'ፋይሉ ተጭኗል።');
-      return {
-        uploadId,
-        originalFileName: file.name,
-        mimeType,
-        providerId: uploadRes?.providerId ?? undefined,
-      };
-    } else {
-      const chunkLoaded = new Array<number>(totalChunks).fill(0);
-      let nextChunk = 0;
-      let completedCount = 0;
-      let maxBytesReported = 0;
-      let aborted = false;
-      // Sequential 1-by-1 chunks on Cloudflare Workers OR Google Drive resumable upload (required by Drive Content-Range order)
-      const initialStorageConcurrency = isWorkerRuntime || (cfg?.driveEnabled && !usePortalFallback) ? 1 : Math.min(3, totalChunks);
-      let maxStorageConcurrency = initialStorageConcurrency;
-
-      const emitStorageChunkProgress = (chunkIdx: number, loadedForChunk: number, chunkLen: number, customStatus?: string) => {
-        chunkLoaded[chunkIdx] = Math.min(chunkLen, Math.max(chunkLoaded[chunkIdx], loadedForChunk));
-        const summed = Math.min(file.size, chunkLoaded.reduce((acc, v) => acc + v, 0));
-        if (summed > maxBytesReported) maxBytesReported = summed;
-        onProgress?.(
-          Math.min(92, Math.round((maxBytesReported / file.size) * 92)),
-          maxBytesReported,
-          file.size,
-          customStatus || `ሙሉ ፋይሉን በመጫን ላይ (${completedCount}/${totalChunks})`
-        );
-      };
-
-      const storageWorkers = Array.from({ length: initialStorageConcurrency }, async (_, workerIdx) => {
-        while (!aborted) {
-          if (options?.signal?.aborted) {
-            aborted = true;
-            throw new Error('Paused');
-          }
-          if (workerIdx >= maxStorageConcurrency) return;
-          const chunkIndex = nextChunk++;
-          if (chunkIndex >= totalChunks) return;
-          const start = chunkIndex * effectiveChunkSize;
-          const end = Math.min(start + effectiveChunkSize, file.size);
-          const chunk = file.slice(start, end, mimeType);
-          const chunkSize = chunk.size;
-
-          let lastError: unknown;
-          const maxRetries = 6;
-          for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-            if (aborted || options?.signal?.aborted) {
-              throw new Error('Paused');
-            }
-            try {
-              const form = new FormData();
-              form.append('uploadId', uploadId);
-              form.append('chunkIndex', String(chunkIndex));
-              form.append('totalChunks', String(totalChunks));
-              form.append('chunkSize', String(effectiveChunkSize));
-              form.append('fileSize', String(file.size));
-              form.append('originalName', file.name);
-              form.append('mimeType', mimeType);
-              if (options?.deptId) form.append('deptId', options.deptId);
-              if (options?.grade != null && options.grade !== '') form.append('grade', String(options.grade));
-              if (options?.forMessage) form.append('forMessage', '1');
-              if (usePortalFallback) form.append('fallback', 'portal');
-              form.append('file', chunk, file.name);
-
-              await uploadFormDataWithProgress(
-                usePortalFallback ? '/api/files/upload-chunk?fallback=portal' : '/api/files/upload-chunk',
-                form,
-                (loaded) => {
-                  emitStorageChunkProgress(chunkIndex, loaded, chunkSize);
-                },
-                options?.signal
-              );
-              lastError = null;
-              break;
-            } catch (error) {
-              lastError = error;
-              chunkLoaded[chunkIndex] = 0;
-              if (options?.signal?.aborted || /Paused|Cancelled|abort/i.test(String((error as Error)?.message || ''))) {
-                throw error;
-              }
-              const retryable = isRetryableUploadError(error);
-              if (retryable) {
-                maxStorageConcurrency = 1;
-              }
-              if (!retryable || attempt >= maxRetries - 1) {
-                break;
-              }
-              const backoffMs = Math.min(10_000, 750 * Math.pow(2, attempt)) + Math.round(Math.random() * 250);
-              emitStorageChunkProgress(
-                chunkIndex,
-                0,
-                chunkSize,
-                `አገልጋዩ ተጨናንቋል — ክፍል ${chunkIndex + 1}/${totalChunks} ዳግም በመሞከር ላይ (${attempt + 1}/${maxRetries - 1})...`
-              );
-              await new Promise((resolve) => setTimeout(resolve, backoffMs));
-            }
-          }
-          if (lastError) {
-            aborted = true;
-            throw lastError;
-          }
-          completedCount += 1;
-          emitStorageChunkProgress(chunkIndex, chunkSize, chunkSize);
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await uploadFormDataWithProgress('/api/files/upload-chunk', form, (loaded) => {
+            const transferred = Math.min(file.size, completedBytes + Math.min(chunkSize, loaded));
+            onProgress?.(
+              Math.min(92, Math.round((transferred / file.size) * 92)),
+              transferred,
+              file.size,
+              `ሙሉ ፋይሉን ወደ Google Drive በመጫን ላይ (${chunkIndex + 1}/${totalChunks})`
+            );
+          });
+          lastError = null;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
         }
-      });
-
-      await Promise.all(storageWorkers);
-
-      onProgress?.(95, file.size, file.size, 'ሙሉ ፋይሉን በማጠናቀቅ ላይ...');
-      const finRes = await apiFetch<any>(
-        usePortalFallback ? '/api/files/finalize?fallback=portal' : '/api/files/finalize',
-        {
-          method: 'POST',
-          retryOnTransient: true,
-          signal: options?.signal,
-          body: JSON.stringify({
-            uploadId,
-            deptId: options?.deptId || undefined,
-            storageMode: usePortalFallback ? undefined : (options?.storageMode || 'both'),
-            skipTelegram: Boolean(options?.skipTelegram),
-            telegramSegmented: Boolean(options?.telegramSegmented),
-            forMessage: Boolean(options?.forMessage),
-            ...(usePortalFallback ? { fallback: 'portal' } : {}),
-          }),
-        }
-      );
-      if (finRes?.providerId !== 'PORTAL_KV' && finRes?.providerId !== 'TELEGRAM_BOT') {
-        await triggerTelegramRelay(uploadId, file, options);
       }
-      onProgress?.(100, file.size, file.size, 'ፋይሉ ተጭኗል።');
-      return {
+      if (lastError) throw lastError;
+      completedBytes = end;
+      onProgress?.(
+        Math.min(92, Math.round((completedBytes / file.size) * 92)),
+        completedBytes,
+        file.size,
+        `ወደ Google Drive ተልኳል (${chunkIndex + 1}/${totalChunks})`
+      );
+    }
+
+    onProgress?.(95, file.size, file.size, 'ሙሉ ፋይሉን በGoogle Drive ላይ በማጠናቀቅ ላይ...');
+    await apiFetch('/api/files/finalize', {
+      method: 'POST',
+      body: JSON.stringify({
         uploadId,
-        originalFileName: file.name,
-        mimeType,
-        providerId: finRes?.providerId ?? undefined,
-      };
-    }
-  } catch (err) {
-    if (!usePortalFallback && shouldAutoFallbackToPortal(err)) {
-      onProgress?.(0, 0, file.size, 'ወደ ተለዋጭ የፖርታል/Telegram ማከማቻ በመቀየር ላይ...');
-      return uploadFileToStorage(file, onProgress, {
-        ...options,
-        storageMode: 'both',
-        forcePortalFallback: true,
-      });
-    }
-    throw err;
+        deptId: options?.deptId || undefined,
+        storageMode: options?.storageMode || 'both',
+        skipTelegram: Boolean(options?.skipTelegram),
+        telegramSegmented: Boolean(options?.telegramSegmented),
+        forMessage: Boolean(options?.forMessage),
+      }),
+    });
+    await triggerTelegramRelay(uploadId, file, options);
+    onProgress?.(100, file.size, file.size, 'ፋይሉ ወደ Google Drive ተጭኗል።');
   }
+
+  return { uploadId, originalFileName: file.name, mimeType };
 }
 
 export interface ParallelUploadProgress {
@@ -1471,148 +1141,119 @@ export async function uploadOriginalAndTelegramSegments(
 
   // Path T: TeleDrive (Permanent storage until the uploader deletes it)
   if (useTeleDrive) {
-    try {
-      const stored = await uploadFileToTeleDrive(file, onProgress, {
-        ...options,
-        storageMode: 'teledrive',
-      });
-      return { ...stored, telegramPartCount: 0 };
-    } catch (tdErr) {
-      if (!shouldAutoFallbackToPortal(tdErr)) {
-        throw tdErr;
-      }
-      onProgress?.(0, 0, file.size, 'TeleDrive ስላልተሳካ ወደ ተለዋጭ ማከማቻ በመቀየር ላይ...');
-    }
+    const stored = await uploadFileToTeleDrive(file, onProgress, {
+      ...options,
+      storageMode: 'teledrive',
+    });
+    return { ...stored, telegramPartCount: 0 };
   }
 
   const useTeleCloud = Boolean(
-    cfg.telecloudEnabled && (provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' || (!cfg.driveEnabled && !cfg.teledriveEnabled) || useTeleDrive)
+    cfg.telecloudEnabled && (provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT' || (!cfg.driveEnabled && !cfg.teledriveEnabled))
   );
 
   // Path A: TeleCloud Primary / TeleCloud-Only (full unsplit original up to 2 GiB, never split into <=18MB!)
   if (useTeleCloud) {
-    try {
-      const validationErr = validateUploadFile(file, { allowLargeTelecloud: true });
-      if (validationErr) throw new Error(validationErr);
+    const validationErr = validateUploadFile(file, { allowLargeTelecloud: true });
+    if (validationErr) throw new Error(validationErr);
 
-      const isRedundantWithTelegram = provider === 'BOTH_REDUNDANT' && cfg.telegramEnabled && !options?.skipTelegram;
-      const stored = await uploadFileToTeleCloudDirect(
-        file,
-        (pct, loaded, total, status) => {
-          const scaled = isRedundantWithTelegram ? Math.round(pct * 0.7) : pct;
-          onProgress?.(scaled, loaded, total, status);
-        },
-        {
-          ...options,
-          storageMode: isRedundantWithTelegram ? 'both_redundant' : 'telecloud',
-          skipTelegram: !isRedundantWithTelegram,
-          telegramSegmented: isRedundantWithTelegram && file.size > TELEGRAM_POLICY_MAX_BYTES,
-        }
-      );
-
-      if (!isRedundantWithTelegram) {
-        return { ...stored, telegramPartCount: 0 };
-      }
-
-      // Secondary Telegram mirroring when BOTH_REDUNDANT is selected
-      if (file.size <= TELEGRAM_POLICY_MAX_BYTES) {
-        onProgress?.(85, file.size, file.size, 'ወደ Telegram Permanent Vault በማመሳሰል ላይ...');
-        const relayWarn = await triggerTelegramRelay(stored.uploadId, file, {
-          ...options,
-          storageMode: 'both_redundant',
-          skipTelegram: false,
-          telegramSegmented: false,
-        });
-        onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleCloud እና Telegram ተቀምጧል።');
-        return {
-          ...stored,
-          telegramPartCount: relayWarn ? 0 : 1,
-          ...(relayWarn ? { splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል፤ ግን Telegram ድጋፍ አልተሳካም: ${relayWarn}` } : {}),
-        };
-      }
-
-      const extension = file.name.toLowerCase().split('.').pop() || '';
-      const splitSupported = extension === 'pdf' || isMediaFile(file);
-      if (!splitSupported) {
-        onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
-        return {
-          ...stored,
-          telegramPartCount: 0,
-          splitWarning: 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል። ይህ ትልቅ ፋይል በገጽ/በጊዜ መከፈል ስለማይችል ወደ Telegram አልተላከም።',
-        };
-      }
-
-      let prepared: Awaited<ReturnType<typeof prepareUploadParts>>;
-      try {
-        prepared = await prepareUploadParts(file, (status, percent) => {
-          onProgress?.(70 + Math.round(percent * 0.1), file.size, file.size, status);
-        });
-      } catch (error) {
-        onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
-        return {
-          ...stored,
-          telegramPartCount: 0,
-          splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል፤ ግን ለTelegram መከፋፈል አልተቻለም: ${String((error as Error)?.message || error)}`,
-        };
-      }
-
-      let uploadedParts = 0;
-      for (let index = 0; index < prepared.parts.length; index += 1) {
-        const part = prepared.parts[index];
-        if (part.file.size <= 0 || part.file.size > MAX_PART_BYTES) {
-          return {
-            ...stored,
-            telegramPartCount: uploadedParts,
-            splitWarning: 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል። አንዱ ክፍል ከ18 MB በላይ ስለሆነ Telegram ማመሳሰል ቆሟል።',
-          };
-        }
-        const form = new FormData();
-        form.append('uploadId', stored.uploadId);
-        form.append('partIndex', String(index));
-        form.append('totalParts', String(prepared.parts.length));
-        form.append('partFilename', part.partFilename);
-        form.append('partLabel', part.partLabel || part.partFilename);
-        form.append('mimeType', part.file.type || 'application/octet-stream');
-        if (options?.forMessage) form.append('forMessage', '1');
-        form.append('file', part.file, part.partFilename);
-
-        try {
-          await uploadFormDataWithProgress('/api/files/upload-telegram-part', form, () => {
-            const pct = 80 + Math.round(((index + 1) / prepared.parts.length) * 20);
-            onProgress?.(pct, file.size, file.size, `Telegram ክፍል ${index + 1}/${prepared.parts.length} በመላክ ላይ...`);
-          });
-          uploadedParts += 1;
-        } catch (error) {
-          return {
-            ...stored,
-            telegramPartCount: uploadedParts,
-            splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል። Telegram ከ${prepared.parts.length} ውስጥ ${uploadedParts} ከላከ በኋላ ቆሟል: ${String((error as Error)?.message || error)}`,
-          };
-        }
-      }
-      onProgress?.(100, file.size, file.size, `ሙሉ ፋይሉ በTeleCloud እና ${uploadedParts} ክፍሎች በTelegram ተቀምጠዋል።`);
-      return { ...stored, telegramPartCount: uploadedParts };
-    } catch (tcErr) {
-      if (!shouldAutoFallbackToPortal(tcErr)) {
-        throw tcErr;
-      }
-      onProgress?.(0, 0, file.size, 'ወደ ተለዋጭ የፖርታል/Telegram ማከማቻ በመቀየር ላይ...');
-      const stored = await uploadFileToStorage(file, onProgress, {
+    const isRedundantWithTelegram = provider === 'BOTH_REDUNDANT' && cfg.telegramEnabled && !options?.skipTelegram;
+    const stored = await uploadFileToTeleCloudDirect(
+      file,
+      (pct, loaded, total, status) => {
+        const scaled = isRedundantWithTelegram ? Math.round(pct * 0.7) : pct;
+        onProgress?.(scaled, loaded, total, status);
+      },
+      {
         ...options,
-        storageMode: 'both',
-        forcePortalFallback: true,
-      });
+        storageMode: isRedundantWithTelegram ? 'both_redundant' : 'telecloud',
+        skipTelegram: !isRedundantWithTelegram,
+        telegramSegmented: isRedundantWithTelegram && file.size > TELEGRAM_POLICY_MAX_BYTES,
+      }
+    );
+
+    if (!isRedundantWithTelegram) {
       return { ...stored, telegramPartCount: 0 };
     }
-  }
 
-  if (useTeleDrive) {
-    const stored = await uploadFileToStorage(file, onProgress, {
-      ...options,
-      storageMode: 'both',
-      forcePortalFallback: true,
-    });
-    return { ...stored, telegramPartCount: 0 };
+    // Secondary Telegram mirroring when BOTH_REDUNDANT is selected
+    if (file.size <= TELEGRAM_POLICY_MAX_BYTES) {
+      onProgress?.(85, file.size, file.size, 'ወደ Telegram Permanent Vault በማመሳሰል ላይ...');
+      const relayWarn = await triggerTelegramRelay(stored.uploadId, file, {
+        ...options,
+        storageMode: 'both_redundant',
+        skipTelegram: false,
+        telegramSegmented: false,
+      });
+      onProgress?.(100, file.size, file.size, 'ፋይሉ በTeleCloud እና Telegram ተቀምጧል።');
+      return {
+        ...stored,
+        telegramPartCount: relayWarn ? 0 : 1,
+        ...(relayWarn ? { splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል፤ ግን Telegram ድጋፍ አልተሳካም: ${relayWarn}` } : {}),
+      };
+    }
+
+    const extension = file.name.toLowerCase().split('.').pop() || '';
+    const splitSupported = extension === 'pdf' || isMediaFile(file);
+    if (!splitSupported) {
+      onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
+      return {
+        ...stored,
+        telegramPartCount: 0,
+        splitWarning: 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል። ይህ ትልቅ ፋይል በገጽ/በጊዜ መከፈል ስለማይችል ወደ Telegram አልተላከም።',
+      };
+    }
+
+    let prepared: Awaited<ReturnType<typeof prepareUploadParts>>;
+    try {
+      prepared = await prepareUploadParts(file, (status, percent) => {
+        onProgress?.(70 + Math.round(percent * 0.1), file.size, file.size, status);
+      });
+    } catch (error) {
+      onProgress?.(100, file.size, file.size, 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል።');
+      return {
+        ...stored,
+        telegramPartCount: 0,
+        splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል፤ ግን ለTelegram መከፋፈል አልተቻለም: ${String((error as Error)?.message || error)}`,
+      };
+    }
+
+    let uploadedParts = 0;
+    for (let index = 0; index < prepared.parts.length; index += 1) {
+      const part = prepared.parts[index];
+      if (part.file.size <= 0 || part.file.size > MAX_PART_BYTES) {
+        return {
+          ...stored,
+          telegramPartCount: uploadedParts,
+          splitWarning: 'ሙሉ ፋይሉ በTeleCloud ተቀምጧል። አንዱ ክፍል ከ18 MB በላይ ስለሆነ Telegram ማመሳሰል ቆሟል።',
+        };
+      }
+      const form = new FormData();
+      form.append('uploadId', stored.uploadId);
+      form.append('partIndex', String(index));
+      form.append('totalParts', String(prepared.parts.length));
+      form.append('partFilename', part.partFilename);
+      form.append('partLabel', part.partLabel || part.partFilename);
+      form.append('mimeType', part.file.type || 'application/octet-stream');
+      if (options?.forMessage) form.append('forMessage', '1');
+      form.append('file', part.file, part.partFilename);
+
+      try {
+        await uploadFormDataWithProgress('/api/files/upload-telegram-part', form, () => {
+          const pct = 80 + Math.round(((index + 1) / prepared.parts.length) * 20);
+          onProgress?.(pct, file.size, file.size, `Telegram ክፍል ${index + 1}/${prepared.parts.length} በመላክ ላይ...`);
+        });
+        uploadedParts += 1;
+      } catch (error) {
+        return {
+          ...stored,
+          telegramPartCount: uploadedParts,
+          splitWarning: `ሙሉ ፋይሉ በTeleCloud ተቀምጧል። Telegram ከ${prepared.parts.length} ውስጥ ${uploadedParts} ከላከ በኋላ ቆሟል: ${String((error as Error)?.message || error)}`,
+        };
+      }
+    }
+    onProgress?.(100, file.size, file.size, `ሙሉ ፋይሉ በTeleCloud እና ${uploadedParts} ክፍሎች በTelegram ተቀምጠዋል።`);
+    return { ...stored, telegramPartCount: uploadedParts };
   }
 
   // Path B: Default Google Drive / Portal Storage + Optional Telegram Vault
