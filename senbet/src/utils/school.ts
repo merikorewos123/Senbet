@@ -1,9 +1,86 @@
-import type { AttendanceStatus, DepartmentId, DepartmentRecord, DivisionId, UserRole } from '../types';
+import type {
+  AttendanceStatus,
+  DelegatedPermission,
+  DepartmentId,
+  DepartmentRecord,
+  DivisionId,
+  UserRecord,
+  UserRole,
+} from '../types';
 
 export const GRADES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 
 export const ADMIN_STAFF_ROLES: UserRole[] = ['head', 'deputy', 'secretary'];
 export const LEADERSHIP_ROLES: UserRole[] = ['head', 'deputy'];
+
+export const DELEGATED_PERMISSIONS: ReadonlyArray<{
+  key: DelegatedPermission;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    key: 'stats',
+    label: 'ዳሽቦርድ (ስታቲስቲክስ)',
+    shortLabel: 'ዳሽቦርድ',
+    description: 'የተማሪዎች፣ የመምህራንና የአቴንዳንስ ስታቲስቲክስ ዳሽቦርድን ማየት',
+  },
+  {
+    key: 'finance',
+    label: 'ሂሳብ (ፋይናንስ)',
+    shortLabel: 'ሂሳብ',
+    description: 'የገቢ፣ ወጪ፣ ሂሳብ መዝገብ እና ወርሃዊ መዋጮ አስተዳደር',
+  },
+  {
+    key: 'accounts',
+    label: 'መለያዎች፣ ምዝገባና የክፍል ምደባ',
+    shortLabel: 'መለያዎች',
+    description: 'ተጠቃሚዎች፣ Pending ምዝገባዎች፣ የመምህራን ምደባና የተማሪዎች ዝውውር',
+  },
+  {
+    key: 'exams',
+    label: 'ውጤትና አቴንዳንስ',
+    shortLabel: 'ውጤት',
+    description: 'የፈተና ውጤቶችን ማስተዳደርና የአቴንዳንስ መዝገቦችን/ማንቂያዎችን ማየት',
+  },
+  {
+    key: 'resources',
+    label: 'የትምህርት ግብአቶች',
+    shortLabel: 'ግብአቶች',
+    description: 'የትምህርት ግብአቶችን ማየት እና አዲስ ግብአቶችን መጫን',
+  },
+];
+
+export const DELEGATED_PERMISSION_KEYS: DelegatedPermission[] = DELEGATED_PERMISSIONS.map((p) => p.key);
+
+export function sanitizeDelegatedPermissions(raw: unknown): DelegatedPermission[] {
+  if (!Array.isArray(raw)) return [];
+  const allowed = new Set<string>(DELEGATED_PERMISSION_KEYS);
+  const out: DelegatedPermission[] = [];
+  for (const item of raw) {
+    const key = String(item || '').trim() as DelegatedPermission;
+    if (allowed.has(key) && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+export function getDelegatedPermissionLabel(key: DelegatedPermission): string {
+  return DELEGATED_PERMISSIONS.find((p) => p.key === key)?.label || key;
+}
+
+export function getDelegatedPermissionShortLabel(key: DelegatedPermission): string {
+  return DELEGATED_PERMISSIONS.find((p) => p.key === key)?.shortLabel || key;
+}
+
+export function hasDelegatedPermission(
+  user: Pick<UserRecord, 'role' | 'delegatedPermissions'> | null | undefined,
+  perm: DelegatedPermission
+): boolean {
+  if (!user) return false;
+  if (isAdminStaff(user.role)) return true;
+  if (user.role !== 'dept_head' && user.role !== 'dept_member') return false;
+  return Array.isArray(user.delegatedPermissions) && user.delegatedPermissions.includes(perm);
+}
 
 export function isAdminStaff(role?: UserRole | string | null): boolean {
   return Boolean(role && ADMIN_STAFF_ROLES.includes(role as UserRole));

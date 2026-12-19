@@ -26,6 +26,7 @@ import {
   formatEthiopianTime,
   getDepartmentLabel,
   getGradeLabel,
+  hasDelegatedPermission,
   isAdminStaff,
   ROLE_LABELS,
   syncDepartmentsRegistry,
@@ -120,31 +121,60 @@ function getNavItems(user: UserRecord): NavItem[] {
     ];
   }
 
+  const appendDelegatedNavItems = (items: NavItem[]) => {
+    const existing = new Set(items.map((item) => item.id));
+    const delegatedCatalog: NavItem[] = [
+      { id: 'stats', label: 'ዳሽቦርድ (ስታቲስቲክስ)', shortLabel: 'ዳሽቦርድ', group: 'main', icon: BarChart3 },
+      { id: 'finance', label: 'ሂሳብ (ፋይናንስ)', shortLabel: 'ሂሳብ', group: 'main', icon: Banknote },
+      { id: 'accounts', label: 'መለያዎች፣ ምዝገባና የክፍል ምደባ', shortLabel: 'መለያዎች', group: 'main', icon: Users },
+      { id: 'exams', label: 'ውጤትና አቴንዳንስ', shortLabel: 'ውጤት', group: 'main', icon: ClipboardCheck },
+      { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'workspace', icon: BookOpen },
+    ];
+    for (const candidate of delegatedCatalog) {
+      if (hasDelegatedPermission(user, candidate.id as 'stats' | 'finance' | 'accounts' | 'exams' | 'resources') && !existing.has(candidate.id)) {
+        items.push(candidate);
+        existing.add(candidate.id);
+      }
+    }
+  };
+
   if (user.role === 'dept_head') {
     const items: NavItem[] = [
       { id: 'departments', label: 'ሪፖርት፣ ትዕዛዝና ግብአቶች', shortLabel: 'ክፍል', group: 'main', icon: Briefcase },
       {
         id: 'accounts',
-        label: user.department === 'member_admin' ? 'አባላትና Pending ምዝገባዎች' : 'የክፍሌ አባላት',
+        label:
+          hasDelegatedPermission(user, 'accounts')
+            ? 'መለያዎች፣ ምዝገባና የክፍል ምደባ'
+            : user.department === 'member_admin'
+            ? 'አባላትና Pending ምዝገባዎች'
+            : 'የክፍሌ አባላት',
         shortLabel: 'አባላት',
         group: 'main',
         icon: Users,
       },
-      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
     ];
-    if (user.department === 'education') {
+    appendDelegatedNavItems(items);
+    if (user.department === 'education' && !items.some((i) => i.id === 'resources')) {
       items.push({ id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'workspace', icon: BookOpen });
     }
-    items.push({ id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User });
+    items.push(
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+      { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User }
+    );
     return items;
   }
 
   // dept_member
-  return [
+  const memberItems: NavItem[] = [
     { id: 'departments', label: 'ትዕዛዞችና ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: Briefcase },
-    { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
-    { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User },
   ];
+  appendDelegatedNavItems(memberItems);
+  memberItems.push(
+    { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+    { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User }
+  );
+  return memberItems;
 }
 
 interface WorkspaceLayoutProps {
@@ -819,14 +849,14 @@ export function WorkspaceLayout({
                     </div>
                   }
                 >
-                  {activeTab === 'stats' && isAdminStaff(currentUser.role) && (
+                  {activeTab === 'stats' && (isAdminStaff(currentUser.role) || hasDelegatedPermission(currentUser, 'stats')) && (
                     <AdminStatsView
                       currentUser={currentUser}
                       systemSettings={systemSettings}
                       onSettingsUpdated={onSettingsUpdated}
                     />
                   )}
-                  {activeTab === 'finance' && ['head', 'deputy', 'accountant'].includes(currentUser.role) && (
+                  {activeTab === 'finance' && (['head', 'deputy', 'accountant'].includes(currentUser.role) || hasDelegatedPermission(currentUser, 'finance')) && (
                     <FinanceView currentUser={currentUser} systemSettings={systemSettings} />
                   )}
                   {activeTab === 'resources' && <ResourcesView currentUser={currentUser} />}

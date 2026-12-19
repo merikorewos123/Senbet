@@ -27,6 +27,7 @@ import {
   getRecentSundays,
   getTodayIsoEat,
   GRADES,
+  hasDelegatedPermission,
   isAdminStaff,
   isLeadershipRole,
   toEthiopianDate,
@@ -104,9 +105,11 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const [exportingKey, setExportingKey] = useState<string | null>(null);
 
   const isAdmin = isAdminStaff(currentUser.role);
+  const hasExamsPerm = hasDelegatedPermission(currentUser, 'exams');
+  const canSeeAllGrades = isAdmin || hasExamsPerm;
   const isTeacherEditor = currentUser.role === 'teacher' && Number(currentUser.assignedGrade || 0) > 0;
-  const canManageAttendance = isAdmin || currentUser.role === 'teacher';
-  const canManageExams = isLeadershipRole(currentUser.role) || currentUser.role === 'teacher';
+  const canManageAttendance = isAdmin || currentUser.role === 'teacher' || hasExamsPerm;
+  const canManageExams = isLeadershipRole(currentUser.role) || currentUser.role === 'teacher' || hasExamsPerm;
   const showAbsenceAlerts = systemSettings?.absence_alerts !== false;
   const allowUniversalExport = systemSettings?.universal_exports !== false;
 
@@ -276,17 +279,17 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   const visibleExams = exams.filter((e) => {
-    if (isAdmin && selectedGrade > 0) return e.grade === selectedGrade;
+    if (canSeeAllGrades && selectedGrade > 0) return e.grade === selectedGrade;
     return true;
   });
 
   const visibleAttendanceHistory = attendance.filter((a) => {
-    if (isAdmin && selectedGrade > 0) return a.grade === selectedGrade;
+    if (canSeeAllGrades && selectedGrade > 0) return a.grade === selectedGrade;
     return true;
   });
 
   const filteredAlerts = absenceAlerts.filter((al) => {
-    if (isAdmin && selectedGrade > 0) return al.grade === selectedGrade;
+    if (canSeeAllGrades && selectedGrade > 0) return al.grade === selectedGrade;
     return true;
   });
 
@@ -633,7 +636,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {isAdmin && (
+          {canSeeAllGrades && (
             <select
               value={selectedGrade}
               onChange={(e) => setSelectedGrade(Number(e.target.value))}

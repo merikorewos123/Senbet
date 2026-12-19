@@ -8,6 +8,13 @@ export type UserRole =
   | 'accountant'
   | 'student';
 
+export type DelegatedPermission =
+  | 'stats'
+  | 'finance'
+  | 'accounts'
+  | 'exams'
+  | 'resources';
+
 export type UserStatus = 'PENDING' | 'ACTIVE' | 'DISABLED';
 
 export type DepartmentId = string;
@@ -66,6 +73,7 @@ export interface UserRecord {
   subDeptId?: string | null;
   subject: string | null;
   phone: string | null;
+  delegatedPermissions?: DelegatedPermission[];
   lastSeenAt?: string | null;
   createdAt: string;
 }

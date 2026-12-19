@@ -24,6 +24,7 @@ import {
 } from '../../utils/ethiopianCalendar';
 import { EthiopianDateInput, EthiopianMonthInput } from '../EthiopianDateInput';
 import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
+import { hasDelegatedPermission } from '../../utils/school';
 import type {
   AuditLogEntry,
   FinanceAccount,
@@ -99,7 +100,9 @@ export function FinanceView({
   const canWrite =
     data?.canWrite !== undefined
       ? data.canWrite
-      : currentUser.role === 'accountant' || currentUser.role === 'head';
+      : currentUser.role === 'accountant' ||
+        currentUser.role === 'head' ||
+        hasDelegatedPermission(currentUser, 'finance');
   const allowUniversalExport = systemSettings?.universal_exports !== false;
 
   const load = useCallback(async () => {

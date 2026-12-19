@@ -34,6 +34,8 @@ const TABLES = [
 const ALL_ROLES = ["head", "deputy", "secretary", "dept_head", "dept_member", "teacher", "accountant", "student"];
 const UPLOADER_ROLES = ["head", "deputy", "secretary", "teacher", "dept_head", "accountant"];
 const ADMIN_STAFF_ROLES = ["head", "deputy", "secretary"];
+const DELEGATED_PERMISSION_KEYS = ["stats", "finance", "accounts", "exams", "resources"];
+const DELEGATED_PERMS_SET = new Set(DELEGATED_PERMISSION_KEYS);
 
 const PBKDF2_ITERATIONS = 100000;
 const MAX_PASSWORD_UTF8_BYTES = 512;
@@ -1511,9 +1513,57 @@ async function getDriveConfigForId(env, driveId) {
 // ---------------- Auth, Security, Hashing & Permissions ----------------
 const sortNewest = (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")) || Number(b.id) - Number(a.id);
 const sortName = (a, b) => String(a.fullName || "").localeCompare(String(b.fullName || ""));
-const safeUser = (u, presenceMap = null) => {
+const sanitizeDelegatedPermissions = (raw) => {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const key = String(item || "").trim();
+    if (DELEGATED_PERMS_SET.has(key) && !out.includes(key)) out.push(key);
+  }
+  return out;
+};
+
+const computeEffectiveDelegatedPermissions = (user, usersList = null) => {
+  if (!user) return [];
+  if (ADMIN_STAFF_ROLES.includes(user.role)) return [...DELEGATED_PERMISSION_KEYS];
+  if (user.role !== "dept_head" && user.role !== "dept_member") return [];
+  const own = sanitizeDelegatedPermissions(user.delegatedPermissions);
+  if (user.role === "dept_head") return own;
+  if (!Array.isArray(usersList) || !user.department) return own;
+  const headAllowed = new Set();
+  for (const h of usersList) {
+    if (h.role === "dept_head" && h.status !== "DISABLED" && h.department === user.department) {
+      for (const p of sanitizeDelegatedPermissions(h.delegatedPermissions)) headAllowed.add(p);
+    }
+  }
+  return own.filter((p) => headAllowed.has(p));
+};
+
+async function reconcileDeptMemberPermissions(env, deptId, usersList) {
+  if (!deptId || !Array.isArray(usersList)) return;
+  const headAllowed = new Set();
+  for (const h of usersList) {
+    if (h.role === "dept_head" && h.status !== "DISABLED" && h.department === deptId) {
+      for (const p of sanitizeDelegatedPermissions(h.delegatedPermissions)) headAllowed.add(p);
+    }
+  }
+  for (const m of usersList) {
+    if (m.role !== "dept_member" || m.department !== deptId) continue;
+    const cur = sanitizeDelegatedPermissions(m.delegatedPermissions);
+    const next = cur.filter((p) => headAllowed.has(p));
+    if (next.length !== cur.length) {
+      m.delegatedPermissions = next;
+      await put(env, "users", m);
+    }
+  }
+}
+
+const safeUser = (u, presenceMap = null, usersList = null) => {
   if (!u) return null;
   const { password, passwordHash, passwordSalt, ...rest } = u;
+  const delegatedPermissions = (u.role === "dept_head" || u.role === "dept_member")
+    ? (usersList ? computeEffectiveDelegatedPermissions(u, usersList) : sanitizeDelegatedPermissions(u.delegatedPermissions))
+    : [];
   return {
     ...rest,
     email: rest.email || null,
@@ -1521,6 +1571,7 @@ const safeUser = (u, presenceMap = null) => {
     mustChangePassword: Boolean(rest.mustChangePassword),
     tokenVersion: Number(rest.tokenVersion || 1),
     subDeptId: rest.subDeptId || null,
+    delegatedPermissions,
     lastSeenAt: presenceMap?.[String(u.id)] || rest.lastSeenAt || null
   };
 };
@@ -4096,9 +4147,10 @@ async function finalizeUpload(env, actor, uploadId, body, ctx) {
 }
 
 // ---------------- Finance Double-Entry Handlers ----------------
-function financeAccess(actor, write = false) {
-  if (!["head", "deputy", "accountant"].includes(actor?.role)) return "የፋይናንስ መረጃን ለማየት ፈቃድ የለዎትም።";
-  if (write && !["accountant", "head"].includes(actor.role)) return "የሂሳብ መዝገብ ለመቀየር የሂሳብ ሹም ወይም የዋና ሀላፊ ፈቃድ ያስፈልጋል።";
+function financeAccess(actor, write = false, actorPerms = []) {
+  const hasFinancePerm = Array.isArray(actorPerms) && actorPerms.includes("finance");
+  if (!["head", "deputy", "accountant"].includes(actor?.role) && !hasFinancePerm) return "የፋይናንስ መረጃን ለማየት ፈቃድ የለዎትም።";
+  if (write && !["accountant", "head"].includes(actor.role) && !hasFinancePerm) return "የሂሳብ መዝገብ ለመቀየር የሂሳብ ሹም ወይም የዋና ሀላፊ ፈቃድ ያስፈልጋል።";
   return null;
 }
 
@@ -4110,8 +4162,8 @@ async function getFinanceKvStore(env) {
   return { accounts, categories, transactions, contributions };
 }
 
-async function handleFinance(request, env, actor, body) {
-  const denied = financeAccess(actor, false);
+async function handleFinance(request, env, actor, body, actorPerms = []) {
+  const denied = financeAccess(actor, false, actorPerms);
   if (denied) return err(denied, 403);
   await ensureFinanceSeed(env);
   const url = new URL(request.url), path = url.pathname, method = request.method;
@@ -4183,12 +4235,12 @@ async function handleFinance(request, env, actor, body) {
       contributions,
       auditLogs,
       month,
-      canWrite: ["accountant", "head"].includes(actor.role)
+      canWrite: ["accountant", "head"].includes(actor.role) || (Array.isArray(actorPerms) && actorPerms.includes("finance"))
     });
   }
 
   if (path === "/api/finance/accounts" && method === "POST") {
-    const wDenied = financeAccess(actor, true); if (wDenied) return err(wDenied, 403);
+    const wDenied = financeAccess(actor, true, actorPerms); if (wDenied) return err(wDenied, 403);
     const name = String(body.name || "").trim();
     const accountType = ["cash", "bank", "mobile"].includes(body.accountType) ? body.accountType : "cash";
     if (!name) return err("የሂሳብ መዝገብ ስም ያስገቡ።");
@@ -4205,7 +4257,7 @@ async function handleFinance(request, env, actor, body) {
   }
 
   if (path === "/api/finance/transactions" && method === "POST") {
-    const wDenied = financeAccess(actor, true); if (wDenied) return err(wDenied, 403);
+    const wDenied = financeAccess(actor, true, actorPerms); if (wDenied) return err(wDenied, 403);
     const type = body.type;
     const category = String(body.category || body.categoryId || "other");
     const accountId = String(body.accountId || "acc_cash");
@@ -4258,7 +4310,7 @@ async function handleFinance(request, env, actor, body) {
 
   const approveMatch = path.match(/^\/api\/finance\/transactions\/([A-Za-z0-9_-]{8,64})\/approve$/);
   if (approveMatch && method === "POST") {
-    const wDenied = financeAccess(actor, true); if (wDenied) return err(wDenied, 403);
+    const wDenied = financeAccess(actor, true, actorPerms); if (wDenied) return err(wDenied, 403);
     const id = approveMatch[1];
     if (useSql) {
       const rows = await sql(env, "SELECT * FROM senbet_finance_transactions WHERE id = ? LIMIT 1", [id]);
@@ -4288,7 +4340,7 @@ async function handleFinance(request, env, actor, body) {
 
   const reverseMatch = path.match(/^\/api\/finance\/transactions\/([A-Za-z0-9_-]{8,64})\/reverse$/);
   if (reverseMatch && method === "POST") {
-    const wDenied = financeAccess(actor, true); if (wDenied) return err(wDenied, 403);
+    const wDenied = financeAccess(actor, true, actorPerms); if (wDenied) return err(wDenied, 403);
     const id = reverseMatch[1];
     const reason = String(body.reason || "ማስተካከያ (Reversal)").trim();
     const revId = crypto.randomUUID().replace(/-/g, "");
@@ -4342,7 +4394,7 @@ async function handleFinance(request, env, actor, body) {
   }
 
   if (path === "/api/finance/contributions" && method === "POST") {
-    const wDenied = financeAccess(actor, true); if (wDenied) return err(wDenied, 403);
+    const wDenied = financeAccess(actor, true, actorPerms); if (wDenied) return err(wDenied, 403);
     const memberId = String(body.memberId || ""), month = String(body.month || ""), status = body.status === "paid" ? "paid" : "unpaid", amount = Number(body.amount || 0);
     if (!/^\d+$/.test(memberId) || !/^\d{4}-(0[1-9]|1[0-3])$/.test(month) || !Number.isFinite(amount) || amount < 0) return err("የወርሃዊ መዋጮ መረጃው ትክክል አይደለም።", 400);
     const user = await get(env, "users", Number(memberId));
@@ -5201,7 +5253,7 @@ async function handler(request, env, ctx) {
       getSystemSettings(env),
       touchUserPresence(env, u, true).catch(() => ({}))
     ]);
-    return json({ token, user: safeUser(u, presenceMap), settings });
+    return json({ token, user: safeUser(u, presenceMap, users), settings });
   }
 
   if (path === "/api/auth/forgot-password" && method === "POST") {
@@ -5304,6 +5356,10 @@ async function handler(request, env, ctx) {
   const a = await auth(request, env);
   if (a.error) return err(a.error, a.status);
   const actor = a.user;
+  const actorUsersForPerms = (actor.role === "dept_head" || actor.role === "dept_member") ? await all(env, "users") : null;
+  const actorPerms = actorUsersForPerms ? computeEffectiveDelegatedPermissions(actor, actorUsersForPerms) : [];
+  const hasPerm = (perm) => ADMIN_STAFF_ROLES.includes(actor.role) || actorPerms.includes(perm);
+  const canUploadActor = UPLOADER_ROLES.includes(actor.role) || actorPerms.includes("resources") || actorPerms.includes("finance");
 
   if (path === "/api/auth/change-password" && method === "POST") {
     const cur = String(body.currentPassword || "");
@@ -5332,7 +5388,7 @@ async function handler(request, env, ctx) {
       getSystemSettings(env),
       touchUserPresence(env, actor, false).catch(() => ({}))
     ]);
-    return json({ user: safeUser(actor, presenceMap), settings });
+    return json({ user: safeUser(actor, presenceMap, actorUsersForPerms), settings });
   }
 
   // System Settings & Feature Toggles
@@ -7159,19 +7215,19 @@ async function handler(request, env, ctx) {
 
   // Finance Routes
   if (path === "/api/finance" || path.startsWith("/api/finance/")) {
-    const financeResponse = await handleFinance(request, env, actor, body);
+    const financeResponse = await handleFinance(request, env, actor, body, actorPerms);
     if (financeResponse) return financeResponse;
   }
 
   // Upload Endpoints (enforces dept_permissions when department upload)
   if ((path === "/api/files/upload-session" || path === "/api/files/create-upload-session") && method === "POST") {
     const isMsgUpload = actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1");
-    if (!UPLOADER_ROLES.includes(actor.role) && !isMsgUpload) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !isMsgUpload) return err("ፈቃድ የለዎትም።", 403);
     const fileName = safeName(body.fileName || body.originalFileName || body.originalName);
     const mimeType = String(body.mimeType || mimeFor(fileName) || "application/octet-stream").trim();
     const fileSize = Number(body.fileSize);
     if (!fileName || !Number.isSafeInteger(fileSize) || fileSize <= 0) return err("የፋይል መረጃው ትክክል አይደለም።", 400);
-    if (!UPLOADER_ROLES.includes(actor.role) && fileSize > 25 * 1024 * 1024) return err("ለመልእክት ማያያዣ የሚፈቀደው ፋይል መጠን እስከ 25 MB ነው።", 413);
+    if (!canUploadActor && fileSize > 25 * 1024 * 1024) return err("ለመልእክት ማያያዣ የሚፈቀደው ፋይል መጠን እስከ 25 MB ነው።", 413);
     const validation = validateUpload(fileName, mimeType, fileSize);
     if (validation.error) return err(validation.error, 413);
 
@@ -7221,11 +7277,11 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/register-drive-upload" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return registerDriveUpload(env, actor, body, ctx);
   }
   if (path === "/api/files/relay" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
     const uploadId = String(body.uploadId || "").trim();
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
     const stageKey = "upload:" + uploadId;
@@ -7320,20 +7376,20 @@ async function handler(request, env, ctx) {
     });
   }
   if (path === "/api/files/upload-telegram-part" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return uploadTelegramPart(env, actor, body);
   }
   if (path === "/api/files/upload-chunk" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     const fallbackToPortal = url.searchParams.get("fallback") === "portal" || body?.fallback === "portal";
     return uploadChunkCore(env, actor, body, { fallbackToPortal });
   }
   if (path === "/api/files/finalize" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     return finalizeUpload(env, actor, body.uploadId, body, ctx);
   }
   if (path === "/api/files/upload" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
     let file = body.file;
     if (!file && typeof body.base64 === "string") {
       try { file = new Blob([bytesFromBase64(body.base64)], { type: body.mimeType || "application/octet-stream" }); } catch { return err("Base64 ፋይሉ ትክክል አይደለም።", 400); }
@@ -7366,7 +7422,7 @@ async function handler(request, env, ctx) {
 
   // TeleCloud S3 Direct Full-File Upload Endpoints (Single PUT <= 256 MiB / Multipart > 256 MiB)
   if (path === "/api/files/telecloud/upload-init" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
     const tcCfg = await getTeleCloudConfig(env);
     if (!tcCfg.enabled || !tcCfg.configured) {
       return err("የEthio telecom TeleCloud ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
@@ -7436,7 +7492,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/telecloud/sign-part" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
     const uploadId = String(body.uploadId || "").trim();
     const partNumber = Number(body.partNumber);
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId) || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
@@ -7458,7 +7514,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/telecloud/complete" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
+    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
     const uploadId = String(body.uploadId || "").trim();
     if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
     const stageKey = "upload:" + uploadId;
@@ -7534,7 +7590,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/teledrive/upload-init" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) {
+    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) {
       return err("ፈቃድ የለዎትም።", 403);
     }
     const tdCfg = await getTeleDriveConfig(env);
@@ -7769,7 +7825,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/teledrive/upload" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) {
+    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) {
       return err("ፈቃድ የለዎትም።", 403);
     }
     const tdCfg = await getTeleDriveConfig(env);
@@ -7930,7 +7986,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/dedup-check" && method === "POST") {
-    const allowedCaller = UPLOADER_ROLES.includes(actor.role) || (actor.status === "ACTIVE" && body.forMessage);
+    const allowedCaller = canUploadActor || (actor.status === "ACTIVE" && body.forMessage);
     if (!allowedCaller) return err("ፈቃድ የለዎትም።", 403);
     const reqList = Array.isArray(body.hashes) ? body.hashes : [];
     const wanted = new Set(
@@ -7962,7 +8018,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/teledrive/register-direct" && method === "POST") {
-    if (!UPLOADER_ROLES.includes(actor.role) && !(actor.status === "ACTIVE" && body.forMessage)) {
+    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) {
       return err("ፈቃድ የለዎትም።", 403);
     }
     const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
@@ -8039,7 +8095,7 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/upload-config" && method === "GET") {
-    const allowedCaller = UPLOADER_ROLES.includes(actor.role) || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
+    const allowedCaller = canUploadActor || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
     if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: BATCH_MAX_BYTES, docLimitBytes: DOC_LIMIT_BYTES, mediaLimitBytes: MEDIA_LIMIT_BYTES, batchMaxBytes: BATCH_MAX_BYTES, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, runtime: "cloudflare-worker", workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES, recommendedChunkConcurrency: 1, drives: [] });
     const configs = await resolveDriveConfigs(env);
     const tgCfg = await getTelegramConfig(env);
@@ -8155,7 +8211,7 @@ async function handler(request, env, ctx) {
 
   // Registration Vetting Queue & Registrar Assignment
   if (path === "/api/registrations" && method === "GET") {
-    const isRegistrarAccess = ADMIN_STAFF_ROLES.includes(actor.role) || (actor.role === "dept_head" && actor.department === "member_admin");
+    const isRegistrarAccess = hasPerm("accounts") || (actor.role === "dept_head" && actor.department === "member_admin");
     let rows = (await all(env, "registration_requests")).sort(sortNewest);
     if (!isRegistrarAccess) rows = rows.filter((r) => Number(r.assignedRegistrarId) === Number(actor.id));
     const users = await all(env, "users");
@@ -8164,7 +8220,7 @@ async function handler(request, env, ctx) {
   }
   const regAssignMatch = path.match(/^\/api\/registrations\/(\d+)\/assign$/);
   if (regAssignMatch && method === "PATCH") {
-    if (!ADMIN_STAFF_ROLES.includes(actor.role) && !(actor.role === "dept_head" && actor.department === "member_admin")) return err("ፈቃድ የለዎትም።", 403);
+    if (!hasPerm("accounts") && !(actor.role === "dept_head" && actor.department === "member_admin")) return err("ፈቃድ የለዎትም።", 403);
     const reqRow = await get(env, "registration_requests", Number(regAssignMatch[1]));
     if (!reqRow) return err("የምዝገባ ጥያቄው አልተገኘም።", 404);
     reqRow.assignedRegistrarId = body.registrarId ? Number(body.registrarId) : null;
@@ -8177,7 +8233,7 @@ async function handler(request, env, ctx) {
   if (regActMatch && method === "POST") {
     const reqRow = await get(env, "registration_requests", Number(regActMatch[1]));
     if (!reqRow) return err("የምዝገባ ጥያቄው አልተገኘም።", 404);
-    const isAuthorized = ADMIN_STAFF_ROLES.includes(actor.role) || (actor.role === "dept_head" && actor.department === "member_admin") || Number(reqRow.assignedRegistrarId) === Number(actor.id);
+    const isAuthorized = hasPerm("accounts") || (actor.role === "dept_head" && actor.department === "member_admin") || Number(reqRow.assignedRegistrarId) === Number(actor.id);
     if (!isAuthorized) return err("ይህን ምዝገባ ለማጽደቅ ፈቃድ የለዎትም።", 403);
     const actionType = regActMatch[2];
     const student = await get(env, "users", Number(reqRow.userId));
@@ -8221,7 +8277,7 @@ async function handler(request, env, ctx) {
     return json({ assignments: rows.map((r) => ({ ...r, teacherName: users.find((u) => Number(u.id) === Number(r.teacherId))?.fullName || "" })) });
   }
   if (path === "/api/teacher-assignments" && method === "POST") {
-    if (!ADMIN_STAFF_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!hasPerm("accounts")) return err("ፈቃድ የለዎትም።", 403);
     const teacherId = Number(body.teacherId), grade = Number(body.grade), subject = String(body.subject || "").trim();
     if (!teacherId || !grade || !subject) return err("መምህር፣ ክፍል እና የትምህርት ዓይነት ያስገቡ።");
     const teacher = await get(env, "users", teacherId);
@@ -8238,7 +8294,7 @@ async function handler(request, env, ctx) {
   }
   const taDelMatch = path.match(/^\/api\/teacher-assignments\/(\d+)$/);
   if (taDelMatch && method === "DELETE") {
-    if (!ADMIN_STAFF_ROLES.includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!hasPerm("accounts")) return err("ፈቃድ የለዎትም።", 403);
     await remove(env, "teacher_assignments", Number(taDelMatch[1]));
     return json({ ok: true });
   }
@@ -8249,7 +8305,7 @@ async function handler(request, env, ctx) {
     return json({ transfers: rows.map((r) => ({ ...r, studentName: users.find((u) => Number(u.id) === Number(r.studentId))?.fullName || "", transferredByName: users.find((u) => Number(u.id) === Number(r.transferredBy))?.fullName || "" })) });
   }
   if (path === "/api/student-transfers" && method === "POST") {
-    if (!ADMIN_STAFF_ROLES.includes(actor.role) && actor.role !== "dept_head") return err("ፈቃድ የለዎትም።", 403);
+    if (!hasPerm("accounts") && actor.role !== "dept_head") return err("ፈቃድ የለዎትም።", 403);
     const studentId = Number(body.studentId), toGrade = Number(body.toGrade);
     if (!studentId || toGrade < 1 || toGrade > 12) return err("ትክክለኛ ተማሪና አዲስ ክፍል (1-12) ይምረጡ።");
     const student = await get(env, "users", studentId);
@@ -8267,7 +8323,7 @@ async function handler(request, env, ctx) {
 
   // Admin Stats
   if (path === "/api/admin/stats" && method === "GET") {
-    if (!ADMIN_STAFF_ROLES.includes(actor.role)) return err("የአስተዳደር ስታቲስቲክስን ለማየት ፈቃድ ያስፈልጋል።", 403);
+    if (!hasPerm("stats")) return err("የአስተዳደር ስታቲስቲክስን ለማየት ፈቃድ ያስፈልጋል።", 403);
     const users = await all(env, "users"), resources = await all(env, "resources"), reports = await all(env, "reports"), atts = await all(env, "attendance");
     const students = users.filter((u) => u.role === "student" && u.status !== "PENDING");
     const studentsPerGrade = Array.from({ length: 12 }, (_, i) => { const g = i + 1; return { grade: g, label: `${g}ኛ ክፍል`, division: division(g), count: students.filter((s) => s.assignedGrade === g).length }; });
@@ -8284,19 +8340,82 @@ async function handler(request, env, ctx) {
     });
   }
 
-  // Users CRUD
+  // Users CRUD & Delegated Permissions
+  const userPermMatch = path.match(/^\/api\/users\/(\d+)\/permissions$/);
+  if (userPermMatch && (method === "PUT" || method === "PATCH")) {
+    const targetId = Number(userPermMatch[1]);
+    const users = await all(env, "users");
+    const target = users.find((x) => Number(x.id) === targetId);
+    if (!target) return err("ተጠቃሚው አልተገኘም።", 404);
+    const requested = sanitizeDelegatedPermissions(body.delegatedPermissions ?? body.permissions);
+
+    if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+      if (target.role !== "dept_head" && target.role !== "dept_member") {
+        return err("የውክልና ፈቃድ መስጠት የሚቻለው ለየክፍል ሀላፊ (ተመዳቢ) ወይም የክፍል አባል ብቻ ነው።", 400);
+      }
+      if (target.role === "dept_member") {
+        const headAllowed = new Set();
+        for (const h of users) {
+          if (h.role === "dept_head" && h.status !== "DISABLED" && h.department === target.department) {
+            for (const p of sanitizeDelegatedPermissions(h.delegatedPermissions)) headAllowed.add(p);
+          }
+        }
+        const invalid = requested.filter((p) => !headAllowed.has(p));
+        if (invalid.length > 0) {
+          return err("ለክፍል አባል የሚሰጥ ፈቃድ መጀመሪያ ለክፍሉ ሀላፊ (ተመዳቢ) መሰጠት አለበት።", 400);
+        }
+      }
+      target.delegatedPermissions = requested;
+      await put(env, "users", target);
+      const updatedUsers = users.map((x) => (Number(x.id) === targetId ? target : x));
+      if (target.role === "dept_head" && target.department) {
+        await reconcileDeptMemberPermissions(env, target.department, updatedUsers);
+      }
+      await recordAuditLog(env, actor, "USER_DELEGATED_PERMS_UPDATE", "user", targetId, `${target.fullName} (${target.role}): [${requested.join(", ")}]`);
+      return json({ user: safeUser(target, null, updatedUsers), delegatedPermissions: computeEffectiveDelegatedPermissions(target, updatedUsers) });
+    }
+
+    if (actor.role === "dept_head") {
+      if (!actor.department || target.department !== actor.department || target.role !== "dept_member") {
+        return err("ፈቃድ ማስተላለፍ የሚችሉት በራስዎ የስራ ክፍል ላሉ የክፍል አባላት ብቻ ነው።", 403);
+      }
+      const actorAllowed = new Set(actorPerms);
+      const disallowed = requested.filter((p) => !actorAllowed.has(p));
+      if (disallowed.length > 0) {
+        return err("ለእርስዎ ያልተሰጠዎትን ፈቃድ ለክፍል አባል መስጠት አይችሉም።", 403);
+      }
+      target.delegatedPermissions = requested;
+      await put(env, "users", target);
+      const updatedUsers = users.map((x) => (Number(x.id) === targetId ? target : x));
+      await recordAuditLog(env, actor, "USER_DELEGATED_PERMS_UPDATE", "user", targetId, `DeptHead ${actor.fullName} -> ${target.fullName}: [${requested.join(", ")}]`);
+      return json({ user: safeUser(target, null, updatedUsers), delegatedPermissions: computeEffectiveDelegatedPermissions(target, updatedUsers) });
+    }
+
+    return err("የውክልና ፈቃድ የመቀየር ፈቃድ የለዎትም።", 403);
+  }
+
   const idMatch = path.match(/^\/api\/(users|resources|exams|reports|directives|materials|dept-materials|departments\/materials|departments\/reports)\/(\d+)$/);
   if (path === "/api/users" && method === "GET") {
     const [users, presenceMap] = await Promise.all([
       all(env, "users"),
       touchUserPresence(env, actor, false).catch(() => getPresenceMap(env))
     ]);
-    const mapSafe = (u) => safeUser(u, presenceMap);
-    if (ADMIN_STAFF_ROLES.includes(actor.role)) return json({ users: users.sort((x, y) => String(x.role).localeCompare(String(y.role)) || (x.assignedGrade || 0) - (y.assignedGrade || 0) || y.id - x.id).map(mapSafe) });
+    const mapSafe = (u) => safeUser(u, presenceMap, users);
+    if (hasPerm("accounts")) {
+      return json({ users: users.sort((x, y) => String(x.role).localeCompare(String(y.role)) || (x.assignedGrade || 0) - (y.assignedGrade || 0) || y.id - x.id).map(mapSafe) });
+    }
     if (actor.role === "teacher") return json({ users: actor.assignedGrade ? users.filter((u) => u.role === "student" && u.status !== "PENDING" && u.assignedGrade === actor.assignedGrade).sort(sortName).map(mapSafe) : [] });
     if (actor.role === "dept_head") {
       if (actor.department === "member_admin") return json({ users: users.sort(sortName).map(mapSafe) });
-      return json({ users: actor.department ? users.filter((u) => u.department === actor.department && ["dept_head", "dept_member"].includes(u.role)).sort(sortName).map(mapSafe) : [] });
+      const filtered = users.filter((u) => {
+        if (actor.department && u.department === actor.department && ["dept_head", "dept_member"].includes(u.role)) return true;
+        if (actorPerms.includes("exams") && u.role === "student" && u.status !== "PENDING") return true;
+        return false;
+      });
+      return json({ users: filtered.sort(sortName).map(mapSafe) });
+    }
+    if (actorPerms.includes("exams")) {
+      return json({ users: users.filter((u) => u.role === "student" && u.status !== "PENDING").sort(sortName).map(mapSafe) });
     }
     return err("ይህን መረጃ ለማየት ፈቃድ የለዎትም።", 403);
   }
@@ -8308,13 +8427,33 @@ async function handler(request, env, ctx) {
     if (users.some((u) => u.username === username)) return err("ይህ የመግቢያ ስም (Username) አስቀድሞ አለ።", 409);
     if (email && users.some((u) => u.email && u.email.toLowerCase() === email)) return err("ይህ ኢሜይል አድራሻ አስቀድሞ አለ።", 409);
     let role, dept = body.department || null, grade = body.assignedGrade ? Number(body.assignedGrade) : null;
+    let delegatedPermissions = [];
     if (ADMIN_STAFF_ROLES.includes(actor.role)) {
       if (!ALL_ROLES.includes(body.role)) return err("ትክክለኛ የስራ ድርሻ (Role) ይምረጡ።");
       if (body.role === "head" && actor.role !== "head") return err("ዋና ሀላፊ መፍጠር የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
       role = body.role;
       if (role === "student" && !grade && body.age) grade = gradeByAge(Number(body.age));
+      if (role === "dept_head" && body.delegatedPermissions !== undefined) {
+        delegatedPermissions = sanitizeDelegatedPermissions(body.delegatedPermissions);
+      }
+    } else if (actorPerms.includes("accounts") && body.role && body.role !== "dept_member") {
+      const allowedDelegatedRoles = ["student", "teacher", "accountant"];
+      if (!allowedDelegatedRoles.includes(body.role)) {
+        return err("የአስተዳደር ወይም የክፍል ሀላፊ መለያ መፍጠር የሚችለው አስተዳደር ብቻ ነው።", 403);
+      }
+      role = body.role;
+      if (role === "student" && !grade && body.age) grade = gradeByAge(Number(body.age));
+      dept = null;
     } else if (actor.role === "dept_head" && actor.department) {
       role = "dept_member"; dept = actor.department; grade = null;
+      if (body.delegatedPermissions !== undefined) {
+        const reqPerms = sanitizeDelegatedPermissions(body.delegatedPermissions);
+        const disallowed = reqPerms.filter((p) => !actorPerms.includes(p));
+        if (disallowed.length > 0) return err("ለእርስዎ ያልተሰጠዎትን ፈቃድ ለክፍል አባል መስጠት አይችሉም።", 403);
+        delegatedPermissions = reqPerms;
+      }
+    } else if (actorPerms.includes("accounts") && body.role === "dept_member") {
+      role = "dept_member"; grade = null; dept = body.department || actor.department || null;
     } else return err("አዲስ አባል ወይም መምህር ለመመዝገብ ፈቃድ የለዎትም።", 403);
 
     const salt = crypto.getRandomValues(new Uint8Array(16)), peppered = Boolean(env.PASSWORD_PEPPER), id = await nextId(env, "users");
@@ -8326,19 +8465,25 @@ async function handler(request, env, ctx) {
       age: body.age ? Number(body.age) : null, educationLevel: body.educationLevel ? String(body.educationLevel).trim() : null,
       assignedGrade: grade, department: dept, subDeptId: body.subDeptId || null,
       subject: role === "teacher" && body.subject ? String(body.subject).trim() : null,
-      phone: body.phone ? String(body.phone).trim() : null, createdAt: now()
+      phone: body.phone ? String(body.phone).trim() : null,
+      delegatedPermissions,
+      createdAt: now()
     };
     await put(env, "users", u);
     await recordAuditLog(env, actor, "USER_CREATE", "user", id, `${u.fullName} (${u.role})`);
     await rebuildDirectoryCache(env).catch(() => {});
-    return json({ user: safeUser(u) }, 201);
+    return json({ user: safeUser(u, null, [...users, u]) }, 201);
   }
   if (idMatch && idMatch[1] === "users" && method === "PATCH") {
-    const targetId = Number(idMatch[2]), u = await get(env, "users", targetId);
+    const targetId = Number(idMatch[2]), users = await all(env, "users"), u = users.find((x) => Number(x.id) === targetId);
     if (!u) return err("ተጠቃሚው አልተገኘም።", 404);
-    if (!ADMIN_STAFF_ROLES.includes(actor.role) && actor.id !== targetId) return err("ፈቃድ የለዎትም።", 403);
-    if (ADMIN_STAFF_ROLES.includes(actor.role)) {
+    const isAdminActor = ADMIN_STAFF_ROLES.includes(actor.role);
+    const isDelegatedAccountsActor = !isAdminActor && actorPerms.includes("accounts");
+    if (!isAdminActor && !isDelegatedAccountsActor && actor.id !== targetId) return err("ፈቃድ የለዎትም።", 403);
+    const prevRole = u.role, prevDept = u.department;
+    if (isAdminActor) {
       if (body.role !== undefined && !ALL_ROLES.includes(body.role)) return err("ትክክለኛ የስራ ድርሻ (Role) ይምረጡ።");
+      if (body.role === "head" && actor.role !== "head") return err("ዋና ሀላፊ ማድረግ የሚችለው ዋና ሀላፊ ብቻ ነው።", 403);
       for (const k of ["fullName", "username", "email", "age", "educationLevel", "assignedGrade", "department", "subDeptId", "role", "status", "phone"]) {
         if (body[k] !== undefined) {
           if (["age", "assignedGrade"].includes(k)) u[k] = body[k] === "" || body[k] === null ? null : Number(body[k]);
@@ -8349,6 +8494,37 @@ async function handler(request, env, ctx) {
       if (body.mustChangePassword !== undefined) u.mustChangePassword = Boolean(body.mustChangePassword);
       if (u.role === "teacher" && body.subject !== undefined) u.subject = body.subject ? String(body.subject).trim() : null;
       else if (u.role !== "teacher") u.subject = null;
+      if (u.role !== "dept_head" && u.role !== "dept_member") {
+        u.delegatedPermissions = [];
+      } else if (body.delegatedPermissions !== undefined && u.role === "dept_head") {
+        u.delegatedPermissions = sanitizeDelegatedPermissions(body.delegatedPermissions);
+      } else if (u.role === "dept_member" && body.delegatedPermissions !== undefined) {
+        const reqPerms = sanitizeDelegatedPermissions(body.delegatedPermissions);
+        const headAllowed = new Set();
+        for (const h of users) {
+          if (h.role === "dept_head" && h.status !== "DISABLED" && h.department === u.department) {
+            for (const p of sanitizeDelegatedPermissions(h.delegatedPermissions)) headAllowed.add(p);
+          }
+        }
+        u.delegatedPermissions = reqPerms.filter((p) => headAllowed.has(p));
+      }
+    } else if (isDelegatedAccountsActor && actor.id !== targetId) {
+      if (ADMIN_STAFF_ROLES.includes(u.role) || u.role === "dept_head") {
+        return err("የአስተዳደር ወይም የክፍል ሀላፊ መለያ ማስተካከል የሚችለው አስተዳደር ብቻ ነው።", 403);
+      }
+      if (body.role !== undefined && !["student", "teacher", "dept_member", "accountant"].includes(body.role)) {
+        return err("ወደ አስተዳደር ወይም የክፍል ሀላፊ ድርሻ መቀየር አይችሉም።", 403);
+      }
+      for (const k of ["fullName", "username", "email", "age", "educationLevel", "assignedGrade", "department", "subDeptId", "role", "status", "phone"]) {
+        if (body[k] !== undefined) {
+          if (["age", "assignedGrade"].includes(k)) u[k] = body[k] === "" || body[k] === null ? null : Number(body[k]);
+          else if (k === "email") u[k] = body[k] ? String(body[k]).trim().toLowerCase() : null;
+          else u[k] = body[k] ? String(body[k]).trim() : null;
+        }
+      }
+      if (u.role === "teacher" && body.subject !== undefined) u.subject = body.subject ? String(body.subject).trim() : null;
+      else if (u.role !== "teacher") u.subject = null;
+      if (u.role !== "dept_head" && u.role !== "dept_member") u.delegatedPermissions = [];
     } else {
       for (const k of ["fullName", "educationLevel", "phone", "email"]) if (body[k] !== undefined) u[k] = body[k] ? String(body[k]).trim() : null;
     }
@@ -8360,15 +8536,23 @@ async function handler(request, env, ctx) {
       await invalidateUserSessions(env, targetId);
     }
     await put(env, "users", u);
+    const updatedUsers = users.map((x) => (Number(x.id) === targetId ? u : x));
+    if (prevRole === "dept_head" && prevDept) await reconcileDeptMemberPermissions(env, prevDept, updatedUsers);
+    if (u.role === "dept_head" && u.department && u.department !== prevDept) await reconcileDeptMemberPermissions(env, u.department, updatedUsers);
     await rebuildDirectoryCache(env).catch(() => {});
-    return json({ user: safeUser(u) });
+    return json({ user: safeUser(u, null, updatedUsers) });
   }
   if (idMatch && idMatch[1] === "users" && method === "DELETE") {
     const targetId = Number(idMatch[2]);
     if (!["head", "deputy"].includes(actor.role)) return err("መለያ ለመሰረዝ የሀላፊ ፈቃድ ያስፈልጋል።", 403);
     if (actor.id === targetId) return err("የራስዎን መለያ መሰረዝ አይችሉም።");
+    const targetUser = await get(env, "users", targetId);
     await remove(env, "users", targetId);
     await invalidateUserSessions(env, targetId);
+    if (targetUser?.role === "dept_head" && targetUser.department) {
+      const remUsers = await all(env, "users");
+      await reconcileDeptMemberPermissions(env, targetUser.department, remUsers);
+    }
     await recordAuditLog(env, actor, "USER_DELETE", "user", targetId, "User deleted");
     await rebuildDirectoryCache(env).catch(() => {});
     return json({ ok: true });
@@ -8392,7 +8576,7 @@ async function handler(request, env, ctx) {
     return json({ resources: rows.map((r) => publicFileRecord(r, "resource")) });
   }
   if (path === "/api/resources" && method === "POST") {
-    if (!["head", "deputy", "secretary", "teacher", "dept_head"].includes(actor.role)) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy", "secretary", "teacher", "dept_head"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
     if (!String(body.title || "").trim()) return err("እባክዎ የትምህርት ግብአቱን ርዕስ ያስገቡ።");
     const file = await createStoredFile(env, body, actor);
     if (!file || !file.resourceType) return err("እባክዎ ፋይሉን በትክክል ይጫኑና ይጨርሱ።");
@@ -8445,7 +8629,7 @@ async function handler(request, env, ctx) {
     return json({ resource: { ...publicFileRecord(r, "resource"), uploaderName: actor.fullName, uploaderRole: actor.role } }, 201);
   }
   if (path === "/api/resources/batch" && method === "POST") {
-    if (!["head", "deputy", "secretary", "teacher", "dept_head"].includes(actor.role)) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy", "secretary", "teacher", "dept_head"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
     const items = Array.isArray(body.items) ? body.items : [];
     if (!items.length) return err("ቢያንስ አንድ ፋይል በBatch ውስጥ መካተት አለበት።", 400);
     const batchTitle = String(body.title || "").trim();
@@ -8615,7 +8799,7 @@ async function handler(request, env, ctx) {
   if (path === "/api/exams" && method === "GET") {
     const grade = url.searchParams.get("grade"), users = await all(env, "users");
     let rows = await all(env, "exams");
-    if (ADMIN_STAFF_ROLES.includes(actor.role)) { if (grade) rows = rows.filter((e) => e.grade === Number(grade)); }
+    if (hasPerm("exams")) { if (grade) rows = rows.filter((e) => e.grade === Number(grade)); }
     else if (actor.role === "teacher") rows = actor.assignedGrade ? rows.filter((e) => e.grade === actor.assignedGrade) : [];
     else if (actor.role === "student") rows = rows.filter((e) => e.studentId === actor.id);
     else rows = [];
@@ -8624,7 +8808,7 @@ async function handler(request, env, ctx) {
     return json({ exams: rows });
   }
   if (path === "/api/exams" && method === "POST") {
-    if (!["head", "deputy", "teacher"].includes(actor.role)) return err("ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy", "teacher"].includes(actor.role) && !actorPerms.includes("exams")) return err("ፈቃድ የለዎትም።", 403);
     const student = await get(env, "users", Number(body.studentId));
     if (!student || student.role !== "student" || !student.assignedGrade) return err("ተማሪው አልተገኘም።", 404);
     if (actor.role === "teacher" && actor.assignedGrade !== student.assignedGrade) return err("ከተመደቡበት ክፍል ውጪ ውጤት ማስገባት አይችሉም።", 403);
@@ -8638,7 +8822,7 @@ async function handler(request, env, ctx) {
   if (idMatch && idMatch[1] === "exams" && method === "PATCH") {
     const id = Number(idMatch[2]), e = await get(env, "exams", id);
     if (!e) return err("የፈተና ውጤቱ አልተገኘም።", 404);
-    if (!["head", "deputy"].includes(actor.role) && !(actor.role === "teacher" && actor.assignedGrade === e.grade)) return err("ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy"].includes(actor.role) && !actorPerms.includes("exams") && !(actor.role === "teacher" && actor.assignedGrade === e.grade)) return err("ፈቃድ የለዎትም።", 403);
     const max = body.maxScore !== undefined ? Number(body.maxScore) : e.maxScore, score = body.score !== undefined ? Number(body.score) : e.score;
     if (Number.isNaN(score) || score < 0 || score > max) return err(`ውጤቱ ከ0 እስከ ${max} መካከል መሆን አለበት።`);
     for (const k of ["subject", "examTitle", "term", "remarks"]) if (body[k] !== undefined) e[k] = String(body[k]).trim();
@@ -8649,7 +8833,7 @@ async function handler(request, env, ctx) {
   if (idMatch && idMatch[1] === "exams" && method === "DELETE") {
     const id = Number(idMatch[2]), e = await get(env, "exams", id);
     if (!e) return err("የፈተና ውጤቱ አልተገኘም።", 404);
-    if (!["head", "deputy"].includes(actor.role) && !(actor.role === "teacher" && actor.assignedGrade === e.grade)) return err("ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy"].includes(actor.role) && !actorPerms.includes("exams") && !(actor.role === "teacher" && actor.assignedGrade === e.grade)) return err("ፈቃድ የለዎትም።", 403);
     await remove(env, "exams", id);
     return json({ ok: true });
   }
@@ -8659,14 +8843,14 @@ async function handler(request, env, ctx) {
     const date = url.searchParams.get("date"), grade = url.searchParams.get("grade"), users = await all(env, "users");
     const allAtt = await all(env, "attendance");
     let rows = allAtt.slice();
-    if (ADMIN_STAFF_ROLES.includes(actor.role)) { if (grade) rows = rows.filter((x) => x.grade === Number(grade)); if (date) rows = rows.filter((x) => x.date === date); }
+    if (hasPerm("exams")) { if (grade) rows = rows.filter((x) => x.grade === Number(grade)); if (date) rows = rows.filter((x) => x.date === date); }
     else if (actor.role === "teacher") rows = actor.assignedGrade ? rows.filter((x) => x.grade === actor.assignedGrade && (!date || x.date === date)) : [];
     else if (actor.role === "student") rows = rows.filter((x) => x.studentId === actor.id);
     else rows = [];
     rows = rows.map((x) => ({ ...x, studentName: users.find((u) => u.id === x.studentId)?.fullName || "", recordedByName: users.find((u) => u.id === x.recordedBy)?.fullName || "" }));
     rows.sort((x, y) => String(y.date).localeCompare(String(x.date)) || (x.grade - y.grade) || String(x.studentName).localeCompare(String(y.studentName)));
     const settings = await getSystemSettings(env);
-    const absenceAlerts = settings.absence_alerts && ["head", "deputy", "secretary", "teacher"].includes(actor.role)
+    const absenceAlerts = settings.absence_alerts && (["head", "deputy", "secretary", "teacher"].includes(actor.role) || actorPerms.includes("exams"))
       ? computeAbsenceAlerts(actor.role === "teacher" ? allAtt.filter((r) => r.grade === actor.assignedGrade) : allAtt, users)
       : [];
     return json({ attendance: rows, absenceAlerts });

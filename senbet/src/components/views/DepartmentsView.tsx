@@ -10,6 +10,7 @@ import {
   Layers,
   Plus,
   Send,
+  Shield,
   ShieldCheck,
   Trash2,
   Upload,
@@ -19,13 +20,16 @@ import { motion, useReducedMotion } from 'motion/react';
 import { apiFetch, getEntityDownloadUrl, getUploadConfig, registerDirectTeleDriveUpload, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind, type UploadServerConfig } from '../../utils/api';
 import {
   DEFAULT_DEPARTMENTS,
+  DELEGATED_PERMISSIONS,
   formatEthiopianNumeric,
   getDepartmentLabel,
   isAdminStaff,
   isLeadershipRole,
+  sanitizeDelegatedPermissions,
   syncDepartmentsRegistry,
 } from '../../utils/school';
 import type {
+  DelegatedPermission,
   DepartmentId,
   DepartmentMaterial,
   DepartmentRecord,
@@ -87,6 +91,8 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [departments, setDepartments] = useState<DepartmentRecord[]>(DEFAULT_DEPARTMENTS);
   const [permissionsMap, setPermissionsMap] = useState<Record<string, DeptPermission>>({});
   const [subDepartments, setSubDepartments] = useState<SubDepartment[]>([]);
+  const [permUsers, setPermUsers] = useState<UserRecord[]>([]);
+  const [updatingPermUserId, setUpdatingPermUserId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -189,6 +195,11 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       setPermissionsMap(deptRes.permissions || {});
       setSubDepartments(deptRes.subDepartments || []);
       syncDepartmentsRegistry(deptRes.departments);
+
+      if (isAdmin || isDeptHead) {
+        const usersRes = await apiFetch<{ users: UserRecord[] }>('/api/users').catch(() => ({ users: [] }));
+        setPermUsers(Array.isArray(usersRes?.users) ? usersRes.users : []);
+      }
     } catch (err: any) {
       setErrorMsg(err.message);
     } finally {
@@ -367,6 +378,33 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       setStatusMsg(`የ${getDepartmentLabel(deptId, departments)} የፋይል ፈቃድ ተዘምኗል።`);
     } catch (err: any) {
       setErrorMsg(err.message);
+    }
+  }
+
+  async function handleToggleDelegatedModulePerm(target: UserRecord, perm: DelegatedPermission, enabled: boolean) {
+    const actorHeld = sanitizeDelegatedPermissions(currentUser.delegatedPermissions);
+    if (!isAdmin && !actorHeld.includes(perm)) return;
+
+    const currentTargetPerms = sanitizeDelegatedPermissions(target.delegatedPermissions);
+    const nextPerms = enabled
+      ? Array.from(new Set([...currentTargetPerms, perm]))
+      : currentTargetPerms.filter((p) => p !== perm);
+    const payloadPerms = isAdmin ? nextPerms : nextPerms.filter((p) => actorHeld.includes(p));
+
+    setUpdatingPermUserId(target.id);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const res = await apiFetch<{ user: UserRecord }>(`/api/users/${target.id}/permissions`, {
+        method: 'PUT',
+        body: JSON.stringify({ delegatedPermissions: payloadPerms }),
+      });
+      setPermUsers((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
+      setStatusMsg(`የ${target.fullName} የተወከሉ ፈቃዶች ተዘምነዋል።`);
+    } catch (err: any) {
+      setErrorMsg(err.message);
+    } finally {
+      setUpdatingPermUserId(null);
     }
   }
 
@@ -1094,6 +1132,102 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
               </table>
             </div>
           </div>
+
+          {/* Hierarchical Delegated Module Permissions Matrix */}
+          {(() => {
+            const actorHeldPerms = sanitizeDelegatedPermissions(currentUser.delegatedPermissions);
+            const targetUsers = isAdmin
+              ? permUsers.filter((u) => u.role === 'dept_head')
+              : permUsers.filter(
+                  (u) => u.role === 'dept_member' && u.department === currentUser.department
+                );
+            return (
+              <div className="glass-card overflow-hidden rounded-2xl">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 px-5 py-4">
+                  <div className="flex items-center gap-2">
+                    <Shield className="h-4 w-4 text-amber-300" />
+                    <div>
+                      <h3 className="text-sm font-bold text-white">
+                        {isAdmin
+                          ? 'ለየክፍል ሀላፊዎች (ተመዳቢ) የተወከሉ የሞጁል ፈቃዶች'
+                          : 'ለክፍል አባላት የሚተላለፉ የሞጁል ፈቃዶች'}
+                      </h3>
+                      <p className="text-[11px] text-white/65">
+                        {isAdmin
+                          ? 'ለእያንዳንዱ የክፍል ሀላፊ (ተመዳቢ) የሚፈቀዱ ሞጁሎችን ይምረጡ። ፈቃድ ሲያነሱ በክፍሉ ውስጥ ለአባላት የተሰጠውም በራስ-ሰር ይነሳል።'
+                          : actorHeldPerms.length > 0
+                          ? 'አስተዳዳሪው ለእርስዎ ከሰጣቸው ፈቃዶች ውስጥ ብቻ ለክፍልዎ አባላት ማጋራት ይችላሉ።'
+                          : 'በአሁኑ ጊዜ አስተዳዳሪው ለእርስዎ የተወከለ የሞጁል ፈቃድ አልሰጠም።'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {targetUsers.length === 0 ? (
+                  <p className="px-5 py-6 text-center text-xs text-white/60">
+                    {isAdmin
+                      ? 'ምንም የክፍል ሀላፊ (ተመዳቢ) አልተገኘም።'
+                      : 'በክፍልዎ ውስጥ ምንም የክፍል አባል አልተገኘም።'}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-white/15 bg-white/5 text-white/75">
+                        <tr>
+                          <th className="px-4 py-3 font-semibold">
+                            {isAdmin ? 'የክፍል ሀላፊ (ተመዳቢ)' : 'የክፍል አባል'}
+                          </th>
+                          {DELEGATED_PERMISSIONS.map((perm) => (
+                            <th key={perm.key} className="px-2 py-3 text-center font-semibold">
+                              <span className="block text-[11px]">{perm.shortLabel}</span>
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {targetUsers.map((target) => {
+                          const targetPerms = sanitizeDelegatedPermissions(target.delegatedPermissions);
+                          const rowBusy = updatingPermUserId === target.id;
+                          return (
+                            <tr key={target.id} className="hover:bg-white/[0.03]">
+                              <td className="px-4 py-3">
+                                <p className="font-semibold text-white">{target.fullName}</p>
+                                <p className="text-[11px] text-amber-200/85">
+                                  {getDepartmentLabel(target.department, departments)}
+                                </p>
+                              </td>
+                              {DELEGATED_PERMISSIONS.map((perm) => {
+                                const allowed = isAdmin || actorHeldPerms.includes(perm.key);
+                                const checked = targetPerms.includes(perm.key) && allowed;
+                                return (
+                                  <td key={perm.key} className="px-2 py-3 text-center">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      disabled={!allowed || rowBusy}
+                                      title={
+                                        allowed
+                                          ? perm.label
+                                          : 'ይህ ፈቃድ በአስተዳዳሪ ለእርስዎ አልተሰጠም'
+                                      }
+                                      onChange={(e) =>
+                                        handleToggleDelegatedModulePerm(target, perm.key, e.target.checked)
+                                      }
+                                      className="h-4 w-4 rounded accent-amber-400 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                                    />
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       )}
 

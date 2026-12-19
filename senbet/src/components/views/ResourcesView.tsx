@@ -20,6 +20,7 @@ import {
 import {
   getDivisionLabel,
   getGradeLabel,
+  hasDelegatedPermission,
   isAdminStaff,
   isLeadershipRole,
   ROLE_LABELS,
@@ -85,7 +86,9 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
 
   const isReceiver = currentUser.role === 'student';
   const canUpload =
-    isAdminStaff(currentUser.role) || ['teacher', 'dept_head'].includes(currentUser.role);
+    isAdminStaff(currentUser.role) ||
+    ['teacher', 'dept_head'].includes(currentUser.role) ||
+    hasDelegatedPermission(currentUser, 'resources');
 
   async function loadResources() {
     setLoading(true);
