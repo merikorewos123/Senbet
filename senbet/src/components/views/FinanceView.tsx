@@ -13,7 +13,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { apiFetch, uploadFileToStorage } from '../../utils/api';
+import { apiFetch, uploadOriginalAndTelegramSegments } from '../../utils/api';
 import {
   formatEthiopianDateTime,
   formatEthiopianMonthLabel,
@@ -194,8 +194,10 @@ export function FinanceView({
       let receiptUploadId: string | undefined;
       if (receipt) {
         setReceiptStatus('ደረሰኙን በመጫን ላይ...');
-        const stored = await uploadFileToStorage(receipt, (percent) =>
-          setReceiptStatus(`ደረሰኙን በመጫን ላይ... ${percent}%`)
+        const stored = await uploadOriginalAndTelegramSegments(
+          receipt,
+          (percent) => setReceiptStatus(`ደረሰኙን ወደ Telegram በመጫን ላይ... ${percent}%`),
+          { storageMode: 'teledrive', allowLargeTeledrive: true }
         );
         receiptUploadId = stored.uploadId;
       }

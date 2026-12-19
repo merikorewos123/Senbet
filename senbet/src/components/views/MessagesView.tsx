@@ -485,20 +485,7 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
       setAttachmentFile(null);
       return;
     }
-    const allowLargeTeledrive = Boolean(
-      uploadConfig?.teledriveEnabled &&
-        (uploadConfig.permanentStorageProvider === 'TELEDRIVE' ||
-          (uploadConfig.permanentStorageProvider === 'TELEGRAM' && uploadConfig.teledriveMtprotoConnected) ||
-          (!uploadConfig.driveEnabled && !uploadConfig.telecloudEnabled))
-    );
-    const allowLargeTelecloud = Boolean(
-      !allowLargeTeledrive &&
-        uploadConfig?.telecloudEnabled &&
-        (uploadConfig.permanentStorageProvider === 'TELECLOUD' ||
-          uploadConfig.permanentStorageProvider === 'BOTH_REDUNDANT' ||
-          !uploadConfig.driveEnabled)
-    );
-    const err = validateUploadFile(file, { allowLargeTelecloud, allowLargeTeledrive });
+    const err = validateUploadFile(file, { allowLargeTeledrive: true });
     if (err) {
       setErrorMsg(err);
       setAttachmentFile(null);
@@ -534,57 +521,76 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
       } = {};
 
       if (attachmentFile) {
-        const allowLargeTeledrive = Boolean(
-          uploadConfig?.teledriveEnabled &&
-            (uploadConfig.permanentStorageProvider === 'TELEDRIVE' ||
-              (uploadConfig.permanentStorageProvider === 'TELEGRAM' && uploadConfig.teledriveMtprotoConnected) ||
-              (!uploadConfig.driveEnabled && !uploadConfig.telecloudEnabled))
-        );
-        let directDone: {
+        const TELEGRAM_BOT_MAX_BYTES = 20 * 1024 * 1024;
+        let uploaded: {
           uploadId: string;
           originalFileName: string;
           mimeType: string;
-        } | null = null;
-        if (allowLargeTeledrive) {
-          try {
-            const tdClient = await import('../../utils/teledriveClient');
-            const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
-            if (tdState.connected) {
-              setUploadPercent(2);
-              setUploadStatusText('ወደ Telegram እንደ አንድ ሙሉ ፋይል በቀጥታ በመጫን ላይ (Browser-Direct)...');
-              const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
-                file: attachmentFile,
-                onProgress: (info) => {
-                  setUploadPercent(Math.min(96, info.percent));
-                  setUploadStatusText(
-                    info.status === 'throttled' ? info.statusText : `Single file · ${info.percent}%`
-                  );
-                },
-              });
-              const reg = await registerDirectTeleDriveUpload({
-                ...remoteRef,
-                forMessage: true,
-              });
-              directDone = {
-                uploadId: reg.uploadId,
-                originalFileName: reg.originalFileName,
-                mimeType: reg.mimeType,
-              };
-            }
-          } catch {
-            directDone = null;
+        };
+        if (attachmentFile.size > TELEGRAM_BOT_MAX_BYTES) {
+          const tdClient = await import('../../utils/teledriveClient');
+          const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+          if (!tdState.connected) {
+            throw new Error(
+              'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
+            );
           }
-        }
-        const uploaded = directDone
-          ? directDone
-          : await uploadOriginalAndTelegramSegments(
+          setUploadPercent(2);
+          setUploadStatusText('ወደ Telegram እንደ አንድ ሙሉ ፋይል በቀጥታ በመጫን ላይ (Browser-Direct)...');
+          const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
+            file: attachmentFile,
+            onProgress: (info) => {
+              setUploadPercent(Math.min(96, info.percent));
+              setUploadStatusText(
+                info.status === 'throttled' ? info.statusText : `Single file · ${info.percent}%`
+              );
+            },
+          });
+          const reg = await registerDirectTeleDriveUpload({
+            ...remoteRef,
+            forMessage: true,
+          });
+          uploaded = {
+            uploadId: reg.uploadId,
+            originalFileName: reg.originalFileName,
+            mimeType: reg.mimeType,
+          };
+        } else {
+          try {
+            uploaded = await uploadOriginalAndTelegramSegments(
               attachmentFile,
               (pct, _loaded, _total, status) => {
                 setUploadPercent(pct);
                 if (status) setUploadStatusText(status);
               },
-              { forMessage: true, storageMode: allowLargeTeledrive ? 'teledrive' : 'both', allowLargeTeledrive }
+              { forMessage: true, storageMode: 'teledrive', allowLargeTeledrive: true }
             );
+          } catch (relayErr) {
+            const tdClient = await import('../../utils/teledriveClient');
+            const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+            if (!tdState.connected) throw relayErr;
+            setUploadPercent(2);
+            setUploadStatusText('ወደ Telegram እንደ አንድ ሙሉ ፋይል በቀጥታ በመጫን ላይ (Browser-Direct)...');
+            const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
+              file: attachmentFile,
+              onProgress: (info) => {
+                setUploadPercent(Math.min(96, info.percent));
+                setUploadStatusText(
+                  info.status === 'throttled' ? info.statusText : `Single file · ${info.percent}%`
+                );
+              },
+            });
+            const reg = await registerDirectTeleDriveUpload({
+              ...remoteRef,
+              forMessage: true,
+            });
+            uploaded = {
+              uploadId: reg.uploadId,
+              originalFileName: reg.originalFileName,
+              mimeType: reg.mimeType,
+            };
+          }
+        }
         attachmentPayload = {
           uploadId: uploaded.uploadId,
           originalFileName: uploaded.originalFileName,

@@ -2834,88 +2834,61 @@ async function deleteTeleDriveRemoteObject(env, row) {
   }
 }
 
-async function uploadToTeleDriveStorage(env, tdCfg, { blob, fileName, mimeType, sha256Hash }, requestOrigin = "") {
-  let teledriveFileId = null;
-  let telegramFileId = null;
-  let remoteMsgId = null;
-  let remoteChannelId = tdCfg.channelId || null;
-
-  // On Cloudflare Workers Free (10 ms CPU ceiling), prefer fast Bot API fetch for <=20 MiB files
-  // before attempting pure-JS GramJS MTProto AES-IGE handshakes.
-  if (tdCfg.botToken && tdCfg.channelId && blob.size <= TELEGRAM_MAX_FILE_BYTES) {
-    try {
-      const primaryMethod = detectTelegramUploadMethod(fileName, mimeType, blob.size);
-      const methods = primaryMethod.endpoint === "sendDocument" ? [primaryMethod] : [primaryMethod, { endpoint: "sendDocument", field: "document" }];
-      for (const methodCfg of methods) {
-        const form = new FormData();
-        form.append("chat_id", tdCfg.channelId);
-        form.append("caption", `${String(fileName || "").slice(0, 900)} | sha256:${String(sha256Hash || "").slice(0, 16)}`);
-        form.append(methodCfg.field, blob, fileName);
-        const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tdCfg.botToken)}/${methodCfg.endpoint}`, {
-          method: "POST",
-          body: form
-        });
-        const data = await res.json().catch(() => null);
-        const fid = extractTelegramFileId(data?.result);
-        if (res.ok && data?.ok && fid) {
-          telegramFileId = String(fid);
-          remoteMsgId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
-          teledriveFileId = `tgmsg:${remoteMsgId || telegramFileId}`;
-          return { teledriveFileId, telegramFileId, remoteChannelId, remoteMsgId, sha256Hash };
-        }
-      }
-    } catch {}
+async function uploadBlobToTelegramBotApi(env, tdCfg, { blob, fileName, mimeType, sha256Hash = "" }) {
+  const tgCfg = await getTelegramConfig(env).catch(() => ({ botToken: "", chatId: "" }));
+  const botToken = String(tdCfg?.botToken || tgCfg.botToken || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  const rawTdChat = String(tdCfg?.channelId || "").trim();
+  const rawTgChat = String(tgCfg.chatId || env?.TELEGRAM_STORAGE_CHAT_ID || "").trim();
+  // Telegram Bot API cannot post to "me" (Saved Messages); prefer a real numeric/channel chat ID.
+  const chatId = rawTdChat && rawTdChat !== "me" ? rawTdChat : rawTgChat && rawTgChat !== "me" ? rawTgChat : "";
+  if (!botToken || !chatId) {
+    throw new Error("የTelegram Bot Token እና የማከማቻ Channel/Chat ID አልተዋቀሩም። እባክዎ በAdmin Settings → Telegram Vault ውስጥ ያዋቅሩ (ለ20 MB በላይ Browser-Direct OTP ይጠቀሙ)።");
   }
-
-  const useInternalMtproto = Boolean(
-    tdCfg.apiId &&
-      tdCfg.apiHash &&
-      tdCfg.sessionString &&
-      (!tdCfg.endpointUrl || isBuiltInTeleDriveEndpoint(tdCfg.endpointUrl, requestOrigin))
-  );
-
-  if (useInternalMtproto) {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const mt = await mtprotoUploadSingleBuffer({
-      apiId: tdCfg.apiId,
-      apiHash: tdCfg.apiHash,
-      sessionString: tdCfg.sessionString,
-      channelId: tdCfg.channelId || "me",
-      buffer: bytes,
-      fileName,
-      mimeType,
-      caption: `${String(fileName || "").slice(0, 900)} | sha256:${String(sha256Hash || "").slice(0, 16)}`
-    });
-    teledriveFileId = mt.teledriveFileId;
-    remoteChannelId = mt.remoteChannelId;
-    remoteMsgId = mt.remoteMsgId;
-    return { teledriveFileId, telegramFileId, remoteChannelId, remoteMsgId, sha256Hash };
-  }
-
-  if (tdCfg.endpointUrl && tdCfg.apiToken && !isBuiltInTeleDriveEndpoint(tdCfg.endpointUrl, requestOrigin) && isValidTeleCloudEndpoint(tdCfg.endpointUrl)) {
+  const docBlob = blob instanceof Blob ? blob : new Blob([blob], { type: mimeType || "application/octet-stream" });
+  const primaryMethod = detectTelegramUploadMethod(fileName, mimeType || docBlob.type, docBlob.size);
+  const methods = primaryMethod.endpoint === "sendDocument" ? [primaryMethod] : [primaryMethod, { endpoint: "sendDocument", field: "document" }];
+  const caption = `${String(fileName || "").slice(0, 900)}${sha256Hash ? ` | sha256:${String(sha256Hash).slice(0, 16)}` : ""}`;
+  let lastError = null;
+  for (const methodCfg of methods) {
     try {
       const form = new FormData();
-      form.append("file", blob, fileName);
-      form.append("name", fileName);
-      const endpoint = tdCfg.edition === "teldrive"
-        ? `${tdCfg.endpointUrl}/api/uploads/${encodeURIComponent(crypto.randomUUID())}?fileName=${encodeURIComponent(fileName)}&partName=${encodeURIComponent(fileName)}&partNo=1&totalParts=1`
-        : `${tdCfg.endpointUrl}/api/v1/files/upload`;
-      const res = await fetch(endpoint, {
+      form.append("chat_id", chatId);
+      form.append("caption", caption);
+      form.append(methodCfg.field, docBlob, fileName);
+      const res = await fetch(`https://api.telegram.org/bot${encodeURIComponent(botToken)}/${methodCfg.endpoint}`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${tdCfg.apiToken}` },
         body: form
       });
-      const data = await res.json().catch(() => null);
-      if (res.ok && (data?.id || data?.file?.id || data?.fileId)) {
-        teledriveFileId = String(data?.id || data?.file?.id || data?.fileId);
+      const raw = await res.text().catch(() => "");
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch {}
+      const fid = extractTelegramFileId(data?.result);
+      if (res.ok && data?.ok && fid) {
+        const telegramFileId = String(fid);
+        const remoteMsgId = data?.result?.message_id != null ? Number(data.result.message_id) : null;
+        return {
+          teledriveFileId: `tgmsg:${remoteMsgId || telegramFileId}`,
+          telegramFileId,
+          remoteChannelId: chatId,
+          remoteMsgId,
+          sha256Hash: sha256Hash || null
+        };
       }
-    } catch {}
+      const desc = data?.description || `HTTP ${res.status}`;
+      lastError = new Error(`Telegram (${methodCfg.endpoint}) ስህተት: ${desc}`);
+      // Don't retry sendDocument if chat/token itself is invalid
+      if (res.status === 401 || res.status === 404 || /chat not found|unauthorized|not a member|forbidden|FILE_TOO_BIG|too big/i.test(desc)) {
+        break;
+      }
+    } catch (e) {
+      lastError = e;
+    }
   }
+  throw lastError || new Error("ወደ Telegram መጫን አልተሳካም።");
+}
 
-  if (!teledriveFileId && !telegramFileId) {
-    throw new Error("ወደ TeleDrive ማስቀመጥ አልተቻለም። የTelegram MTProto Session ወይም የTeleDrive API Token ያረጋግጡ።");
-  }
-  return { teledriveFileId, telegramFileId, remoteChannelId, remoteMsgId, sha256Hash };
+async function uploadToTeleDriveStorage(env, tdCfg, { blob, fileName, mimeType, sha256Hash }, _requestOrigin = "") {
+  return uploadBlobToTelegramBotApi(env, tdCfg, { blob, fileName, mimeType, sha256Hash });
 }
 
 async function streamTeleDriveResponse(request, env, target, type, filename, requestOrigin = "") {
@@ -5086,25 +5059,16 @@ async function handler(request, env, ctx) {
       }
     }
     if ((subPath === "/api/v1/files/upload" || subPath === "/v1/files/upload") && method === "POST") {
-      if (!tdCfg.hasMtproto) return err("Telegram MTProto session is not connected yet.", 503);
       const blob = body.file;
       if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) return err("File is required.", 400);
+      if (blob.size > TELEGRAM_MAX_FILE_BYTES) {
+        return err("Files larger than 20 MB (up to 2 GB) must be uploaded via Browser-Direct Telegram Vault (OTP).", 422, { code: "BROWSER_DIRECT_REQUIRED", retryable: false });
+      }
       const fileName = preserveFileName(body.name || body.originalFileName || blob.name || "file.bin");
       const mimeType = String(body.mimeType || blob.type || mimeFor(fileName) || "application/octet-stream");
       try {
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        const sha256Hash = await sha256HexBytes(bytes);
-        const mt = await mtprotoUploadSingleBuffer({
-          apiId: tdCfg.apiId,
-          apiHash: tdCfg.apiHash,
-          sessionString: tdCfg.sessionString,
-          channelId: tdCfg.channelId || "me",
-          buffer: bytes,
-          fileName,
-          mimeType,
-          caption: `${fileName.slice(0, 900)} | sha256:${sha256Hash.slice(0, 16)}`
-        });
-        return json({ id: mt.teledriveFileId, file: { id: mt.teledriveFileId, name: fileName, size: bytes.byteLength, mimeType } }, 201);
+        const storedTd = await uploadBlobToTelegramBotApi(env, tdCfg, { blob, fileName, mimeType, sha256Hash: String(body.sha256Hash || "").trim() || "" });
+        return json({ id: storedTd.teledriveFileId, file: { id: storedTd.teledriveFileId, name: fileName, size: blob.size, mimeType } }, 201);
       } catch (e) {
         return err(String(e?.message || "TeleDrive upload failed."), 502);
       }
@@ -7380,9 +7344,7 @@ async function handler(request, env, ctx) {
     return uploadTelegramPart(env, actor, body);
   }
   if (path === "/api/files/upload-chunk" && method === "POST") {
-    if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
-    const fallbackToPortal = url.searchParams.get("fallback") === "portal" || body?.fallback === "portal";
-    return uploadChunkCore(env, actor, body, { fallbackToPortal });
+    return err("ሁሉም ፋይሎች በTelegram ብቻ ይጫናሉ። ≤ 20 MB በTelegram Bot API (/api/files/teledrive/upload)፣ ከ20 MB በላይ እስከ 2 GB በBrowser-Direct Telegram Vault (OTP) ይጫኑ።", 422, { code: "BROWSER_DIRECT_REQUIRED", retryable: false });
   }
   if (path === "/api/files/finalize" && method === "POST") {
     if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
@@ -7390,38 +7352,82 @@ async function handler(request, env, ctx) {
   }
   if (path === "/api/files/upload" && method === "POST") {
     if (!canUploadActor && !(actor.status === "ACTIVE" && (body.forMessage || url.searchParams.get("forMessage") === "1"))) return err("ፈቃድ የለዎትም።", 403);
-    let file = body.file;
-    if (!file && typeof body.base64 === "string") {
-      try { file = new Blob([bytesFromBase64(body.base64)], { type: body.mimeType || "application/octet-stream" }); } catch { return err("Base64 ፋይሉ ትክክል አይደለም።", 400); }
+    let blob = body.file;
+    if (!blob && typeof body.base64 === "string") {
+      try { blob = new Blob([bytesFromBase64(body.base64)], { type: body.mimeType || "application/octet-stream" }); } catch { return err("Base64 ፋይሉ ትክክል አይደለም።", 400); }
     }
-    if (!file) return err("ፋይል አልተሰጠም።", 400);
-    const uploadId = String(body.uploadId || crypto.randomUUID());
-    const fallbackToPortal = url.searchParams.get("fallback") === "portal" || body?.fallback === "portal";
-    const chunkRes = await uploadChunkCore(
-      env,
-      actor,
-      { ...body, file, uploadId, chunkIndex: 0, totalChunks: 1, fileSize: file.size, originalName: body.originalName || body.originalFileName || file.name, mimeType: body.mimeType || file.type },
-      { fallbackToPortal }
-    );
-    if (!chunkRes.ok) return chunkRes;
-    const chunkData = await chunkRes.json().catch(() => ({}));
-    const finRes = await finalizeUpload(env, actor, uploadId, body, ctx);
-    if (!finRes.ok) return finRes;
-    const finData = await finRes.json().catch(() => ({}));
-    return json({
-      ...finData,
-      fileId: chunkData.fileId,
-      googleDriveFileId: chunkData.googleDriveFileId ?? finData.googleDriveFileId ?? null,
-      driveId: chunkData.driveId || finData.driveId,
-      providerId: chunkData.providerId || finData.providerId,
-      telegramFileId: chunkData.telegramFileId || finData.telegramFileId || null,
-      fallbackUsed: Boolean(chunkData.fallbackUsed),
-      ok: true
-    }, 201);
+    if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) return err("ፋይል አልተሰጠም።", 400);
+    const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
+    const originalName = preserveFileName(body.originalName || body.originalFileName || body.fileName || blob.name);
+    const mimeType = String(body.mimeType || blob.type || mimeFor(originalName) || "application/octet-stream").trim();
+    const fileSize = blob.size;
+    if (fileSize > TELEGRAM_MAX_FILE_BYTES) {
+      return err("ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው።", 422, { code: "BROWSER_DIRECT_REQUIRED", retryable: false });
+    }
+    const headerBytes = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+    const magicErr = verifyUploadMagicBytes(originalName, mimeType, headerBytes);
+    if (magicErr) return err(magicErr, 400);
+
+    const tdCfg = await getTeleDriveConfig(env);
+    try {
+      const sha256Hash = String(body.sha256Hash || "").trim() || "";
+      const storedTd = await uploadBlobToTelegramBotApi(env, tdCfg, { blob, fileName: originalName, mimeType, sha256Hash });
+      const stageData = {
+        uploadId,
+        userId: actor.id,
+        originalName,
+        mimeType,
+        fileSize,
+        totalChunks: 1,
+        driveId: "TELEDRIVE",
+        providerId: "TELEDRIVE",
+        providerEdition: tdCfg.edition,
+        storageMode: "teledrive",
+        retentionPolicy: "UNTIL_UPLOADER_DELETED",
+        teledriveFileId: storedTd.teledriveFileId,
+        telegramFileId: storedTd.telegramFileId,
+        telegramMessageId: storedTd.remoteMsgId,
+        telegramBackedUpAt: storedTd.telegramFileId ? now() : null,
+        remoteChannelId: storedTd.remoteChannelId,
+        remoteMsgId: storedTd.remoteMsgId,
+        sha256Hash: storedTd.sha256Hash,
+        chunks: [{ chunkIndex: 0, byteLength: fileSize, driveId: "TELEDRIVE", googleDriveFileId: null, telegramFileId: storedTd.telegramFileId, teledriveFileId: storedTd.teledriveFileId }],
+        telegramParts: storedTd.telegramFileId ? [{ partIndex: 0, partLabel: originalName, partFilename: originalName, telegramFileId: storedTd.telegramFileId }] : [],
+        telegramPartCount: storedTd.telegramFileId ? 1 : 0,
+        telegramPermanent: true,
+        finalized: true,
+        finalizedAt: Date.now(),
+        backupStatus: "teledrive_backed_up",
+        createdAt: Date.now()
+      };
+      await kvPut(env, "upload:" + uploadId, JSON.stringify(stageData), { expirationTtl: 86400 });
+      return json({
+        ok: true,
+        uploadId,
+        originalFileName: originalName,
+        mimeType,
+        fileSize,
+        fileId: storedTd.teledriveFileId,
+        driveId: "TELEDRIVE",
+        providerId: "TELEDRIVE",
+        retentionPolicy: "UNTIL_UPLOADER_DELETED",
+        teledriveFileId: storedTd.teledriveFileId,
+        telegramFileId: storedTd.telegramFileId,
+        remoteChannelId: storedTd.remoteChannelId,
+        remoteMsgId: storedTd.remoteMsgId,
+        backupStatus: "teledrive_backed_up"
+      }, 201);
+    } catch (e) {
+      return err(String(e?.message || "ወደ Telegram መጫን አልተሳካም።"), 502, { retryable: false });
+    }
   }
 
   // TeleCloud S3 Direct Full-File Upload Endpoints (Single PUT <= 256 MiB / Multipart > 256 MiB)
   if (path === "/api/files/telecloud/upload-init" && method === "POST") {
+    return err("TeleCloud upload ተሰናክሏል — ሁሉም ፋይሎች በTelegram ቋሚ ማከማቻ ብቻ ይጫናሉ።", 422, { code: "TELEGRAM_ONLY", retryable: false });
+  }
+  if (path === "/api/files/telecloud/upload-init-disabled" && method === "POST") {
     if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) return err("ፈቃድ የለዎትም።", 403);
     const tcCfg = await getTeleCloudConfig(env);
     if (!tcCfg.enabled || !tcCfg.configured) {
@@ -7590,238 +7596,24 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/teledrive/upload-init" && method === "POST") {
-    if (!canUploadActor && !(actor.status === "ACTIVE" && body.forMessage)) {
-      return err("ፈቃድ የለዎትም።", 403);
-    }
-    const tdCfg = await getTeleDriveConfig(env);
-    if (!tdCfg.enabled || !tdCfg.configured) {
-      return err("የTeleDrive ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
-    }
-    if (!tdCfg.hasMtproto) {
-      return err("እስከ 2 GB ፋይል ለመጫን መጀመሪያ በTeleDrive ክፍል ውስጥ በTelegram API ID + Hash + ስልክ (OTP) ይግቡ።", 503);
-    }
-    const sessStatus = await isMtprotoSessionInvalid(env, tdCfg.sessionString);
-    if (sessStatus.invalid) {
-      return err(sessStatus.reason, 401, {
-        code: "MTPROTO_AUTH_UNREGISTERED",
-        authExpired: true,
-        retryable: false
-      });
-    }
-    const uploadId = String(body.uploadId || crypto.randomUUID()).trim();
-    if (!/^[A-Za-z0-9_-]{16,80}$/.test(uploadId)) return err("የመጫኛ መለያ ትክክል አይደለም።", 400);
-    const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName);
-    const mimeType = String(body.mimeType || mimeFor(originalName) || "application/octet-stream").trim();
-    const fileSize = Number(body.fileSize || 0);
-    if (!Number.isFinite(fileSize) || fileSize <= 0) return err("የፋይሉ መጠን ከ 0 በላይ መሆን አለበት።", 400);
-    const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTeledrive: true });
-    if (validation.error) return err(validation.error, 413);
-
-    const targetDeptId = String(body.deptId || (actor.role === "dept_head" ? actor.department : "") || "").trim();
-    if (targetDeptId) {
-      const perms = await getDeptPermission(env, targetDeptId);
-      const cat = filePermissionCategory(originalName, mimeType);
-      const allowed = cat === "pdf" ? perms.allowPdf : cat === "excel" ? perms.allowExcel : cat === "ppt" ? perms.allowPpt : cat === "audio" ? perms.allowAudio : cat === "video" ? perms.allowVideo : perms.allowDoc;
-      if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
-    }
-
-    const httpChunkSize = TELEDRIVE_WORKER_HTTP_CHUNK_BYTES; // 512 KiB = 1 * 512 KiB MTProto part (Cloudflare Workers CPU-safe)
-    const totalHttpChunks = Math.max(1, Math.ceil(fileSize / httpChunkSize));
-    const totalTgParts = Math.max(1, Math.ceil(fileSize / TELEDRIVE_TG_PART_BYTES));
-    const isBig = fileSize > TELEDRIVE_BIG_FILE_THRESHOLD;
-    const tgFileId = randomTelegramFileIdString();
-
-    const stageData = {
-      uploadId,
-      userId: actor.id,
-      originalName,
-      mimeType,
-      fileSize,
-      totalChunks: totalHttpChunks,
-      httpChunkSize,
-      totalTgParts,
-      tgFileId,
-      isBig,
-      uploadedChunkIndices: [],
-      driveId: "TELEDRIVE",
-      providerId: "TELEDRIVE",
-      providerEdition: tdCfg.edition,
-      storageMode: "teledrive",
-      retentionPolicy: "UNTIL_UPLOADER_DELETED",
-      remoteChannelId: tdCfg.channelId || "me",
-      teledriveFileId: null,
-      telegramFileId: null,
-      finalized: false,
-      backupStatus: "uploading_teledrive",
-      createdAt: Date.now()
-    };
-    await kvPut(env, "upload:" + uploadId, JSON.stringify(stageData), { expirationTtl: 86400 });
-    return json({
-      ok: true,
-      uploadId,
-      chunkSize: httpChunkSize,
-      totalChunks: totalHttpChunks,
-      totalTgParts,
-      maxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
-      recommendedConcurrency: 1,
-      runtime: "cloudflare-worker"
-    }, 201);
+    return err("ከ20 MB በላይ የሆኑ ፋይሎች በCloudflare Worker MTProto አይጫኑም (Error 1102 ለመከላከል)። እባክዎ በAdmin Settings → Telegram Vault በBrowser-Direct OTP ይግቡ።", 422, {
+      code: "BROWSER_DIRECT_REQUIRED",
+      retryable: false
+    });
   }
 
   if (path === "/api/files/teledrive/upload-chunk" && method === "POST") {
-    const uploadId = String(body.uploadId || url.searchParams.get("uploadId") || "").trim();
-    const chunkIndex = Number(body.chunkIndex ?? url.searchParams.get("chunkIndex"));
-    const stageKey = "upload:" + uploadId;
-    const cachedTd = parsePayload(await kvGet(env, "meta:teledrive_config").catch(() => null));
-    const stage = uploadId ? parsePayload(await kvGet(env, stageKey)) : null;
-    if (!stage || stage.userId !== actor.id || stage.storageMode !== "teledrive") {
-      return err("የመጫኛ ክፍለ-ጊዜው አልተገኘም።", 404);
-    }
-    const tdCfg =
-      cachedTd && cachedTd.apiId && cachedTd.apiHash && cachedTd.sessionString
-        ? {
-            enabled: cachedTd.enabled !== false,
-            hasMtproto: true,
-            apiId: String(cachedTd.apiId).trim(),
-            apiHash: String(cachedTd.apiHash).trim(),
-            sessionString: String(cachedTd.sessionString).trim()
-          }
-        : await getTeleDriveConfig(env);
-    if (!tdCfg.enabled || !tdCfg.hasMtproto) {
-      return err("የTeleDrive MTProto ክፍለ-ጊዜ አልነቃም።", 503);
-    }
-    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= Number(stage.totalChunks || 1)) {
-      return err("የክፍል ቁጥር (chunkIndex) ትክክል አይደለም።", 400);
-    }
-    let blob = body.file;
-    if (!blob && typeof body.base64 === "string") {
-      try { blob = new Blob([bytesFromBase64(body.base64)], { type: "application/octet-stream" }); } catch { return err("Base64 ትክክል አይደለም።", 400); }
-    }
-    if (!blob || typeof blob.arrayBuffer !== "function" || blob.size <= 0) {
-      return err("ባዶ የፋይል ክፍል መጫን አይቻልም።", 400);
-    }
-    const chunkLimitBytes = Number(stage.httpChunkSize || TELEDRIVE_WORKER_HTTP_CHUNK_BYTES) + 1024;
-    if (blob.size > chunkLimitBytes) {
-      return err("የፋይል ክፍሉ መጠን ከተፈቀደው ገደብ በላይ ነው።", 413);
-    }
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    try {
-      const saved = await mtprotoSaveFileChunkParts({
-        apiId: tdCfg.apiId,
-        apiHash: tdCfg.apiHash,
-        sessionString: tdCfg.sessionString,
-        tgFileId: stage.tgFileId,
-        chunkIndex,
-        httpChunkSize: Number(stage.httpChunkSize || TELEDRIVE_WORKER_HTTP_CHUNK_BYTES),
-        totalTgParts: Number(stage.totalTgParts || 1),
-        isBig: Boolean(stage.isBig),
-        bytes
-      });
-      await kvPut(env, `${stageKey}:tdchunk:${chunkIndex}`, "1", { expirationTtl: 86400 });
-      return json({
-        ok: true,
-        chunkIndex,
-        totalChunks: stage.totalChunks,
-        savedParts: saved.savedParts
-      });
-    } catch (e) {
-      const emsg = String(e?.message || "የTeleDrive ክፍል መጫን አልተሳካም።");
-      if (isMtprotoAuthError(e)) {
-        await markMtprotoSessionInvalid(env, tdCfg.sessionString, emsg);
-        return err(emsg, 401, {
-          code: "MTPROTO_AUTH_UNREGISTERED",
-          authExpired: true,
-          retryable: false,
-          chunkIndex
-        });
-      }
-      return err(emsg, 502, { retryable: true, chunkIndex });
-    }
+    return err("ከ20 MB በላይ የሆኑ ፋይሎች በBrowser-Direct Telegram Vault (OTP) ብቻ መጫን አለባቸው።", 422, {
+      code: "BROWSER_DIRECT_REQUIRED",
+      retryable: false
+    });
   }
 
   if (path === "/api/files/teledrive/upload-complete" && method === "POST") {
-    const tdCfg = await getTeleDriveConfig(env);
-    if (!tdCfg.enabled || !tdCfg.hasMtproto) {
-      return err("የTeleDrive MTProto ክፍለ-ጊዜ አልነቃም።", 503);
-    }
-    const uploadId = String(body.uploadId || "").trim();
-    const stageKey = "upload:" + uploadId;
-    const stage = uploadId ? parsePayload(await kvGet(env, stageKey)) : null;
-    if (!stage || stage.userId !== actor.id || stage.storageMode !== "teledrive") {
-      return err("የመጫኛ ክፍለ-ጊዜው አልተገኘም።", 404);
-    }
-    const totalChunksExpected = Number(stage.totalChunks || 1);
-    const doneSet = new Set(Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices : []);
-    const collectMarkers = async () => {
-      const markerKeys = await kvListKeysByPrefix(env, `${stageKey}:tdchunk:`).catch(() => []);
-      for (const mk of markerKeys) {
-        const idx = Number(mk.slice(mk.lastIndexOf(":") + 1));
-        if (Number.isInteger(idx) && idx >= 0 && idx < totalChunksExpected) doneSet.add(idx);
-      }
-    };
-    await collectMarkers();
-    if (doneSet.size < totalChunksExpected) {
-      await new Promise((r) => setTimeout(r, 1500));
-      await collectMarkers();
-    }
-    if (doneSet.size < totalChunksExpected) {
-      return err(`ሁሉም የፋይሉ ክፍሎች አልተጫኑም (${doneSet.size}/${totalChunksExpected})።`, 400);
-    }
-    const sha256Hash = String(body.sha256Hash || "").trim() || "";
-    try {
-      const completed = await mtprotoCompleteFileUpload({
-        apiId: tdCfg.apiId,
-        apiHash: tdCfg.apiHash,
-        sessionString: tdCfg.sessionString,
-        channelId: stage.remoteChannelId || tdCfg.channelId || "me",
-        tgFileId: stage.tgFileId,
-        totalTgParts: Number(stage.totalTgParts || 1),
-        isBig: Boolean(stage.isBig),
-        fileName: stage.originalName,
-        mimeType: stage.mimeType,
-        caption: `${String(stage.originalName || "").slice(0, 900)}${sha256Hash ? ` | sha256:${sha256Hash.slice(0, 16)}` : ""}`
-      });
-      stage.uploadedChunkIndices = [...doneSet].sort((a, b) => a - b);
-      stage.teledriveFileId = completed.teledriveFileId;
-      stage.remoteChannelId = completed.remoteChannelId;
-      stage.remoteMsgId = completed.remoteMsgId;
-      stage.sha256Hash = sha256Hash || null;
-      stage.chunks = [{
-        chunkIndex: 0,
-        byteLength: stage.fileSize,
-        driveId: "TELEDRIVE",
-        googleDriveFileId: null,
-        telegramFileId: null,
-        teledriveFileId: completed.teledriveFileId
-      }];
-      stage.finalized = true;
-      stage.finalizedAt = Date.now();
-      stage.backupStatus = "teledrive_backed_up";
-      await kvPut(env, stageKey, JSON.stringify(stage), { expirationTtl: 86400 });
-      return json({
-        ok: true,
-        uploadId,
-        originalFileName: stage.originalName,
-        mimeType: stage.mimeType,
-        fileSize: stage.fileSize,
-        providerId: "TELEDRIVE",
-        providerEdition: tdCfg.edition,
-        retentionPolicy: "UNTIL_UPLOADER_DELETED",
-        teledriveFileId: completed.teledriveFileId,
-        telegramFileId: null,
-        remoteChannelId: completed.remoteChannelId,
-        remoteMsgId: completed.remoteMsgId,
-        sha256Hash: stage.sha256Hash,
-        backupStatus: "teledrive_backed_up"
-      });
-    } catch (e) {
-      const emsg = String(e?.message || "TeleDrive ፋይሉን ማጠናቀቅ አልተቻለም።");
-      if (isMtprotoAuthError(e)) {
-        await markMtprotoSessionInvalid(env, tdCfg.sessionString, emsg);
-        return err(emsg, 401, { code: "MTPROTO_AUTH_UNREGISTERED", authExpired: true, retryable: false });
-      }
-      return err(emsg, 502, { retryable: true });
-    }
+    return err("ከ20 MB በላይ የሆኑ ፋይሎች በBrowser-Direct Telegram Vault (OTP) ብቻ መጫን አለባቸው።", 422, {
+      code: "BROWSER_DIRECT_REQUIRED",
+      retryable: false
+    });
   }
 
   if (path === "/api/files/teledrive/upload" && method === "POST") {
@@ -7841,8 +7633,13 @@ async function handler(request, env, ctx) {
     const originalName = preserveFileName(body.originalFileName || body.originalName || body.fileName || blob.name);
     const mimeType = String(body.mimeType || blob.type || mimeFor(originalName) || "application/octet-stream").trim();
     const fileSize = blob.size;
-    const allowLargeTd = Boolean(tdCfg.hasMtproto || (tdCfg.endpointUrl && tdCfg.apiToken));
-    const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTeledrive: allowLargeTd });
+    if (fileSize > TELEGRAM_MAX_FILE_BYTES) {
+      return err("ከ20 MB በላይ እስከ 2 GB ያሉ ፋይሎችን ለመጫን በAdmin Settings → Telegram Vault በBrowser-Direct OTP ይግቡ (Error 1102 ለመከላከል)።", 422, {
+        code: "BROWSER_DIRECT_REQUIRED",
+        retryable: false
+      });
+    }
+    const validation = validateUpload(originalName, mimeType, fileSize, { allowLargeTeledrive: true });
     if (validation.error) return err(validation.error, 413);
 
     const targetDeptId = String(body.deptId || (actor.role === "dept_head" ? actor.department : "") || "").trim();
@@ -7853,70 +7650,17 @@ async function handler(request, env, ctx) {
       if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
     }
 
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const magicErr = verifyUploadMagicBytes(originalName, mimeType, bytes);
+    // Zero-copy 64-byte header check only (keeps Cloudflare Worker CPU < 2 ms)
+    const headerBytes = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+    const magicErr = verifyUploadMagicBytes(originalName, mimeType, headerBytes);
     if (magicErr) return err(magicErr, 400);
 
-    const sha256Hash = await sha256HexBytes(bytes);
-    let storedTd = null;
-    let mtprotoAuthErr = null;
-    if (tdCfg.enabled && tdCfg.configured) {
-      try {
-        storedTd = await uploadToTeleDriveStorage(env, tdCfg, { blob: new Blob([bytes], { type: mimeType }), fileName: originalName, mimeType, sha256Hash }, url.origin);
-      } catch (e) {
-        if (isMtprotoAuthError(e)) {
-          mtprotoAuthErr = e;
-          await markMtprotoSessionInvalid(env, tdCfg.sessionString, String(e?.message || e));
-        }
-        storedTd = null;
-      }
-    }
-
-    if (!storedTd) {
-      if (fileSize <= UPLOAD_CHUNK_SIZE) {
-        const portalRes = await savePortalOrTelegramChunk(env, actor, {
-          uploadId,
-          chunkIndex: 0,
-          totalChunks: 1,
-          effectiveChunkSize: Math.max(65536, fileSize),
-          fileSize,
-          originalName,
-          mimeType,
-          bytes,
-          stage: null,
-          body,
-          fallbackUsed: true
-        });
-        if (!portalRes.ok) return portalRes;
-        const finRes = await finalizeUpload(env, actor, uploadId, { ...body, storageMode: undefined }, ctx);
-        if (!finRes.ok) return finRes;
-        const finData = await finRes.json().catch(() => ({}));
-        return json({
-          ok: true,
-          uploadId,
-          originalFileName: originalName,
-          mimeType,
-          fileSize,
-          providerId: finData.providerId || "PORTAL_KV",
-          providerEdition: null,
-          retentionPolicy: "UNTIL_UPLOADER_DELETED",
-          teledriveFileId: null,
-          telegramFileId: finData.telegramFileId || null,
-          remoteChannelId: null,
-          remoteMsgId: finData.telegramMessageId ?? null,
-          sha256Hash,
-          backupStatus: finData.backupStatus || "portal_saved",
-          fallbackUsed: true
-        }, 201);
-      }
-      if (mtprotoAuthErr) {
-        return err(String(mtprotoAuthErr.message || "AUTH_KEY_UNREGISTERED"), 401, {
-          code: "MTPROTO_AUTH_UNREGISTERED",
-          authExpired: true,
-          retryable: false
-        });
-      }
-      return err("የTeleDrive ማከማቻ አልነቃም ወይም አልተዋቀረም።", 503);
+    const sha256Hash = String(body.sha256Hash || "").trim() || "";
+    let storedTd;
+    try {
+      storedTd = await uploadBlobToTelegramBotApi(env, tdCfg, { blob, fileName: originalName, mimeType, sha256Hash });
+    } catch (e) {
+      return err(String(e?.message || "ወደ Telegram መጫን አልተሳካም።"), 502, { retryable: false });
     }
 
     const stageKey = "upload:" + uploadId;
@@ -8096,39 +7840,35 @@ async function handler(request, env, ctx) {
 
   if (path === "/api/files/upload-config" && method === "GET") {
     const allowedCaller = canUploadActor || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
-    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: BATCH_MAX_BYTES, docLimitBytes: DOC_LIMIT_BYTES, mediaLimitBytes: MEDIA_LIMIT_BYTES, batchMaxBytes: BATCH_MAX_BYTES, permanentStorageProvider: "TELEGRAM", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, runtime: "cloudflare-worker", workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES, recommendedChunkConcurrency: 1, drives: [] });
-    const configs = await resolveDriveConfigs(env);
+    if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: BATCH_MAX_BYTES, docLimitBytes: DOC_LIMIT_BYTES, mediaLimitBytes: MEDIA_LIMIT_BYTES, batchMaxBytes: BATCH_MAX_BYTES, permanentStorageProvider: "TELEDRIVE", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, runtime: "cloudflare-worker", workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES, recommendedChunkConcurrency: 1, drives: [] });
     const tgCfg = await getTelegramConfig(env);
-    const tcCfg = await getTeleCloudConfig(env);
     const tdCfg = await getTeleDriveConfig(env);
-    const settings = await getSystemSettings(env);
-    const driveEnabled = configs.length > 0;
-    const telegramEnabled = Boolean(tgCfg.botToken && tgCfg.chatId && tgCfg.telegramBackupEnabled !== false);
-    const permanentStorageProvider = settings.permanent_storage_provider || tdCfg.permanentStorageProvider || tcCfg.permanentStorageProvider || "TELEGRAM";
-    const telecloudEnabled = Boolean(tcCfg.enabled && tcCfg.configured);
-    const teledriveEnabled = Boolean((tdCfg.enabled || permanentStorageProvider === "TELEDRIVE") && tdCfg.configured);
+    const telegramBotConfigured = Boolean((tdCfg.botToken || tgCfg.botToken) && ((tdCfg.channelId && tdCfg.channelId !== "me") || (tgCfg.chatId && tgCfg.chatId !== "me")));
     const mtInvalid = tdCfg.hasMtproto ? (await isMtprotoSessionInvalid(env, tdCfg.sessionString)).invalid : false;
+    const teledriveMtprotoConnected = Boolean(tdCfg.hasMtproto && !mtInvalid);
+    const telegramEnabled = telegramBotConfigured;
+    const teledriveEnabled = Boolean(telegramBotConfigured || teledriveMtprotoConnected || tdCfg.configured);
     return json({
-      enabled: driveEnabled || telecloudEnabled || teledriveEnabled,
-      directUpload: driveEnabled,
-      driveEnabled,
+      enabled: teledriveEnabled,
+      directUpload: false,
+      driveEnabled: false,
       telegramEnabled,
-      telecloudEnabled,
+      telecloudEnabled: false,
       teledriveEnabled,
-      teledriveMtprotoConnected: Boolean(tdCfg.hasMtproto && !mtInvalid),
+      teledriveMtprotoConnected,
       teledriveMtprotoExpired: Boolean(tdCfg.hasMtproto && mtInvalid),
       teledriveMaxFileBytes: BATCH_MAX_BYTES,
       docLimitBytes: DOC_LIMIT_BYTES,
       mediaLimitBytes: MEDIA_LIMIT_BYTES,
       batchMaxBytes: BATCH_MAX_BYTES,
       teledriveEdition: tdCfg.edition,
-      permanentStorageProvider,
+      permanentStorageProvider: "TELEDRIVE",
       telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES,
       serverMediaSplit: false,
       runtime: "cloudflare-worker",
       workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES,
       recommendedChunkConcurrency: 1,
-      driveCount: configs.length
+      driveCount: 0
     });
   }
 

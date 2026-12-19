@@ -110,19 +110,8 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [repUploadProgress, setRepUploadProgress] = useState<number | null>(null);
   const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
 
-  const isTeleDriveActive = Boolean(
-    uploadCfg?.teledriveEnabled &&
-      (uploadCfg.permanentStorageProvider === 'TELEDRIVE' ||
-        (uploadCfg.permanentStorageProvider === 'TELEGRAM' && uploadCfg.teledriveMtprotoConnected) ||
-        (!uploadCfg.driveEnabled && !uploadCfg.telecloudEnabled))
-  );
-  const isTeleCloudActive = Boolean(
-    !isTeleDriveActive &&
-      uploadCfg?.telecloudEnabled &&
-      (uploadCfg.permanentStorageProvider === 'TELECLOUD' ||
-        uploadCfg.permanentStorageProvider === 'BOTH_REDUNDANT' ||
-        (!uploadCfg.driveEnabled && !uploadCfg.teledriveEnabled))
-  );
+  const isTeleDriveActive = true;
+  const isTeleCloudActive = false;
 
   // Sub-department composer
   const [subParentDept, setSubParentDept] = useState<string>(currentUser.department || 'education');
@@ -294,35 +283,49 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     setSubmittingRep(true);
     setRepUploadProgress(null);
     try {
-      let directReportUpload: Record<string, any> | null = null;
-      if (repPdf && isTeleDriveActive) {
-        try {
+      const TELEGRAM_BOT_MAX_BYTES = 20 * 1024 * 1024;
+      let reportUpload: Record<string, any> | null = null;
+      if (repPdf) {
+        if (repPdf.size > TELEGRAM_BOT_MAX_BYTES) {
           const tdClient = await import('../../utils/teledriveClient');
           const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
-          if (tdState.connected) {
+          if (!tdState.connected) {
+            throw new Error(
+              'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
+            );
+          }
+          setRepUploadProgress(2);
+          const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
+            file: repPdf,
+            onProgress: (info) => setRepUploadProgress(Math.min(96, info.percent)),
+          });
+          reportUpload = await registerDirectTeleDriveUpload({
+            ...remoteRef,
+            deptId: currentUser.department || undefined,
+          });
+        } else {
+          try {
+            reportUpload = await uploadOriginalAndTelegramSegments(repPdf, setRepUploadProgress, {
+              deptId: currentUser.department || undefined,
+              storageMode: 'teledrive',
+              allowLargeTeledrive: true,
+            });
+          } catch (relayErr) {
+            const tdClient = await import('../../utils/teledriveClient');
+            const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+            if (!tdState.connected) throw relayErr;
             setRepUploadProgress(2);
             const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
               file: repPdf,
               onProgress: (info) => setRepUploadProgress(Math.min(96, info.percent)),
             });
-            directReportUpload = await registerDirectTeleDriveUpload({
+            reportUpload = await registerDirectTeleDriveUpload({
               ...remoteRef,
               deptId: currentUser.department || undefined,
             });
           }
-        } catch {
-          directReportUpload = null;
         }
       }
-      const reportUpload = repPdf
-        ? directReportUpload
-          ? directReportUpload
-          : await uploadOriginalAndTelegramSegments(repPdf, setRepUploadProgress, {
-              deptId: currentUser.department || undefined,
-              storageMode: isTeleDriveActive ? 'teledrive' : 'both',
-              allowLargeTeledrive: isTeleDriveActive,
-            })
-        : null;
       const splitWarning = reportUpload?.splitWarning;
       const uploadedFile = reportUpload
         ? (({ splitWarning: _warning, telegramPartCount: _count, ...record }) => record)(reportUpload)
@@ -517,9 +520,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
               <div className="border-b border-white/15 pb-3">
                 <h3 className="text-sm font-bold text-white">ለሰንበት ትምህርት ቤቱ ሀላፊ ሪፖርት ማቅረቢያ</h3>
                 <p className="mt-0.5 text-xs text-white/65">
-                  {isTeleDriveActive
-                    ? 'ሪፖርትዎን በፅሁፍ ያቅርቡ እና ካለ የPDF ፋይል አያይዘው ይላኩ · በTeleDrive የተጫነ ፋይል የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል።'
-                    : 'ሪፖርትዎን በፅሁፍ ያቅርቡ እና ካለ የPDF ፋይል አያይዘው ይላኩ · በGoogle Drive የሚቀመጡ ፋይሎች ከ21 ቀናት በኋላ በራስ-ሰር ይጸዳሉ።'}
+                  ሪፖርትዎን በፅሁፍ ያቅርቡ እና ካለ ፋይል አያይዘው ይላኩ · ሁሉም ፋይሎች በTelegram ቋሚ ማከማቻ ብቻ ይቀመጣሉ (≤ 20 MB በBot API፣ እስከ 2 GB በBrowser-Direct OTP)።
                 </p>
               </div>
 

@@ -535,7 +535,9 @@ export function UploadStudio({
             if (isMtAuthExpired) {
               setBrowserTd({ connected: false, authExpired: true });
             }
+            const isLargeFile = item.file.size > 20 * 1024 * 1024;
             if (
+              isLargeFile ||
               /Paused|Cancelled|abort/i.test(mtMsg) ||
               pausedIdsRef.current.has(item.id) ||
               (!isMtAuthExpired && mtErr && !shouldAutoFallbackToPortal(mtErr) && mtErr?.status != null)
@@ -546,12 +548,12 @@ export function UploadStudio({
               status: 'uploading',
               percent: 0,
               uploadedBytes: 0,
-              statusText: isMtAuthExpired ? 'Session Expired — Auto Relay...' : 'Fallback Relay...',
+              statusText: isMtAuthExpired ? 'Session Expired — Telegram Relay...' : 'Telegram Relay...',
             });
           }
         }
 
-        // Server/Worker TeleDrive Relay Path (Channel Bot / MTProto / Portal+Telegram fallback)
+        // Telegram-only Worker Bot API Relay Path (<= 20 MB; > 20 MB requires Browser-Direct OTP)
         updateQueueItem(item.id, { status: 'uploading', statusText: 'Uploading...' });
         const uploaded = await uploadOriginalAndTelegramSegments(
           item.file,
@@ -567,7 +569,7 @@ export function UploadStudio({
             deptId: mode === 'materials' ? targetDept : undefined,
             grade: mode === 'resources' && targetGrade ? Number(targetGrade) : undefined,
             allowLargeTeledrive: true,
-            storageMode: uploadCfg?.teledriveEnabled ? 'teledrive' : 'both',
+            storageMode: 'teledrive',
             signal: controller.signal,
           }
         );
@@ -670,10 +672,7 @@ export function UploadStudio({
 
       // Funnel files safely: Browser MTProto uses global 3-worker pool; Cloudflare Workers relay processes sequentially to avoid isolate RAM/CPU 503s
       const uploadCfg = currentTd.connected ? null : await getUploadConfig().catch(() => null);
-      const usesWorkerBodyRelay = Boolean(
-        uploadCfg?.runtime === 'cloudflare-worker' &&
-          (!uploadCfg.telecloudEnabled || uploadCfg.permanentStorageProvider === 'TELEDRIVE')
-      );
+      const usesWorkerBodyRelay = uploadCfg?.runtime === 'cloudflare-worker';
       const concurrency = currentTd.connected ? 3 : usesWorkerBodyRelay ? 1 : 2;
       let cursor = 0;
       const completedResults: UploadQueueItem[] = snapshot.filter((it) => it.status === 'done' && it.result);
