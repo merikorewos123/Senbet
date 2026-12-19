@@ -5017,20 +5017,46 @@ async function handleSaveTeleDriveConfig(req: AuthedRequest, res: Response) {
   const apiId = typeof body.apiId === 'string' && body.apiId.trim() ? body.apiId.trim() : existing.apiId;
   const apiHash = typeof body.apiHash === 'string' && body.apiHash.trim() ? body.apiHash.trim() : existing.apiHash;
   const phoneNumber = typeof body.phoneNumber === 'string' && body.phoneNumber.trim() ? body.phoneNumber.trim() : existing.phoneNumber;
+  const rawSession = typeof body.sessionString === 'string' ? body.sessionString.trim() : '';
+  let nextSessionString = existing.sessionString || '';
+  let nextAccountName = existing.accountName || null;
+  let nextAccountUsername = existing.accountUsername || null;
+  let nextIsPremium = Boolean(existing.isPremiumTelegram);
+  let newlyConnectedSession = false;
+  if (rawSession) {
+    const sessCheck = validateMtprotoSessionString(rawSession);
+    if (!sessCheck.ok) {
+      res.status(400).json({
+        error: String(sessCheck.error?.message || 'Invalid Telegram MTProto session string.'),
+        code: 'MTPROTO_AUTH_UNREGISTERED',
+        authExpired: true,
+        retryable: false,
+      });
+      return;
+    }
+    nextSessionString = rawSession;
+    nextAccountName = typeof body.accountName === 'string' && body.accountName.trim() ? body.accountName.trim().slice(0, 120) : nextAccountName;
+    nextAccountUsername = typeof body.accountUsername === 'string' && body.accountUsername.trim() ? body.accountUsername.trim().slice(0, 80) : nextAccountUsername;
+    if (body.isPremiumTelegram !== undefined) nextIsPremium = Boolean(body.isPremiumTelegram);
+    newlyConnectedSession = true;
+  }
+  const nextHasMtproto = Boolean(apiId && apiHash && nextSessionString);
   const providerRaw = String(body.permanentStorageProvider || existing.permanentStorageProvider || 'TELEGRAM').toUpperCase();
   const permanentStorageProvider = ['TELEGRAM', 'TELECLOUD', 'TELEDRIVE', 'BOTH_REDUNDANT'].includes(providerRaw) ? providerRaw : 'TELEGRAM';
 
-  if (existing.hasMtproto && !endpointUrl) {
+  let generatedApiToken = '';
+  if (nextHasMtproto && !endpointUrl) {
     endpointUrl = `${requestOrigin}/api/teledrive`;
   }
-  if (existing.hasMtproto && !apiToken) {
+  if (nextHasMtproto && !apiToken) {
     apiToken = generateTeleDriveBearerToken();
+    generatedApiToken = apiToken;
   }
   if (!isValidTeleDriveEndpointOrBuiltIn(endpointUrl, requestOrigin)) {
     res.status(400).json({ error: 'ትክክለኛ HTTPS የTeleDrive Endpoint URL (ወይም የስርዓቱን /api/teledrive) ያስገቡ።' });
     return;
   }
-  if (enabled && !existing.hasMtproto && !(endpointUrl && apiToken) && !(botToken && channelId)) {
+  if (enabled && !nextHasMtproto && !(endpointUrl && apiToken) && !(botToken && channelId)) {
     res.status(400).json({ error: 'TeleDrive ለማንቃት Telegram MTProto (OTP) ወይም Endpoint + Token ወይም Bot Token + Channel ID መሞላት አለባቸው።' });
     return;
   }
@@ -5045,10 +5071,10 @@ async function handleSaveTeleDriveConfig(req: AuthedRequest, res: Response) {
     apiId,
     apiHash,
     phoneNumber,
-    sessionString: existing.sessionString || '',
-    accountName: existing.accountName || null,
-    accountUsername: existing.accountUsername || null,
-    isPremiumTelegram: Boolean(existing.isPremiumTelegram),
+    sessionString: nextSessionString,
+    accountName: nextAccountName,
+    accountUsername: nextAccountUsername,
+    isPremiumTelegram: nextIsPremium,
     permanentStorageProvider,
     updatedAt: now(),
     updatedBy: req.actor.fullName,
@@ -5060,8 +5086,20 @@ async function handleSaveTeleDriveConfig(req: AuthedRequest, res: Response) {
     updatedAt: now(),
     updatedBy: req.actor.fullName,
   };
-  recordAuditLog(req.actor, 'TELEDRIVE_CONFIG_UPDATE', 'teledrive_config', edition, `enabled=${enabled} provider=${permanentStorageProvider}`);
-  res.json({ ok: true, config: serializeTeleDriveConfigResponse(), settings: store.systemSettings });
+  recordAuditLog(
+    req.actor,
+    newlyConnectedSession ? 'TELEDRIVE_MTPROTO_CONNECT' : 'TELEDRIVE_CONFIG_UPDATE',
+    'teledrive_config',
+    edition,
+    `enabled=${enabled} provider=${permanentStorageProvider}${newlyConnectedSession ? ' browser_mtproto=1' : ''}`
+  );
+  res.json({
+    ok: true,
+    config: serializeTeleDriveConfigResponse(),
+    settings: store.systemSettings,
+    ...(endpointUrl ? { endpointUrl } : {}),
+    ...(generatedApiToken ? { generatedApiToken } : {}),
+  });
 }
 app.post('/api/admin/teledrive-config', requireAuth, asyncHandler(handleSaveTeleDriveConfig));
 app.put('/api/admin/teledrive-config', requireAuth, asyncHandler(handleSaveTeleDriveConfig));

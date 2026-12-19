@@ -190,8 +190,26 @@ export async function apiFetch<T = any>(
         throw createHttpError('የፋይሉ መጠን ለፋይሉ አይነት ከተፈቀደው ገደብ በልጧል።', res.status, false);
       }
       if (res.status === 503) {
+        const cfRay = res.headers.get('cf-ray') || '';
+        const isCpuLimit = /1102|exceeded cpu|cpu time limit|resource limit|worker exceeded/i.test(trimmedText);
+        const isWorkerCrash = /1101|worker threw exception/i.test(trimmedText);
+        const raySuffix = cfRay ? ` [Ray: ${cfRay}]` : '';
+        if (isCpuLimit) {
+          throw createHttpError(
+            `የCloudflare Worker የCPU/ሀብት ገደብ ተሞልቷል (Error 1102 / HTTP 503)። እባክዎ በAdmin Settings → Telegram Vault በBrowser-Direct OTP ይግቡ ወይም Worker plan ያሳድጉ።${raySuffix}`,
+            res.status,
+            false
+          );
+        }
+        if (isWorkerCrash) {
+          throw createHttpError(
+            `የCloudflare Worker ስህተት ተከስቷል (Error 1101 / HTTP 503)።${raySuffix}`,
+            res.status,
+            false
+          );
+        }
         throw createHttpError(
-          'የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።',
+          `የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።${raySuffix}`,
           res.status,
           true
         );
@@ -532,13 +550,35 @@ function uploadFormDataWithProgress(
         } else if (xhr.status === 413) {
           reject(createHttpError('የፋይሉ መጠን ለፋይሉ አይነት ከተፈቀደው ገደብ በልጧል።', xhr.status, false));
         } else if (xhr.status === 503) {
-          reject(
-            createHttpError(
-              'የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።',
-              xhr.status,
-              true
-            )
-          );
+          const cfRay = xhr.getResponseHeader('cf-ray') || '';
+          const isCpuLimit = /1102|exceeded cpu|cpu time limit|resource limit|worker exceeded/i.test(trimmed);
+          const isWorkerCrash = /1101|worker threw exception/i.test(trimmed);
+          const raySuffix = cfRay ? ` [Ray: ${cfRay}]` : '';
+          if (isCpuLimit) {
+            reject(
+              createHttpError(
+                `የCloudflare Worker የCPU/ሀብት ገደብ ተሞልቷል (Error 1102 / HTTP 503)። እባክዎ በAdmin Settings → Telegram Vault በBrowser-Direct OTP ይግቡ ወይም Worker plan ያሳድጉ።${raySuffix}`,
+                xhr.status,
+                false
+              )
+            );
+          } else if (isWorkerCrash) {
+            reject(
+              createHttpError(
+                `የCloudflare Worker ስህተት ተከስቷል (Error 1101 / HTTP 503)።${raySuffix}`,
+                xhr.status,
+                false
+              )
+            );
+          } else {
+            reject(
+              createHttpError(
+                `የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል። እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።${raySuffix}`,
+                xhr.status,
+                true
+              )
+            );
+          }
         } else if (xhr.status === 502 || xhr.status === 504) {
           reject(
             createHttpError(
@@ -827,7 +867,7 @@ export async function uploadFileToTeleDrive(
       });
 
       const isWorkerRuntime = init?.runtime === 'cloudflare-worker' || cfg?.runtime === 'cloudflare-worker';
-      const chunkSize = Number(init?.chunkSize || (isWorkerRuntime ? 1024 * 1024 : TELEDRIVE_CHUNK_BYTES));
+      const chunkSize = Number(init?.chunkSize || (isWorkerRuntime ? 512 * 1024 : TELEDRIVE_CHUNK_BYTES));
       const totalChunks = Math.max(1, Number(init?.totalChunks || Math.ceil(file.size / chunkSize)));
       const chunkLoaded = new Array<number>(totalChunks).fill(0);
       let nextChunk = 0;
@@ -1855,15 +1895,28 @@ export async function saveTeleDriveConfig(payload: {
   apiId?: string;
   apiHash?: string;
   phoneNumber?: string;
+  sessionString?: string;
+  accountName?: string | null;
+  accountUsername?: string | null;
+  isPremiumTelegram?: boolean;
   permanentStorageProvider?: PermanentStorageProvider;
-}): Promise<{ ok: boolean; config: TeleDriveConfig; settings?: SystemSettings }> {
-  const res = await apiFetch<{ ok: boolean; config: TeleDriveConfig; settings?: SystemSettings }>(
-    '/api/admin/teledrive-config',
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }
-  );
+}): Promise<{
+  ok: boolean;
+  config: TeleDriveConfig;
+  settings?: SystemSettings;
+  endpointUrl?: string;
+  generatedApiToken?: string;
+}> {
+  const res = await apiFetch<{
+    ok: boolean;
+    config: TeleDriveConfig;
+    settings?: SystemSettings;
+    endpointUrl?: string;
+    generatedApiToken?: string;
+  }>('/api/admin/teledrive-config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
   invalidateUploadConfigCache();
   return res;
 }

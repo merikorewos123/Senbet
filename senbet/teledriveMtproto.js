@@ -17,7 +17,7 @@ const { returnBigInt, readBigIntFromBuffer, generateRandomBytes } = helpersPkg;
 export const TELEDRIVE_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 export const TELEDRIVE_TG_PART_BYTES = 512 * 1024; // 512 KiB (valid up to 2 GiB on Telegram MTProto)
 export const TELEDRIVE_HTTP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB = 8 * 512 KiB MTProto parts (Node / direct)
-export const TELEDRIVE_WORKER_HTTP_CHUNK_BYTES = 1 * 1024 * 1024; // 1 MiB = 2 * 512 KiB MTProto parts (Cloudflare Workers safe)
+export const TELEDRIVE_WORKER_HTTP_CHUNK_BYTES = 512 * 1024; // 512 KiB = 1 * 512 KiB MTProto part (Cloudflare Workers CPU-safe)
 export const TELEDRIVE_BIG_FILE_THRESHOLD = 10 * 1024 * 1024; // > 10 MiB uses upload.SaveBigFilePart
 
 const WEB_DC_HOSTS = {
@@ -662,7 +662,7 @@ export async function mtprotoSaveFileChunkParts({
             })
           );
 
-    const concurrency = isCloudflareWorker() ? 2 : 3;
+    const concurrency = isCloudflareWorker() ? 1 : 3;
     for (let i = 0; i < tasks.length; i += concurrency) {
       const batch = tasks.slice(i, i + concurrency);
       await Promise.all(
@@ -768,15 +768,16 @@ export async function mtprotoUploadSingleBuffer({
   const totalTgParts = Math.max(1, Math.ceil(buf.length / TELEDRIVE_TG_PART_BYTES));
   const isBig = buf.length > TELEDRIVE_BIG_FILE_THRESHOLD;
 
-  for (let offset = 0, chunkIdx = 0; offset < buf.length; offset += TELEDRIVE_HTTP_CHUNK_BYTES, chunkIdx += 1) {
-    const slice = buf.subarray(offset, Math.min(offset + TELEDRIVE_HTTP_CHUNK_BYTES, buf.length));
+  const chunkStep = isCloudflareWorker() ? TELEDRIVE_WORKER_HTTP_CHUNK_BYTES : TELEDRIVE_HTTP_CHUNK_BYTES;
+  for (let offset = 0, chunkIdx = 0; offset < buf.length; offset += chunkStep, chunkIdx += 1) {
+    const slice = buf.subarray(offset, Math.min(offset + chunkStep, buf.length));
     await mtprotoSaveFileChunkParts({
       apiId,
       apiHash,
       sessionString,
       tgFileId,
       chunkIndex: chunkIdx,
-      httpChunkSize: TELEDRIVE_HTTP_CHUNK_BYTES,
+      httpChunkSize: chunkStep,
       totalTgParts,
       isBig,
       bytes: slice,

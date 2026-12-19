@@ -16,7 +16,7 @@ import {
   Video,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
-import { apiFetch, getEntityDownloadUrl, getUploadConfig, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind, type UploadServerConfig } from '../../utils/api';
+import { apiFetch, getEntityDownloadUrl, getUploadConfig, registerDirectTeleDriveUpload, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind, type UploadServerConfig } from '../../utils/api';
 import {
   DEFAULT_DEPARTMENTS,
   formatEthiopianNumeric,
@@ -283,12 +283,34 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     setSubmittingRep(true);
     setRepUploadProgress(null);
     try {
+      let directReportUpload: Record<string, any> | null = null;
+      if (repPdf && isTeleDriveActive) {
+        try {
+          const tdClient = await import('../../utils/teledriveClient');
+          const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+          if (tdState.connected) {
+            setRepUploadProgress(2);
+            const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
+              file: repPdf,
+              onProgress: (info) => setRepUploadProgress(Math.min(96, info.percent)),
+            });
+            directReportUpload = await registerDirectTeleDriveUpload({
+              ...remoteRef,
+              deptId: currentUser.department || undefined,
+            });
+          }
+        } catch {
+          directReportUpload = null;
+        }
+      }
       const reportUpload = repPdf
-        ? await uploadOriginalAndTelegramSegments(repPdf, setRepUploadProgress, {
-            deptId: currentUser.department || undefined,
-            storageMode: isTeleDriveActive ? 'teledrive' : 'both',
-            allowLargeTeledrive: isTeleDriveActive,
-          })
+        ? directReportUpload
+          ? directReportUpload
+          : await uploadOriginalAndTelegramSegments(repPdf, setRepUploadProgress, {
+              deptId: currentUser.department || undefined,
+              storageMode: isTeleDriveActive ? 'teledrive' : 'both',
+              allowLargeTeledrive: isTeleDriveActive,
+            })
         : null;
       const splitWarning = reportUpload?.splitWarning;
       const uploadedFile = reportUpload

@@ -31,6 +31,7 @@ import {
   getEntityPreviewUrl,
   getStoredToken,
   getUploadConfig,
+  registerDirectTeleDriveUpload,
   sendDirectMessage,
   softDeleteMessage,
   uploadOriginalAndTelegramSegments,
@@ -539,14 +540,51 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
               (uploadConfig.permanentStorageProvider === 'TELEGRAM' && uploadConfig.teledriveMtprotoConnected) ||
               (!uploadConfig.driveEnabled && !uploadConfig.telecloudEnabled))
         );
-        const uploaded = await uploadOriginalAndTelegramSegments(
-          attachmentFile,
-          (pct, _loaded, _total, status) => {
-            setUploadPercent(pct);
-            if (status) setUploadStatusText(status);
-          },
-          { forMessage: true, storageMode: allowLargeTeledrive ? 'teledrive' : 'both', allowLargeTeledrive }
-        );
+        let directDone: {
+          uploadId: string;
+          originalFileName: string;
+          mimeType: string;
+        } | null = null;
+        if (allowLargeTeledrive) {
+          try {
+            const tdClient = await import('../../utils/teledriveClient');
+            const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+            if (tdState.connected) {
+              setUploadPercent(2);
+              setUploadStatusText('ወደ Telegram እንደ አንድ ሙሉ ፋይል በቀጥታ በመጫን ላይ (Browser-Direct)...');
+              const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
+                file: attachmentFile,
+                onProgress: (info) => {
+                  setUploadPercent(Math.min(96, info.percent));
+                  setUploadStatusText(
+                    info.status === 'throttled' ? info.statusText : `Single file · ${info.percent}%`
+                  );
+                },
+              });
+              const reg = await registerDirectTeleDriveUpload({
+                ...remoteRef,
+                forMessage: true,
+              });
+              directDone = {
+                uploadId: reg.uploadId,
+                originalFileName: reg.originalFileName,
+                mimeType: reg.mimeType,
+              };
+            }
+          } catch {
+            directDone = null;
+          }
+        }
+        const uploaded = directDone
+          ? directDone
+          : await uploadOriginalAndTelegramSegments(
+              attachmentFile,
+              (pct, _loaded, _total, status) => {
+                setUploadPercent(pct);
+                if (status) setUploadStatusText(status);
+              },
+              { forMessage: true, storageMode: allowLargeTeledrive ? 'teledrive' : 'both', allowLargeTeledrive }
+            );
         attachmentPayload = {
           uploadId: uploaded.uploadId,
           originalFileName: uploaded.originalFileName,

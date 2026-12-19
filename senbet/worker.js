@@ -6502,22 +6502,46 @@ async function handler(request, env, ctx) {
       const apiId = typeof body.apiId === "string" && body.apiId.trim() ? body.apiId.trim() : existing.apiId;
       const apiHash = typeof body.apiHash === "string" && body.apiHash.trim() ? body.apiHash.trim() : existing.apiHash;
       const phoneNumber = typeof body.phoneNumber === "string" && body.phoneNumber.trim() ? body.phoneNumber.trim() : existing.phoneNumber;
+      const rawSession = typeof body.sessionString === "string" ? body.sessionString.trim() : "";
+      let nextSessionString = existing.sessionString || "";
+      let nextAccountName = existing.accountName || null;
+      let nextAccountUsername = existing.accountUsername || null;
+      let nextIsPremium = Boolean(existing.isPremiumTelegram);
+      let newlyConnectedSession = false;
+      if (rawSession) {
+        const sessCheck = validateMtprotoSessionString(rawSession);
+        if (!sessCheck.ok) {
+          return err(String(sessCheck.error?.message || "Invalid Telegram MTProto session string."), 400, {
+            code: "MTPROTO_AUTH_UNREGISTERED",
+            authExpired: true,
+            retryable: false
+          });
+        }
+        nextSessionString = rawSession;
+        nextAccountName = typeof body.accountName === "string" && body.accountName.trim() ? body.accountName.trim().slice(0, 120) : nextAccountName;
+        nextAccountUsername = typeof body.accountUsername === "string" && body.accountUsername.trim() ? body.accountUsername.trim().slice(0, 80) : nextAccountUsername;
+        if (body.isPremiumTelegram !== undefined) nextIsPremium = Boolean(body.isPremiumTelegram);
+        newlyConnectedSession = true;
+      }
+      const nextHasMtproto = Boolean(apiId && apiHash && nextSessionString);
       const curSettings = await getSystemSettings(env);
       const providerRaw = body.permanentStorageProvider ?? body.permanent_storage_provider ?? curSettings.permanent_storage_provider ?? "TELEGRAM";
       const permanentStorageProvider = ["TELEGRAM", "TELECLOUD", "TELEDRIVE", "BOTH_REDUNDANT"].includes(String(providerRaw).toUpperCase())
         ? String(providerRaw).toUpperCase()
         : "TELEGRAM";
 
-      if (existing.hasMtproto && !endpointUrl) {
+      let generatedApiToken = "";
+      if (nextHasMtproto && !endpointUrl) {
         endpointUrl = `${url.origin}/api/teledrive`;
       }
-      if (existing.hasMtproto && !apiToken) {
+      if (nextHasMtproto && !apiToken) {
         apiToken = generateTeleDriveBearerToken();
+        generatedApiToken = apiToken;
       }
       if (!isValidTeleDriveEndpointOrBuiltIn(endpointUrl, url.origin)) {
         return err("ትክክለኛ HTTPS የTeleDrive Endpoint URL (ወይም የስርዓቱን /api/teledrive) ያስገቡ።", 400);
       }
-      if (enabled && !existing.hasMtproto && !(endpointUrl && apiToken) && !(botToken && channelId)) {
+      if (enabled && !nextHasMtproto && !(endpointUrl && apiToken) && !(botToken && channelId)) {
         return err("TeleDrive ለማንቃት Telegram MTProto (OTP) ወይም Endpoint + Token ወይም Bot Token + Channel ID ያስፈልጋል።", 400);
       }
 
@@ -6531,17 +6555,19 @@ async function handler(request, env, ctx) {
         apiId,
         apiHash,
         phoneNumber,
-        sessionString: existing.sessionString || "",
-        accountName: existing.accountName || null,
-        accountUsername: existing.accountUsername || null,
-        isPremiumTelegram: Boolean(existing.isPremiumTelegram),
+        sessionString: nextSessionString,
+        accountName: nextAccountName,
+        accountUsername: nextAccountUsername,
+        isPremiumTelegram: nextIsPremium,
         permanentStorageProvider,
         updatedAt: now(),
         updatedBy: actor.fullName
       };
       await Promise.all([
         setDbSetting(env, "teledrive_config", nextCfg, actor.fullName),
-        kvPut(env, "meta:teledrive_config", JSON.stringify(nextCfg))
+        kvPut(env, "meta:teledrive_config", JSON.stringify(nextCfg)),
+        ...(newlyConnectedSession ? [clearMtprotoSessionInvalid(env, nextSessionString)] : []),
+        ...(newlyConnectedSession && existing.sessionString ? [clearMtprotoSessionInvalid(env, existing.sessionString)] : [])
       ]);
       const nextSettings = {
         ...curSettings,
@@ -6554,12 +6580,18 @@ async function handler(request, env, ctx) {
       await kvPut(env, "meta:system_settings", JSON.stringify(nextSettings));
       if (hasTiDbConfig(env)) {
         const encryptedCfg = await encryptProviderConfigJson(env, nextCfg);
-        await sql(env, "UPDATE storage_providers SET is_enabled = ?, max_file_bytes = ?, endpoint_url = ?, config_enc = ?, updated_by = ?, updated_at = ? WHERE id = 'TELEDRIVE'", [
-          enabled ? 1 : 0, BATCH_MAX_BYTES, endpointUrl || null, encryptedCfg, actor.fullName, now()
+        await sql(env, "UPDATE storage_providers SET is_enabled = ?, is_default = ?, max_file_bytes = ?, endpoint_url = ?, config_enc = ?, updated_by = ?, updated_at = ? WHERE id = 'TELEDRIVE'", [
+          enabled ? 1 : 0, permanentStorageProvider === "TELEDRIVE" ? 1 : 0, BATCH_MAX_BYTES, endpointUrl || null, encryptedCfg, actor.fullName, now()
         ]).catch(() => {});
       }
-      await recordAuditLog(env, actor, "TELEDRIVE_CONFIG_UPDATE", "teledrive_config", edition, `enabled=${enabled} provider=${permanentStorageProvider}`, traceId);
-      return json({ ok: true, config: serializeTeleDrive(await getTeleDriveConfig(env)), settings: nextSettings });
+      await recordAuditLog(env, actor, newlyConnectedSession ? "TELEDRIVE_MTPROTO_CONNECT" : "TELEDRIVE_CONFIG_UPDATE", "teledrive_config", edition, `enabled=${enabled} provider=${permanentStorageProvider}${newlyConnectedSession ? " browser_mtproto=1" : ""}`, traceId);
+      return json({
+        ok: true,
+        config: { ...serializeTeleDrive(await getTeleDriveConfig(env)), mtprotoConnected: nextHasMtproto, mtprotoExpired: false },
+        settings: nextSettings,
+        ...(endpointUrl ? { endpointUrl } : {}),
+        ...(generatedApiToken ? { generatedApiToken } : {})
+      });
     }
   }
 
@@ -7537,7 +7569,7 @@ async function handler(request, env, ctx) {
       if (!allowed) return err(`ለዚህ ክፍል (${targetDeptId}) ይህ የፋይል ዓይነት (${cat}) በአስተዳደር አልተፈቀደም።`, 403);
     }
 
-    const httpChunkSize = TELEDRIVE_WORKER_HTTP_CHUNK_BYTES; // 1 MiB = 2 * 512 KiB MTProto parts (Cloudflare Workers safe)
+    const httpChunkSize = TELEDRIVE_WORKER_HTTP_CHUNK_BYTES; // 512 KiB = 1 * 512 KiB MTProto part (Cloudflare Workers CPU-safe)
     const totalHttpChunks = Math.max(1, Math.ceil(fileSize / httpChunkSize));
     const totalTgParts = Math.max(1, Math.ceil(fileSize / TELEDRIVE_TG_PART_BYTES));
     const isBig = fileSize > TELEDRIVE_BIG_FILE_THRESHOLD;
@@ -7581,16 +7613,26 @@ async function handler(request, env, ctx) {
   }
 
   if (path === "/api/files/teledrive/upload-chunk" && method === "POST") {
-    const tdCfg = await getTeleDriveConfig(env);
-    if (!tdCfg.enabled || !tdCfg.hasMtproto) {
-      return err("የTeleDrive MTProto ክፍለ-ጊዜ አልነቃም።", 503);
-    }
     const uploadId = String(body.uploadId || url.searchParams.get("uploadId") || "").trim();
     const chunkIndex = Number(body.chunkIndex ?? url.searchParams.get("chunkIndex"));
     const stageKey = "upload:" + uploadId;
+    const cachedTd = parsePayload(await kvGet(env, "meta:teledrive_config").catch(() => null));
     const stage = uploadId ? parsePayload(await kvGet(env, stageKey)) : null;
     if (!stage || stage.userId !== actor.id || stage.storageMode !== "teledrive") {
       return err("የመጫኛ ክፍለ-ጊዜው አልተገኘም።", 404);
+    }
+    const tdCfg =
+      cachedTd && cachedTd.apiId && cachedTd.apiHash && cachedTd.sessionString
+        ? {
+            enabled: cachedTd.enabled !== false,
+            hasMtproto: true,
+            apiId: String(cachedTd.apiId).trim(),
+            apiHash: String(cachedTd.apiHash).trim(),
+            sessionString: String(cachedTd.sessionString).trim()
+          }
+        : await getTeleDriveConfig(env);
+    if (!tdCfg.enabled || !tdCfg.hasMtproto) {
+      return err("የTeleDrive MTProto ክፍለ-ጊዜ አልነቃም።", 503);
     }
     if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= Number(stage.totalChunks || 1)) {
       return err("የክፍል ቁጥር (chunkIndex) ትክክል አይደለም።", 400);
@@ -9483,7 +9525,18 @@ export default {
     } catch (e) {
       const msg = String(e?.message || e);
       if (new URL(request.url).pathname.startsWith("/api/")) {
-        return err("የአገልጋይ ስህተት ተከስቷል።", 500, buildFaultEnvelope(traceId, "CLOUDFLARE_EDGE", "worker", msg));
+        const authErr = isMtprotoAuthError(e);
+        const rawStatus = Number(e?.status || (authErr ? 401 : 500));
+        const status = rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+        const userMsg = authErr
+          ? msg
+          : status === 503
+            ? msg || "የአገልጋይ ጊዜያዊ መጨናነቅ (HTTP 503) ተከስቷል።"
+            : "የአገልጋይ ስህተት ተከስቷል።";
+        return err(userMsg, status, {
+          ...buildFaultEnvelope(traceId, "CLOUDFLARE_EDGE", "worker", msg),
+          ...(authErr ? { code: "MTPROTO_AUTH_UNREGISTERED", authExpired: true, retryable: false } : {})
+        });
       }
       return new Response("Internal Server Error", { status: 500 });
     }

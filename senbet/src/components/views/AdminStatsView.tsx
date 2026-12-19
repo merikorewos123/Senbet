@@ -604,6 +604,32 @@ export function AdminStatsView({
     }
     setSendingTdCode(true);
     try {
+      // Prefer Browser-Direct WebSocket MTProto (zero Cloudflare Worker CPU, avoids HTTP 503 / Error 1102)
+      if (tdApiHash.trim()) {
+        try {
+          const tdClient = await import('../../utils/teledriveClient');
+          const browserRes = await tdClient.sendBrowserTeleDriveCode({
+            apiId: tdApiId.trim(),
+            apiHash: tdApiHash.trim(),
+            phoneNumber: tdPhoneNumber.trim(),
+          });
+          setTdAuthSessionId(`browser:${browserRes.authSessionId}`);
+          setTdPhoneCode('');
+          setTd2faPassword('');
+          setTdNeedsPassword(false);
+          setTdTestResult({
+            ok: true,
+            message: `የማረጋገጫ ኮድ ወደ ${browserRes.phoneNumber} Telegram መተግበሪያ ተልኳል (Browser-Direct 2 GB)።`,
+          });
+          return;
+        } catch (browserErr: any) {
+          const bMsg = String(browserErr?.message || '');
+          // If input validation failed, show immediately; otherwise fall back to server OTP endpoint
+          if (/ትክክለኛ|አለም አቀፍ|PHONE_NUMBER_INVALID|API_ID_INVALID|API_HASH_INVALID/i.test(bMsg)) {
+            throw browserErr;
+          }
+        }
+      }
       const res = await sendTeleDriveLoginCode({
         apiId: tdApiId.trim(),
         apiHash: tdApiHash.trim(),
@@ -643,6 +669,73 @@ export function AdminStatsView({
     }
     setVerifyingTdCode(true);
     try {
+      if (tdAuthSessionId.startsWith('browser:')) {
+        const browserAuthId = tdAuthSessionId.slice('browser:'.length);
+        const tdClient = await import('../../utils/teledriveClient');
+        const bRes = await tdClient.verifyBrowserTeleDriveCode({
+          authSessionId: browserAuthId,
+          phoneCode: tdPhoneCode.trim(),
+          password: td2faPassword || undefined,
+          userId: currentUser?.id ?? 'head',
+        });
+        if (bRes.needsPassword) {
+          setTdNeedsPassword(true);
+          setTdTestResult({
+            ok: true,
+            message: 'ይህ የTelegram አካውንት ባለ2-ደረጃ የይለፍ ቃል (2FA) አለው፤ እባክዎ የ2FA የይለፍ ቃልዎን ያስገቡ።',
+          });
+          return;
+        }
+        const saved = await saveTeleDriveConfig({
+          enabled: true,
+          edition: tdEdition,
+          endpointUrl: tdEndpointUrl.trim() || undefined,
+          apiToken: tdApiToken.trim() || undefined,
+          botToken: tdBotToken.trim() || undefined,
+          channelId: tdChannelId.trim() || bRes.channelId || 'me',
+          apiId: bRes.apiId || tdApiId.trim(),
+          apiHash: bRes.apiHash || tdApiHash.trim(),
+          phoneNumber: bRes.state?.phoneNumber || tdPhoneNumber.trim(),
+          sessionString: bRes.sessionString,
+          accountName: bRes.state?.accountName || null,
+          accountUsername: bRes.state?.accountUsername || null,
+          isPremiumTelegram: Boolean(bRes.state?.isPremium),
+          permanentStorageProvider: 'TELEDRIVE',
+        });
+        setTdAuthSessionId('');
+        setTdPhoneCode('');
+        setTd2faPassword('');
+        setTdNeedsPassword(false);
+        setTdApiHash('');
+        if (saved.config) applyTeleDriveConfigToInputs(saved.config);
+        if (saved.endpointUrl) setTdEndpointUrl(saved.endpointUrl);
+        if (saved.generatedApiToken) {
+          setTdApiToken(saved.generatedApiToken);
+          setTdShowApiToken(true);
+        }
+        const resolvedChannel = bRes.channelId || saved.config?.channelId || '';
+        if (resolvedChannel) {
+          setTdChannelId(resolvedChannel);
+          if (!tgChatIdInput.trim() && /^(-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/.test(resolvedChannel.trim())) {
+            setTgChatIdInput(resolvedChannel.trim());
+          }
+        }
+        setTdEnabled(true);
+        setTgAutoRelay(true);
+        invalidateUploadConfigCache();
+        if (saved.settings) {
+          setLocalSettings(saved.settings);
+          onSettingsUpdated?.(saved.settings);
+        }
+        await refreshBackupStatus();
+        setTdTestResult({
+          ok: true,
+          message: `Telegram (${bRes.state?.accountName || bRes.state?.phoneNumber || ''}) በBrowser-Direct ተገናኝቷል! ያለ Cloudflare Worker 503 እስከ 2 GB ያለ መከፋፈል ይጫናል።`,
+        });
+        setStatusMsg('TeleDrive MTProto 2 GB በBrowser-Direct ተገናኝቷል፤ ሁሉም የፋይል መጫኛዎች እስከ 2 GB ያለ መከፋፈል ወደ TeleDrive ይላካሉ።');
+        return;
+      }
+
       const res = await verifyTeleDriveLoginCode({
         authSessionId: tdAuthSessionId,
         phoneCode: tdPhoneCode.trim(),
