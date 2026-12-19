@@ -8671,24 +8671,198 @@ async function handler(request, env, ctx) {
       : [];
     return json({ attendance: rows, absenceAlerts });
   }
-  if (path === "/api/attendance/bulk" && method === "POST") {
-    if (!["head", "deputy", "secretary", "teacher"].includes(actor.role)) return err("አቴንዳንስ ለመመዝገብ ፈቃድ የለዎትም።", 403);
-    if (!Array.isArray(body.entries) || !body.entries.length) return err("እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።");
+  const VALID_ATT_STATUSES = new Set(["present", "absent", "late", "excused"]);
+  const isValidIsoAttDate = (val) => {
+    const s = String(val || "").trim();
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return false;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const dt = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === mo && dt.getUTCDate() === d;
+  };
+  const requireTeacherGrade = () => {
+    if (actor.role !== "teacher") {
+      return { error: "አቴንዳንስ መጨመር፣ ማስተካከል እና መሰረዝ የሚችለው የክፍሉ መምህር ብቻ ነው።", status: 403 };
+    }
+    const g = Number(actor.assignedGrade || 0);
+    if (!Number.isInteger(g) || g <= 0) {
+      return { error: "የተመደቡበት ክፍል አልተወቀም። እባክዎ አስተዳዳሪን ያነጋግሩ።", status: 403 };
+    }
+    return { grade: g };
+  };
+
+  if (path === "/api/attendance/date" && method === "POST") {
+    const tg = requireTeacherGrade();
+    if (tg.error) return err(tg.error, tg.status);
+    if (body.grade !== undefined && body.grade !== null && String(body.grade).trim() !== "" && Number(body.grade) !== tg.grade) {
+      return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ ቀን መጨመር አይችሉም።", 403);
+    }
+    const targetDate = String(body.date || "").trim();
+    if (!isValidIsoAttDate(targetDate)) return err("እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።", 400);
+
+    const existingAtt = await all(env, "attendance");
+    const alreadyExists = existingAtt.some((x) => Number(x.grade) === tg.grade && String(x.date) === targetDate);
+    if (alreadyExists) {
+      return err("ይህ ቀን በዚህ ክፍል ውስጥ አስቀድሞ ተመዝግቧል። ለማስተካከል ቀኑን ጠቅ ያድርጉ።", 409);
+    }
+
+    const users = await all(env, "users");
+    const classStudents = users.filter((u) => u.role === "student" && u.status !== "PENDING" && Number(u.assignedGrade) === tg.grade);
+    if (!classStudents.length) {
+      return err("በዚህ ክፍል ውስጥ የተመዘገበ ተማሪ የለም።", 400);
+    }
+
+    const defaultStatus = String(body.defaultStatus || "present").trim().toLowerCase();
+    if (!VALID_ATT_STATUSES.has(defaultStatus)) {
+      return err("የአቴንዳንስ ሁኔታ ትክክል አይደለም (present / absent / late / excused)።", 400);
+    }
+
+    let entriesToSave = [];
+    if (Array.isArray(body.entries) && body.entries.length > 0) {
+      const seen = new Map();
+      for (const item of body.entries) {
+        const s = users.find((u) => Number(u.id) === Number(item.studentId) && u.role === "student");
+        if (!s || Number(s.assignedGrade) !== tg.grade) {
+          return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።", 403);
+        }
+        const st = String(item.status || defaultStatus).trim().toLowerCase();
+        if (!VALID_ATT_STATUSES.has(st)) {
+          return err("የአቴንዳንስ ሁኔታ ትክክል አይደለም።", 400);
+        }
+        seen.set(s.id, { studentId: s.id, status: st, note: String(item.note || "").trim().slice(0, 250) });
+      }
+      entriesToSave = Array.from(seen.values());
+    } else {
+      entriesToSave = classStudents.map((s) => ({ studentId: s.id, status: defaultStatus, note: "" }));
+    }
+
+    for (const entry of entriesToSave) {
+      const row = {
+        id: await nextId(env, "attendance"),
+        studentId: entry.studentId,
+        grade: tg.grade,
+        date: targetDate,
+        status: entry.status,
+        note: entry.note,
+        recordedBy: actor.id,
+        createdAt: now()
+      };
+      await put(env, "attendance", row);
+    }
+    await recordAuditLog(env, actor, "ATTENDANCE_DATE_ADD", "attendance", `${tg.grade}:${targetDate}`, `Added attendance date ${targetDate} for grade ${tg.grade} (${entriesToSave.length} students)`);
+    return json({ ok: true, date: targetDate, grade: tg.grade, createdCount: entriesToSave.length }, 201);
+  }
+
+  const attDateMatch = path.match(/^\/api\/attendance\/date\/([0-9]{4}-[0-9]{2}-[0-9]{2})$/);
+  if (attDateMatch && (method === "PUT" || method === "PATCH")) {
+    const tg = requireTeacherGrade();
+    if (tg.error) return err(tg.error, tg.status);
+    if (body.grade !== undefined && body.grade !== null && String(body.grade).trim() !== "" && Number(body.grade) !== tg.grade) {
+      return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ ማስተካከል አይችሉም።", 403);
+    }
+    const targetDate = attDateMatch[1];
+    if (!isValidIsoAttDate(targetDate)) return err("ትክክለኛ ቀን (YYYY-MM-DD) አይደለም።", 400);
+    if (!Array.isArray(body.entries) || !body.entries.length) {
+      return err("እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።", 400);
+    }
+
     const users = await all(env, "users");
     const existingAtt = await all(env, "attendance");
-    let saved = 0;
+    const dedup = new Map();
     for (const item of body.entries) {
-      const targetDate = String(item.date || body.date || "").trim();
-      if (!targetDate) continue;
       const s = users.find((u) => Number(u.id) === Number(item.studentId) && u.role === "student");
-      if (!s || !s.assignedGrade) continue;
-      if (actor.role === "teacher" && actor.assignedGrade !== s.assignedGrade) return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።", 403);
-      const old = existingAtt.find((x) => Number(x.studentId) === Number(s.id) && x.date === targetDate);
-      const row = { ...(old || {}), id: old?.id || (await nextId(env, "attendance")), studentId: s.id, grade: s.assignedGrade, date: targetDate, status: item.status, note: item.note || "", recordedBy: actor.id, createdAt: old?.createdAt || now() };
+      if (!s || Number(s.assignedGrade) !== tg.grade) {
+        return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ ማስተካከል አይችሉም።", 403);
+      }
+      const st = String(item.status || "").trim().toLowerCase();
+      if (!VALID_ATT_STATUSES.has(st)) {
+        return err("የአቴንዳንስ ሁኔታ ትክክል አይደለም።", 400);
+      }
+      dedup.set(s.id, { studentId: s.id, status: st, note: String(item.note || "").trim().slice(0, 250) });
+    }
+
+    let saved = 0;
+    for (const entry of dedup.values()) {
+      const old = existingAtt.find((x) => Number(x.studentId) === Number(entry.studentId) && String(x.date) === targetDate);
+      const row = {
+        ...(old || {}),
+        id: old?.id || (await nextId(env, "attendance")),
+        studentId: entry.studentId,
+        grade: tg.grade,
+        date: targetDate,
+        status: entry.status,
+        note: entry.note,
+        recordedBy: actor.id,
+        createdAt: old?.createdAt || now(),
+        updatedAt: now()
+      };
       await put(env, "attendance", row);
       saved++;
     }
-    await recordAuditLog(env, actor, "ATTENDANCE_BATCH_SAVE", "attendance", `${saved}_cells`, `Saved ${saved} attendance cells`);
+    await recordAuditLog(env, actor, "ATTENDANCE_DATE_UPDATE", "attendance", `${tg.grade}:${targetDate}`, `Updated ${saved} attendance cells for ${targetDate}`);
+    return json({ ok: true, date: targetDate, grade: tg.grade, saved });
+  }
+
+  if ((attDateMatch || path === "/api/attendance/date") && method === "DELETE") {
+    const tg = requireTeacherGrade();
+    if (tg.error) return err(tg.error, tg.status);
+    const reqGrade = url.searchParams.get("grade") ?? body.grade;
+    if (reqGrade !== null && reqGrade !== undefined && String(reqGrade).trim() !== "" && Number(reqGrade) !== tg.grade) {
+      return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መሰረዝ አይችሉም።", 403);
+    }
+    const targetDate = String(attDateMatch ? attDateMatch[1] : (url.searchParams.get("date") || body.date || "")).trim();
+    if (!isValidIsoAttDate(targetDate)) return err("ትክክለኛ ቀን (YYYY-MM-DD) አይደለም።", 400);
+
+    const existingAtt = await all(env, "attendance");
+    const matches = existingAtt.filter((x) => Number(x.grade) === tg.grade && String(x.date) === targetDate);
+    if (!matches.length) {
+      return err("ለዚህ ቀን የተመዘገበ የአቴንዳንስ መዝገብ አልተገኘም።", 404);
+    }
+    for (const r of matches) {
+      await remove(env, "attendance", r.id);
+    }
+    await recordAuditLog(env, actor, "ATTENDANCE_DATE_DELETE", "attendance", `${tg.grade}:${targetDate}`, `Deleted ${matches.length} attendance records for ${targetDate}`);
+    return json({ ok: true, date: targetDate, grade: tg.grade, deletedCount: matches.length });
+  }
+
+  if (path === "/api/attendance/bulk" && method === "POST") {
+    const tg = requireTeacherGrade();
+    if (tg.error) return err(tg.error, tg.status);
+    if (body.grade !== undefined && body.grade !== null && String(body.grade).trim() !== "" && Number(body.grade) !== tg.grade) {
+      return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።", 403);
+    }
+    if (!Array.isArray(body.entries) || !body.entries.length) return err("እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።");
+    const users = await all(env, "users");
+    const existingAtt = await all(env, "attendance");
+    const dedup = new Map();
+    for (const item of body.entries) {
+      const targetDate = String(item.date || body.date || "").trim();
+      if (!isValidIsoAttDate(targetDate)) return err("እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።", 400);
+      const s = users.find((u) => Number(u.id) === Number(item.studentId) && u.role === "student");
+      if (!s || Number(s.assignedGrade) !== tg.grade) return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።", 403);
+      const st = String(item.status || "").trim().toLowerCase();
+      if (!VALID_ATT_STATUSES.has(st)) return err("የአቴንዳንስ ሁኔታ ትክክል አይደለም።", 400);
+      dedup.set(`${s.id}|${targetDate}`, { studentId: s.id, date: targetDate, status: st, note: String(item.note || "").trim().slice(0, 250) });
+    }
+    let saved = 0;
+    for (const entry of dedup.values()) {
+      const old = existingAtt.find((x) => Number(x.studentId) === Number(entry.studentId) && String(x.date) === entry.date);
+      const row = {
+        ...(old || {}),
+        id: old?.id || (await nextId(env, "attendance")),
+        studentId: entry.studentId,
+        grade: tg.grade,
+        date: entry.date,
+        status: entry.status,
+        note: entry.note,
+        recordedBy: actor.id,
+        createdAt: old?.createdAt || now(),
+        ...(old ? { updatedAt: now() } : {})
+      };
+      await put(env, "attendance", row);
+      saved++;
+    }
+    await recordAuditLog(env, actor, "ATTENDANCE_BATCH_SAVE", "attendance", `${tg.grade}:${saved}_cells`, `Saved ${saved} attendance cells`);
     return json({ ok: true, saved });
   }
 

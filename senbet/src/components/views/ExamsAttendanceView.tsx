@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Award,
+  Calendar,
   Check,
   ClipboardCheck,
   Download,
@@ -29,6 +30,7 @@ import {
   GRADES,
   isAdminStaff,
   isLeadershipRole,
+  toEthiopianDate,
 } from '../../utils/school';
 import { EthiopianDateInput } from '../EthiopianDateInput';
 import type {
@@ -90,12 +92,21 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
 
   // Excel-style Multi-Sunday Attendance state
   const [attDate, setAttDate] = useState(() => getTodayIsoEat());
+  const [activeEditDate, setActiveEditDate] = useState<string>(() => getTodayIsoEat());
+  const [customSessionDates, setCustomSessionDates] = useState<string[]>([]);
   const [dirtyCells, setDirtyCells] = useState<Record<string, { status: AttendanceStatus; note: string }>>({});
   const [savingAtt, setSavingAtt] = useState(false);
+  const [showAddDateModal, setShowAddDateModal] = useState(false);
+  const [newSessionDate, setNewSessionDate] = useState<string>(() => getTodayIsoEat());
+  const [newSessionDefaultStatus, setNewSessionDefaultStatus] = useState<AttendanceStatus>('present');
+  const [addingDate, setAddingDate] = useState(false);
+  const [deleteDateTarget, setDeleteDateTarget] = useState<string | null>(null);
+  const [deletingDate, setDeletingDate] = useState(false);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
   const excelInputRef = useRef<HTMLInputElement>(null);
 
   const isAdmin = isAdminStaff(currentUser.role);
+  const isTeacherEditor = currentUser.role === 'teacher' && Number(currentUser.assignedGrade || 0) > 0;
   const canManageAttendance = isAdmin || currentUser.role === 'teacher';
   const canManageExams = isLeadershipRole(currentUser.role) || currentUser.role === 'teacher';
   const showAbsenceAlerts = systemSettings?.absence_alerts !== false;
@@ -128,7 +139,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     loadAll();
   }, []);
 
-  const sundayCols = useMemo(() => getRecentSundays(6, attDate), [attDate]);
+  const baseSundayCols = useMemo(() => getRecentSundays(6, attDate), [attDate]);
 
   const visibleStudents = students.filter((s) => {
     if (currentUser.role === 'teacher') return s.assignedGrade === currentUser.assignedGrade;
@@ -144,6 +155,51 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     return map;
   }, [attendance]);
 
+  const takenDateStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rec of attendance) {
+      if (isTeacherEditor && Number(rec.grade) !== Number(currentUser.assignedGrade)) continue;
+      if (rec.date) counts.set(rec.date, (counts.get(rec.date) || 0) + 1);
+    }
+    return counts;
+  }, [attendance, isTeacherEditor, currentUser.assignedGrade]);
+
+  const takenDatesDesc = useMemo(
+    () => Array.from(takenDateStats.keys()).sort((a, b) => b.localeCompare(a)),
+    [takenDateStats]
+  );
+
+  const buildDateCol = (iso: string) => {
+    const dt = new Date(`${iso.slice(0, 10)}T12:00:00Z`);
+    const et = toEthiopianDate(dt);
+    return {
+      iso,
+      ethiopian: et.numeric,
+      shortEt: et.numeric,
+      readableShort: `${et.monthName} ${et.day}`,
+    };
+  };
+
+  const sundayCols = useMemo(() => {
+    const map = new Map<string, { iso: string; ethiopian: string; shortEt: string; readableShort: string }>();
+    for (const col of baseSundayCols) map.set(col.iso, col);
+    for (const d of customSessionDates) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && !map.has(d)) map.set(d, buildDateCol(d));
+    }
+    for (const d of takenDatesDesc.slice(0, 6)) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && !map.has(d)) map.set(d, buildDateCol(d));
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(activeEditDate) && !map.has(activeEditDate)) {
+      map.set(activeEditDate, buildDateCol(activeEditDate));
+    }
+    return Array.from(map.values()).sort((a, b) => a.iso.localeCompare(b.iso));
+  }, [baseSundayCols, customSessionDates, takenDatesDesc, activeEditDate]);
+
+  const targetSessionIso =
+    /^\d{4}-\d{2}-\d{2}$/.test(activeEditDate) && sundayCols.some((c) => c.iso === activeEditDate)
+      ? activeEditDate
+      : sundayCols[sundayCols.length - 1]?.iso || attDate;
+
   function getCellState(studentId: number, dateIso: string): { status: AttendanceStatus | undefined; note: string } {
     const key = `${studentId}|${dateIso}`;
     if (dirtyCells[key]) return dirtyCells[key];
@@ -152,8 +208,10 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function setCellStatus(studentId: number, dateIso: string, nextStatus: AttendanceStatus) {
+    if (!isTeacherEditor) return;
     const key = `${studentId}|${dateIso}`;
     const existing = getCellState(studentId, dateIso);
+    setActiveEditDate(dateIso);
     setDirtyCells((prev) => ({
       ...prev,
       [key]: { status: nextStatus, note: existing.note },
@@ -161,6 +219,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function cycleCellStatus(studentId: number, dateIso: string) {
+    if (!isTeacherEditor) return;
     const cur = getCellState(studentId, dateIso).status;
     const idx = cur ? STATUS_CYCLE.indexOf(cur) : -1;
     const next = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
@@ -168,6 +227,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function handleCellKeyDown(e: React.KeyboardEvent, studentId: number, dateIso: string) {
+    if (!isTeacherEditor) return;
     const k = e.key.toLowerCase();
     if (k === 'p') {
       e.preventDefault();
@@ -184,17 +244,37 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     }
   }
 
+  function handleSelectDateToEdit(isoDate: string) {
+    if (!isTeacherEditor || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return;
+    setErrorMsg('');
+    setActiveEditDate(isoDate);
+    setCustomSessionDates((prev) => (prev.includes(isoDate) ? prev : [...prev, isoDate]));
+    const label = `${formatEthiopianNumeric(isoDate)} (${formatEthiopianReadable(isoDate)})`;
+    setStatusMsg(`የ${label} የአቴንዳንስ መዝገብ ወደ ሰንጠረዡ ተጭኗል። ሴሎችን አስተካክለው "ሁሉንም አስቀምጥ" ይጫኑ።`);
+  }
+
+  function openAddDateModal() {
+    if (!isTeacherEditor) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    setNewSessionDate(attDate || getTodayIsoEat());
+    setNewSessionDefaultStatus('present');
+    setShowAddDateModal(true);
+  }
+
   function markLatestSundayAllPresent() {
-    const latestIso = sundayCols[sundayCols.length - 1]?.iso || attDate;
+    if (!isTeacherEditor) return;
+    const targetIso = targetSessionIso;
     setDirtyCells((prev) => {
       const next = { ...prev };
       for (const s of visibleStudents) {
-        const key = `${s.id}|${latestIso}`;
+        const key = `${s.id}|${targetIso}`;
         const existing = next[key] || { note: savedLookup.get(key)?.note || '' };
         next[key] = { status: 'present', note: existing.note };
       }
       return next;
     });
+    setStatusMsg(`ለቀን ${formatEthiopianNumeric(targetIso)} ሁሉም ተማሪዎች P (ተገኝቷል) ተብለዋል። ለማስቀመጥ "ሁሉንም አስቀምጥ" ይጫኑ።`);
   }
 
   const visibleExams = exams.filter((e) => {
@@ -327,7 +407,80 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     }
   }
 
+  async function handleConfirmAddDate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isTeacherEditor) return;
+    setErrorMsg('');
+    setStatusMsg('');
+    const chosenDate = (newSessionDate || attDate || getTodayIsoEat()).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(chosenDate)) {
+      setErrorMsg('እባክዎ ትክክለኛ የኢትዮጵያ ቀን ይምረጡ።');
+      return;
+    }
+    if (takenDateStats.has(chosenDate)) {
+      setErrorMsg(`ቀን ${formatEthiopianNumeric(chosenDate)} በዚህ ክፍል ውስጥ አስቀድሞ ተመዝግቧል። ለማስተካከል ቀኑን ከሰንጠረዡ ይምረጡ።`);
+      return;
+    }
+    setAddingDate(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; date: string; createdCount: number }>('/api/attendance/date', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: chosenDate,
+          defaultStatus: newSessionDefaultStatus,
+          grade: currentUser.assignedGrade,
+        }),
+      });
+      setCustomSessionDates((prev) => (prev.includes(chosenDate) ? prev : [...prev, chosenDate]));
+      setActiveEditDate(chosenDate);
+      setShowAddDateModal(false);
+      await loadAll();
+      setStatusMsg(
+        `አዲስ የአቴንዳንስ ቀን ${formatEthiopianNumeric(chosenDate)} (${formatEthiopianReadable(chosenDate)}) ለ${res.createdCount} ተማሪዎች ተጨምሯል።`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'አዲስ ቀን መጨመር አልተቻለም።');
+    } finally {
+      setAddingDate(false);
+    }
+  }
+
+  async function handleConfirmDeleteDate() {
+    if (!isTeacherEditor || !deleteDateTarget) return;
+    const targetIso = deleteDateTarget;
+    setErrorMsg('');
+    setStatusMsg('');
+    setDeletingDate(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; deletedCount: number }>(
+        `/api/attendance/date/${encodeURIComponent(targetIso)}?grade=${encodeURIComponent(String(currentUser.assignedGrade || ''))}`,
+        { method: 'DELETE' }
+      );
+      setDirtyCells((prev) => {
+        const next: Record<string, { status: AttendanceStatus; note: string }> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.endsWith(`|${targetIso}`)) next[k] = v;
+        }
+        return next;
+      });
+      setCustomSessionDates((prev) => prev.filter((d) => d !== targetIso));
+      if (activeEditDate === targetIso) {
+        setActiveEditDate(attDate !== targetIso ? attDate : getTodayIsoEat());
+      }
+      setDeleteDateTarget(null);
+      await loadAll();
+      setStatusMsg(
+        `የ${formatEthiopianNumeric(targetIso)} (${formatEthiopianReadable(targetIso)}) የአቴንዳንስ መዝገቦች (${res.deletedCount} ሴሎች) ተሰርዘዋል።`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'የተመረጠውን ቀን መሰረዝ አልተቻለም።');
+    } finally {
+      setDeletingDate(false);
+    }
+  }
+
   async function handleBatchSaveAttendance() {
+    if (!isTeacherEditor) return;
     setErrorMsg('');
     setStatusMsg('');
     const dirtyEntries = Object.entries(dirtyCells).map(([key, val]) => {
@@ -340,28 +493,46 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
       };
     });
 
-    const latestIso = sundayCols[sundayCols.length - 1]?.iso || attDate;
+    const targetIso = targetSessionIso;
     const entries =
       dirtyEntries.length > 0
         ? dirtyEntries
         : visibleStudents.map((s) => ({
             studentId: s.id,
-            date: latestIso,
-            status: getCellState(s.id, latestIso).status || 'present',
-            note: getCellState(s.id, latestIso).note || '',
+            date: targetIso,
+            status: getCellState(s.id, targetIso).status || 'present',
+            note: getCellState(s.id, targetIso).note || '',
           }));
 
     if (entries.length === 0) return;
 
     setSavingAtt(true);
     try {
-      await apiFetch('/api/attendance/bulk', {
-        method: 'POST',
-        body: JSON.stringify({ entries }),
-      });
+      const byDate = new Map<string, Array<{ studentId: number; status: AttendanceStatus; note: string }>>();
+      for (const e of entries) {
+        if (!byDate.has(e.date)) byDate.set(e.date, []);
+        byDate.get(e.date)!.push({ studentId: e.studentId, status: e.status, note: e.note });
+      }
+      const uniqueDates = Array.from(byDate.keys());
+      let totalSaved = 0;
+
+      if (uniqueDates.length === 1 && takenDateStats.has(uniqueDates[0])) {
+        const d = uniqueDates[0];
+        const res = await apiFetch<{ ok: boolean; saved: number }>(`/api/attendance/date/${encodeURIComponent(d)}`, {
+          method: 'PUT',
+          body: JSON.stringify({ grade: currentUser.assignedGrade, entries: byDate.get(d)! }),
+        });
+        totalSaved = res.saved ?? entries.length;
+      } else {
+        const res = await apiFetch<{ ok: boolean; saved: number }>('/api/attendance/bulk', {
+          method: 'POST',
+          body: JSON.stringify({ grade: currentUser.assignedGrade, entries }),
+        });
+        totalSaved = res.saved ?? entries.length;
+      }
       setDirtyCells({});
       await loadAll();
-      setStatusMsg(`${entries.length} የአቴንዳንስ ሴሎች በአንድ ጊዜ ተቀምጠዋል።`);
+      setStatusMsg(`${totalSaved} የአቴንዳንስ ሴሎች በአንድ ጊዜ ተቀምጠዋል።`);
     } catch (err: any) {
       setErrorMsg(err.message);
     } finally {
@@ -826,8 +997,15 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
             </div>
           )}
 
-          {/* Excel-Style Multi-Sunday Spreadsheet Grid */}
-          {canManageAttendance && (
+          {/* Read-only notice for non-teachers (admins/students) */}
+          {!isTeacherEditor && (
+            <div className="rounded-2xl border border-sky-400/30 bg-sky-950/35 px-4 py-3 text-xs text-sky-100 backdrop-blur-md">
+              የአቴንዳንስ ቀን መጨመር፣ ማስተካከል እና መሰረዝ የሚቻለው ለክፍሉ በተመደበው መምህር ብቻ ነው (Read-Only እይታ)።
+            </div>
+          )}
+
+          {/* Excel-Style Multi-Sunday Spreadsheet Grid (Teacher Only) */}
+          {isTeacherEditor && (
             <div className="glass-card rounded-2xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
                 <div>
@@ -836,17 +1014,30 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                     ሴሉን ጠቅ በማድረግ ወይም በኪቦርድ (<span className="font-mono text-emerald-300">P</span>=ተገኝቷል ·{' '}
                     <span className="font-mono text-rose-300">A</span>=ቀርቷል ·{' '}
                     <span className="font-mono text-amber-300">L</span>=አርፍዷል ·{' '}
-                    <span className="font-mono text-sky-300">E</span>=በፈቃድ) ይሙሉ
+                    <span className="font-mono text-sky-300">E</span>=በፈቃድ) ይሙሉ · የተመረጠው ቀን፡{' '}
+                    <span className="font-mono text-amber-200">{formatEthiopianNumeric(targetSessionIso)}</span>
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
                   <EthiopianDateInput
                     value={attDate}
-                    onChange={(newIso: string) => setAttDate(newIso)}
+                    onChange={(newIso: string) => {
+                      setAttDate(newIso);
+                      setActiveEditDate(newIso);
+                    }}
                     ariaLabel="መነሻ ቀን"
                     className="glass-input px-2 py-1"
                   />
+
+                  <button
+                    type="button"
+                    onClick={openAddDateModal}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/45 bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/30"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>+ አዲስ ቀን ጨምር (Add Date)</span>
+                  </button>
 
                   <input
                     ref={excelInputRef}
@@ -891,6 +1082,50 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                 </div>
               </div>
 
+              {/* Quick Taken Dates Bar */}
+              {takenDatesDesc.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-white/70">
+                    <Calendar className="h-3.5 w-3.5 text-amber-300" />
+                    <span>የተመዘገቡ ቀናት ({takenDatesDesc.length})፡</span>
+                  </span>
+                  {takenDatesDesc.map((dIso) => {
+                    const isActive = dIso === targetSessionIso;
+                    const count = takenDateStats.get(dIso) || 0;
+                    return (
+                      <div
+                        key={dIso}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                          isActive
+                            ? 'border-amber-300/70 bg-amber-500/20 text-amber-100'
+                            : 'border-white/15 bg-white/5 text-white/80 hover:bg-white/10'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSelectDateToEdit(dIso)}
+                          className="inline-flex items-center gap-1 font-mono"
+                          title={`ለማስተካከል ጠቅ ያድርጉ — ${formatEthiopianReadable(dIso)}`}
+                        >
+                          <Edit3 className="h-3 w-3 opacity-80" />
+                          <span>{formatEthiopianNumeric(dIso)}</span>
+                          <span className="text-[10px] text-white/60">({count})</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteDateTarget(dIso)}
+                          className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-rose-300 hover:bg-rose-500/25 hover:text-rose-100"
+                          title={`${formatEthiopianNumeric(dIso)} ሰርዝ`}
+                          aria-label={`${formatEthiopianNumeric(dIso)} ሰርዝ`}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               {visibleStudents.length === 0 ? (
                 <p className="py-6 text-center text-xs text-white/65">በዚህ ክፍል ውስጥ የተመዘገበ ተማሪ የለም።</p>
               ) : (
@@ -898,18 +1133,49 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                   <table className="w-full text-left text-xs border-collapse">
                     <thead className="border-b border-white/15 bg-white/5 text-white/80">
                       <tr>
-                        <th className="px-3 py-2.5 font-semibold sticky left-0 bg-slate-900/90 backdrop-blur-md">
+                        <th className="px-3 py-2.5 font-semibold sticky left-0 z-10 bg-slate-900/90 backdrop-blur-md">
                           ተማሪ
                         </th>
                         <th className="px-3 py-2.5 font-semibold">ክፍል</th>
-                        {sundayCols.map((col) => (
-                          <th key={col.iso} className="px-2 py-2.5 text-center font-semibold min-w-[96px]">
-                            <div className="font-mono text-[11px] text-amber-200 tabular-nums">
-                              {col.ethiopian}
-                            </div>
-                            <div className="text-[10px] text-white/60">{col.readableShort}</div>
-                          </th>
-                        ))}
+                        {sundayCols.map((col) => {
+                          const isTaken = takenDateStats.has(col.iso);
+                          const isActiveCol = col.iso === targetSessionIso;
+                          return (
+                            <th
+                              key={col.iso}
+                              className={`px-2 py-2.5 text-center font-semibold min-w-[112px] transition-colors ${
+                                isActiveCol ? 'bg-amber-500/15 ring-1 ring-inset ring-amber-300/40' : ''
+                              }`}
+                            >
+                              <div className="flex flex-col items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectDateToEdit(col.iso)}
+                                  className="group flex flex-col items-center focus:outline-none"
+                                  title={isTaken ? `የ${col.ethiopian} መዝገብን ለማስተካከል ጠቅ ያድርጉ` : `ቀን ${col.ethiopian} ይምረጡ`}
+                                >
+                                  <div className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-200 tabular-nums group-hover:text-white">
+                                    <span>{col.ethiopian}</span>
+                                    {isTaken && <Edit3 className="h-2.5 w-2.5 opacity-75" />}
+                                  </div>
+                                  <div className="text-[10px] text-white/60">{col.readableShort}</div>
+                                </button>
+                                {isTaken && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteDateTarget(col.iso)}
+                                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-rose-300 hover:bg-rose-500/20 hover:text-rose-100"
+                                    title={`${col.ethiopian} ሰርዝ`}
+                                    aria-label={`${col.ethiopian} ሰርዝ`}
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5" />
+                                    <span>ሰርዝ</span>
+                                  </button>
+                                )}
+                              </div>
+                            </th>
+                          );
+                        })}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/10">
@@ -924,8 +1190,12 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                           {sundayCols.map((col) => {
                             const cell = getCellState(st.id, col.iso);
                             const isDirty = Boolean(dirtyCells[`${st.id}|${col.iso}`]);
+                            const isActiveCol = col.iso === targetSessionIso;
                             return (
-                              <td key={col.iso} className="px-1.5 py-1.5 text-center">
+                              <td
+                                key={col.iso}
+                                className={`px-1.5 py-1.5 text-center ${isActiveCol ? 'bg-amber-500/[0.06]' : ''}`}
+                              >
                                 <button
                                   type="button"
                                   onClick={() => cycleCellStatus(st.id, col.iso)}
@@ -1006,6 +1276,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                       <th className="px-4 py-3 font-semibold">ክፍል</th>
                       <th className="px-4 py-3 font-semibold">ሁኔታ</th>
                       <th className="px-4 py-3 font-semibold">ማስታወሻ</th>
+                      {isTeacherEditor && <th className="px-4 py-3 font-semibold text-right">ድርጊት</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
@@ -1015,7 +1286,17 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                           className="px-4 py-3 font-mono text-white/80 tabular-nums"
                           title={formatEthiopianReadable(rec.date)}
                         >
-                          {formatEthiopianNumeric(rec.date)}
+                          {isTeacherEditor ? (
+                            <button
+                              type="button"
+                              onClick={() => handleSelectDateToEdit(rec.date)}
+                              className="text-amber-200 hover:text-white underline-offset-2 hover:underline"
+                            >
+                              {formatEthiopianNumeric(rec.date)}
+                            </button>
+                          ) : (
+                            formatEthiopianNumeric(rec.date)
+                          )}
                         </td>
                         <td className="px-4 py-3 font-semibold text-white">{rec.studentName}</td>
                         <td className="px-4 py-3 text-white/75">{getGradeLabel(rec.grade)}</td>
@@ -1035,6 +1316,30 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                           </span>
                         </td>
                         <td className="px-4 py-3 text-white/70">{rec.note || '—'}</td>
+                        {isTeacherEditor && (
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleSelectDateToEdit(rec.date)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                                title="ቀኑን ለማስተካከል"
+                              >
+                                <Edit3 className="h-3 w-3" />
+                                <span>አስተካክል</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteDateTarget(rec.date)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-400/30 bg-red-500/15 text-red-200 hover:bg-red-500/30"
+                                title={`${formatEthiopianNumeric(rec.date)} ሰርዝ`}
+                                aria-label={`${formatEthiopianNumeric(rec.date)} ሰርዝ`}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -1132,6 +1437,138 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Add New Attendance Date Modal (Teacher Only) */}
+      {isTeacherEditor && showAddDateModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form onSubmit={handleConfirmAddDate} className="glass-window w-full max-w-md rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-white/15 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-white">አዲስ የአቴንዳንስ ቀን ጨምር</h3>
+                <p className="text-xs text-white/70">{getGradeLabel(currentUser.assignedGrade)}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddDateModal(false)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-white/80">
+                  የኢትዮጵያ ቀን ይምረጡ (ቀን / ወር / ዓ.ም)
+                </label>
+                <EthiopianDateInput
+                  value={newSessionDate}
+                  onChange={setNewSessionDate}
+                  ariaLabel="አዲስ የአቴንዳንስ ቀን"
+                  className="w-full"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-white/80">መነሻ ሁኔታ (ለሁሉም ተማሪዎች)</label>
+                <select
+                  value={newSessionDefaultStatus}
+                  onChange={(e) => setNewSessionDefaultStatus(e.target.value as AttendanceStatus)}
+                  className="glass-input w-full px-3 py-2 text-xs"
+                >
+                  <option value="present" className="bg-slate-900 text-white">P · ተገኝቷል (Present)</option>
+                  <option value="absent" className="bg-slate-900 text-white">A · ቀርቷል (Absent)</option>
+                  <option value="late" className="bg-slate-900 text-white">L · አርፍዷል (Late)</option>
+                  <option value="excused" className="bg-slate-900 text-white">E · በፈቃድ (Excused)</option>
+                </select>
+              </div>
+
+              {takenDateStats.has(newSessionDate) && (
+                <div className="rounded-xl border border-rose-400/35 bg-rose-950/50 px-3 py-2 text-[11px] text-rose-100">
+                  ይህ ቀን ({formatEthiopianNumeric(newSessionDate)}) በዚህ ክፍል ውስጥ አስቀድሞ ተመዝግቧል። ድጋሚ መጨመር አይቻልም፤ ለማስተካከል ቀኑን ከሰንጠረዡ ይምረጡ።
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowAddDateModal(false)} className="glass-btn-secondary">
+                ተወው
+              </button>
+              <button
+                type="submit"
+                disabled={addingDate || !newSessionDate || takenDateStats.has(newSessionDate) || visibleStudents.length === 0}
+                className="glass-btn-primary"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{addingDate ? 'በመጨመር ላይ...' : 'ቀን ጨምር'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete Taken Date Confirmation Modal (Teacher Only) */}
+      {isTeacherEditor && deleteDateTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="glass-window w-full max-w-md rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between border-b border-white/15 pb-3">
+              <div className="flex items-center gap-2 text-rose-200">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h3 className="text-base font-bold text-white">የአቴንዳንስ ቀን ለመሰረዝ ማረጋገጫ</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteDateTarget(null)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 rounded-xl border border-rose-400/30 bg-rose-950/35 p-4 text-xs text-white/90">
+              <p>
+                የተመረጠው ቀን፡{' '}
+                <strong className="font-mono text-amber-200">
+                  {formatEthiopianNumeric(deleteDateTarget)} ({formatEthiopianReadable(deleteDateTarget)})
+                </strong>
+              </p>
+              <p>
+                ክፍል፡ <strong className="text-white">{getGradeLabel(currentUser.assignedGrade)}</strong>
+              </p>
+              <p className="text-rose-200">
+                የዚህ ቀን {takenDateStats.get(deleteDateTarget) || 0} የተማሪ አቴንዳንስ መዝገቦች በቋሚነት ይሰረዛሉ። እርግጠኛ ነዎት?
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingDate}
+                onClick={() => setDeleteDateTarget(null)}
+                className="glass-btn-secondary"
+              >
+                ተወው
+              </button>
+              <button
+                type="button"
+                disabled={deletingDate}
+                onClick={handleConfirmDeleteDate}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/50 bg-rose-600/85 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-rose-500 disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{deletingDate ? 'በመሰረዝ ላይ...' : 'አጥፋ (Delete)'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

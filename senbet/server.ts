@@ -9125,45 +9125,245 @@ app.get('/api/attendance', requireAuth, (req: AuthedRequest, res) => {
   res.json({ attendance: rows, absenceAlerts });
 });
 
-app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
+const VALID_ATT_STATUSES = new Set(['present', 'absent', 'late', 'excused']);
+function isValidIsoAttDate(val: string): boolean {
+  const s = String(val || '').trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === mo && dt.getUTCDate() === d;
+}
+
+function getTeacherAssignedGradeOrReject(actor: any, res: Response): number | null {
+  if (actor.role !== 'teacher') {
+    res.status(403).json({ error: 'አቴንዳንስ መጨመር፣ ማስተካከል እና መሰረዝ የሚችለው የክፍሉ መምህር ብቻ ነው።' });
+    return null;
+  }
+  const g = Number(actor.assignedGrade || 0);
+  if (!Number.isInteger(g) || g <= 0) {
+    res.status(403).json({ error: 'የተመደቡበት ክፍል አልተወቀም። እባክዎ አስተዳዳሪን ያነጋግሩ።' });
+    return null;
+  }
+  return g;
+}
+
+app.post('/api/attendance/date', requireAuth, (req: AuthedRequest, res) => {
   const actor = req.actor;
+  const teacherGrade = getTeacherAssignedGradeOrReject(actor, res);
+  if (!teacherGrade) return;
   const body = req.body || {};
-  if (!['head', 'deputy', 'secretary', 'teacher'].includes(actor.role)) {
-    res.status(403).json({ error: 'አቴንዳንስ ለመመዝገብ ፈቃድ የለዎትም።' });
+  if (body.grade !== undefined && body.grade !== null && String(body.grade).trim() !== '' && Number(body.grade) !== teacherGrade) {
+    res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ ቀን መጨመር አይችሉም።' });
+    return;
+  }
+  const targetDate = String(body.date || '').trim();
+  if (!isValidIsoAttDate(targetDate)) {
+    res.status(400).json({ error: 'እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።' });
+    return;
+  }
+  const existingAtt = Array.from(store.attendance.values());
+  if (existingAtt.some((x) => Number(x.grade) === teacherGrade && String(x.date) === targetDate)) {
+    res.status(409).json({ error: 'ይህ ቀን በዚህ ክፍል ውስጥ አስቀድሞ ተመዝግቧል። ለማስተካከል ቀኑን ጠቅ ያድርጉ።' });
+    return;
+  }
+  const classStudents = Array.from(store.users.values()).filter(
+    (u) => u.role === 'student' && u.status !== 'PENDING' && Number(u.assignedGrade) === teacherGrade
+  );
+  if (!classStudents.length) {
+    res.status(400).json({ error: 'በዚህ ክፍል ውስጥ የተመዘገበ ተማሪ የለም።' });
+    return;
+  }
+  const defaultStatus = String(body.defaultStatus || 'present').trim().toLowerCase();
+  if (!VALID_ATT_STATUSES.has(defaultStatus)) {
+    res.status(400).json({ error: 'የአቴንዳንስ ሁኔታ ትክክል አይደለም።' });
+    return;
+  }
+
+  let entriesToSave: Array<{ studentId: number; status: string; note: string }> = [];
+  if (Array.isArray(body.entries) && body.entries.length > 0) {
+    const dedup = new Map<number, { studentId: number; status: string; note: string }>();
+    for (const item of body.entries) {
+      const s = store.users.get(Number(item.studentId));
+      if (!s || s.role !== 'student' || Number(s.assignedGrade) !== teacherGrade) {
+        res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።' });
+        return;
+      }
+      const st = String(item.status || defaultStatus).trim().toLowerCase();
+      if (!VALID_ATT_STATUSES.has(st)) {
+        res.status(400).json({ error: 'የአቴንዳንስ ሁኔታ ትክክል አይደለም።' });
+        return;
+      }
+      dedup.set(s.id, { studentId: s.id, status: st, note: String(item.note || '').trim().slice(0, 250) });
+    }
+    entriesToSave = Array.from(dedup.values());
+  } else {
+    entriesToSave = classStudents.map((s) => ({ studentId: s.id, status: defaultStatus, note: '' }));
+  }
+
+  for (const entry of entriesToSave) {
+    const id = nextId('attendance');
+    store.attendance.set(id, {
+      id,
+      studentId: entry.studentId,
+      grade: teacherGrade,
+      date: targetDate,
+      status: entry.status,
+      note: entry.note,
+      recordedBy: actor.id,
+      createdAt: now(),
+    });
+  }
+  recordAuditLog(actor, 'ATTENDANCE_DATE_ADD', 'attendance', `${teacherGrade}:${targetDate}`, `Added attendance date ${targetDate} (${entriesToSave.length} students)`);
+  res.status(201).json({ ok: true, date: targetDate, grade: teacherGrade, createdCount: entriesToSave.length });
+});
+
+function handleUpdateAttendanceDate(req: AuthedRequest, res: Response) {
+  const actor = req.actor;
+  const teacherGrade = getTeacherAssignedGradeOrReject(actor, res);
+  if (!teacherGrade) return;
+  const body = req.body || {};
+  if (body.grade !== undefined && body.grade !== null && String(body.grade).trim() !== '' && Number(body.grade) !== teacherGrade) {
+    res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ ማስተካከል አይችሉም።' });
+    return;
+  }
+  const targetDate = String(req.params.date || body.date || '').trim();
+  if (!isValidIsoAttDate(targetDate)) {
+    res.status(400).json({ error: 'ትክክለኛ ቀን (YYYY-MM-DD) አይደለም።' });
     return;
   }
   if (!Array.isArray(body.entries) || !body.entries.length) {
     res.status(400).json({ error: 'እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።' });
     return;
   }
-
+  const dedup = new Map<number, { studentId: number; status: string; note: string }>();
+  for (const item of body.entries) {
+    const s = store.users.get(Number(item.studentId));
+    if (!s || s.role !== 'student' || Number(s.assignedGrade) !== teacherGrade) {
+      res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ ማስተካከል አይችሉም።' });
+      return;
+    }
+    const st = String(item.status || '').trim().toLowerCase();
+    if (!VALID_ATT_STATUSES.has(st)) {
+      res.status(400).json({ error: 'የአቴንዳንስ ሁኔታ ትክክል አይደለም።' });
+      return;
+    }
+    dedup.set(s.id, { studentId: s.id, status: st, note: String(item.note || '').trim().slice(0, 250) });
+  }
+  const allRows = Array.from(store.attendance.values());
   let saved = 0;
+  for (const entry of dedup.values()) {
+    const old = allRows.find((x) => Number(x.studentId) === entry.studentId && String(x.date) === targetDate);
+    const id = old?.id || nextId('attendance');
+    store.attendance.set(id, {
+      ...(old || {}),
+      id,
+      studentId: entry.studentId,
+      grade: teacherGrade,
+      date: targetDate,
+      status: entry.status,
+      note: entry.note,
+      recordedBy: actor.id,
+      createdAt: old?.createdAt || now(),
+      updatedAt: now(),
+    });
+    saved++;
+  }
+  recordAuditLog(actor, 'ATTENDANCE_DATE_UPDATE', 'attendance', `${teacherGrade}:${targetDate}`, `Updated ${saved} attendance cells for ${targetDate}`);
+  res.json({ ok: true, date: targetDate, grade: teacherGrade, saved });
+}
+
+app.put('/api/attendance/date/:date', requireAuth, handleUpdateAttendanceDate);
+app.patch('/api/attendance/date/:date', requireAuth, handleUpdateAttendanceDate);
+
+function handleDeleteAttendanceDate(req: AuthedRequest, res: Response) {
+  const actor = req.actor;
+  const teacherGrade = getTeacherAssignedGradeOrReject(actor, res);
+  if (!teacherGrade) return;
+  const reqGrade = req.query.grade ?? req.body?.grade;
+  if (reqGrade !== undefined && reqGrade !== null && String(reqGrade).trim() !== '' && Number(reqGrade) !== teacherGrade) {
+    res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መሰረዝ አይችሉም።' });
+    return;
+  }
+  const targetDate = String(req.params.date || req.query.date || req.body?.date || '').trim();
+  if (!isValidIsoAttDate(targetDate)) {
+    res.status(400).json({ error: 'ትክክለኛ ቀን (YYYY-MM-DD) አይደለም።' });
+    return;
+  }
+  const matches = Array.from(store.attendance.values()).filter(
+    (x) => Number(x.grade) === teacherGrade && String(x.date) === targetDate
+  );
+  if (!matches.length) {
+    res.status(404).json({ error: 'ለዚህ ቀን የተመዘገበ የአቴንዳንስ መዝገብ አልተገኘም።' });
+    return;
+  }
+  for (const r of matches) {
+    store.attendance.delete(r.id);
+  }
+  recordAuditLog(actor, 'ATTENDANCE_DATE_DELETE', 'attendance', `${teacherGrade}:${targetDate}`, `Deleted ${matches.length} attendance records for ${targetDate}`);
+  res.json({ ok: true, date: targetDate, grade: teacherGrade, deletedCount: matches.length });
+}
+
+app.delete('/api/attendance/date/:date', requireAuth, handleDeleteAttendanceDate);
+app.delete('/api/attendance/date', requireAuth, handleDeleteAttendanceDate);
+
+app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const teacherGrade = getTeacherAssignedGradeOrReject(actor, res);
+  if (!teacherGrade) return;
+  const body = req.body || {};
+  if (body.grade !== undefined && body.grade !== null && String(body.grade).trim() !== '' && Number(body.grade) !== teacherGrade) {
+    res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።' });
+    return;
+  }
+  if (!Array.isArray(body.entries) || !body.entries.length) {
+    res.status(400).json({ error: 'እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።' });
+    return;
+  }
+  const dedup = new Map<string, { studentId: number; date: string; status: string; note: string }>();
   for (const item of body.entries) {
     const targetDate = String(item.date || body.date || '').trim();
-    if (!targetDate) continue;
+    if (!isValidIsoAttDate(targetDate)) {
+      res.status(400).json({ error: 'እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።' });
+      return;
+    }
     const s = store.users.get(Number(item.studentId));
-    if (!s || s.role !== 'student' || !s.assignedGrade) continue;
-    if (actor.role === 'teacher' && actor.assignedGrade !== s.assignedGrade) {
+    if (!s || s.role !== 'student' || Number(s.assignedGrade) !== teacherGrade) {
       res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።' });
       return;
     }
-    const existing = Array.from(store.attendance.values()).find((x) => x.studentId === s.id && x.date === targetDate);
+    const st = String(item.status || '').trim().toLowerCase();
+    if (!VALID_ATT_STATUSES.has(st)) {
+      res.status(400).json({ error: 'የአቴንዳንስ ሁኔታ ትክክል አይደለም።' });
+      return;
+    }
+    dedup.set(`${s.id}|${targetDate}`, {
+      studentId: s.id,
+      date: targetDate,
+      status: st,
+      note: String(item.note || '').trim().slice(0, 250),
+    });
+  }
+
+  let saved = 0;
+  for (const entry of dedup.values()) {
+    const existing = Array.from(store.attendance.values()).find((x) => Number(x.studentId) === entry.studentId && String(x.date) === entry.date);
     const id = existing?.id || nextId('attendance');
-    const row = {
+    store.attendance.set(id, {
       ...(existing || {}),
       id,
-      studentId: s.id,
-      grade: s.assignedGrade,
-      date: targetDate,
-      status: item.status,
-      note: item.note || '',
+      studentId: entry.studentId,
+      grade: teacherGrade,
+      date: entry.date,
+      status: entry.status,
+      note: entry.note,
       recordedBy: actor.id,
       createdAt: existing?.createdAt || now(),
-    };
-    store.attendance.set(id, row);
+      ...(existing ? { updatedAt: now() } : {}),
+    });
     saved++;
   }
-  recordAuditLog(actor, 'ATTENDANCE_BATCH_SAVE', 'attendance', `${saved}_cells`, `Saved ${saved} attendance cells`);
+  recordAuditLog(actor, 'ATTENDANCE_BATCH_SAVE', 'attendance', `${teacherGrade}:${saved}_cells`, `Saved ${saved} attendance cells`);
   res.json({ ok: true, saved });
 });
 
