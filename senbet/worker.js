@@ -8560,6 +8560,7 @@ async function handler(request, env, ctx) {
 
   // Resources
   if (path === "/api/resources" && method === "GET") {
+    if (["dept_head", "dept_member"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአቶችን ለማየት ፈቃድ የለዎትም።", 403);
     await purgeExpiredTable(env, "resources");
     await syncDeletedDriveRecords(env, ["resources"]);
     let rows = [];
@@ -8576,7 +8577,7 @@ async function handler(request, env, ctx) {
     return json({ resources: rows.map((r) => publicFileRecord(r, "resource")) });
   }
   if (path === "/api/resources" && method === "POST") {
-    if (!["head", "deputy", "secretary", "teacher", "dept_head"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy", "secretary", "teacher"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
     if (!String(body.title || "").trim()) return err("እባክዎ የትምህርት ግብአቱን ርዕስ ያስገቡ።");
     const file = await createStoredFile(env, body, actor);
     if (!file || !file.resourceType) return err("እባክዎ ፋይሉን በትክክል ይጫኑና ይጨርሱ።");
@@ -8629,7 +8630,7 @@ async function handler(request, env, ctx) {
     return json({ resource: { ...publicFileRecord(r, "resource"), uploaderName: actor.fullName, uploaderRole: actor.role } }, 201);
   }
   if (path === "/api/resources/batch" && method === "POST") {
-    if (!["head", "deputy", "secretary", "teacher", "dept_head"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
+    if (!["head", "deputy", "secretary", "teacher"].includes(actor.role) && !actorPerms.includes("resources")) return err("የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።", 403);
     const items = Array.isArray(body.items) ? body.items : [];
     if (!items.length) return err("ቢያንስ አንድ ፋይል በBatch ውስጥ መካተት አለበት።", 400);
     const batchTitle = String(body.title || "").trim();

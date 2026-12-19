@@ -87,7 +87,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
   const isReceiver = currentUser.role === 'student';
   const canUpload =
     isAdminStaff(currentUser.role) ||
-    ['teacher', 'dept_head'].includes(currentUser.role) ||
+    currentUser.role === 'teacher' ||
     hasDelegatedPermission(currentUser, 'resources');
 
   async function loadResources() {

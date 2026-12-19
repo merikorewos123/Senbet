@@ -128,7 +128,7 @@ function getNavItems(user: UserRecord): NavItem[] {
       { id: 'finance', label: 'ሂሳብ (ፋይናንስ)', shortLabel: 'ሂሳብ', group: 'main', icon: Banknote },
       { id: 'accounts', label: 'መለያዎች፣ ምዝገባና የክፍል ምደባ', shortLabel: 'መለያዎች', group: 'main', icon: Users },
       { id: 'exams', label: 'ውጤትና አቴንዳንስ', shortLabel: 'ውጤት', group: 'main', icon: ClipboardCheck },
-      { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'workspace', icon: BookOpen },
+      { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: BookOpen },
     ];
     for (const candidate of delegatedCatalog) {
       if (hasDelegatedPermission(user, candidate.id as 'stats' | 'finance' | 'accounts' | 'exams' | 'resources') && !existing.has(candidate.id)) {
@@ -155,9 +155,6 @@ function getNavItems(user: UserRecord): NavItem[] {
       },
     ];
     appendDelegatedNavItems(items);
-    if (user.department === 'education' && !items.some((i) => i.id === 'resources')) {
-      items.push({ id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'workspace', icon: BookOpen });
-    }
     items.push(
       { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
       { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User }
@@ -859,7 +856,13 @@ export function WorkspaceLayout({
                   {activeTab === 'finance' && (['head', 'deputy', 'accountant'].includes(currentUser.role) || hasDelegatedPermission(currentUser, 'finance')) && (
                     <FinanceView currentUser={currentUser} systemSettings={systemSettings} />
                   )}
-                  {activeTab === 'resources' && <ResourcesView currentUser={currentUser} />}
+                  {activeTab === 'resources' &&
+                    (isAdminStaff(currentUser.role) ||
+                      currentUser.role === 'teacher' ||
+                      currentUser.role === 'student' ||
+                      hasDelegatedPermission(currentUser, 'resources')) && (
+                      <ResourcesView currentUser={currentUser} />
+                    )}
                   {activeTab === 'exams' && (
                     <ExamsAttendanceView currentUser={currentUser} systemSettings={systemSettings} />
                   )}

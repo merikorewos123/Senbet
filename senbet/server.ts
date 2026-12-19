@@ -8843,8 +8843,12 @@ app.delete('/api/users/:id', requireAuth, (req: AuthedRequest, res) => {
 
 // Resources
 app.get('/api/resources', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
-  await syncDeletedDriveRecords();
   const actor = req.actor;
+  if (['dept_head', 'dept_member'].includes(actor.role) && !hasActorPerm(actor, 'resources')) {
+    res.status(403).json({ error: 'የትምህርት ግብአቶችን ለማየት ፈቃድ የለዎትም።' });
+    return;
+  }
+  await syncDeletedDriveRecords();
   let rows = Array.from(store.resources.values())
     .map((r) => {
       const u = store.users.get(r.uploadedBy);
@@ -8862,7 +8866,7 @@ app.get('/api/resources', requireAuth, asyncHandler(async (req: AuthedRequest, r
 app.post('/api/resources', requireAuth, (req: AuthedRequest, res) => {
   const actor = req.actor;
   const body = req.body || {};
-  if (!['head', 'deputy', 'secretary', 'teacher', 'dept_head'].includes(actor.role) && !hasActorPerm(actor, 'resources')) {
+  if (!['head', 'deputy', 'secretary', 'teacher'].includes(actor.role) && !hasActorPerm(actor, 'resources')) {
     res.status(403).json({ error: 'የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።' });
     return;
   }
@@ -8951,7 +8955,7 @@ app.post('/api/resources', requireAuth, (req: AuthedRequest, res) => {
 app.post('/api/resources/batch', requireAuth, (req: AuthedRequest, res) => {
   const actor = req.actor;
   const body = req.body || {};
-  if (!['head', 'deputy', 'secretary', 'teacher', 'dept_head'].includes(actor.role) && !hasActorPerm(actor, 'resources')) {
+  if (!['head', 'deputy', 'secretary', 'teacher'].includes(actor.role) && !hasActorPerm(actor, 'resources')) {
     res.status(403).json({ error: 'የትምህርት ግብአት ለመጫን ፈቃድ የለዎትም።' });
     return;
   }
