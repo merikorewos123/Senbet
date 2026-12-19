@@ -578,6 +578,7 @@ export interface UploadServerConfig {
   telecloudEnabled: boolean;
   teledriveEnabled: boolean;
   teledriveMtprotoConnected?: boolean;
+  teledriveMtprotoExpired?: boolean;
   teledriveMaxFileBytes?: number;
   teledriveEdition?: TeleDriveEdition;
   permanentStorageProvider: PermanentStorageProvider;
@@ -615,6 +616,7 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
           telecloudEnabled: Boolean(res?.telecloudEnabled),
           teledriveEnabled: Boolean(res?.teledriveEnabled),
           teledriveMtprotoConnected: Boolean(res?.teledriveMtprotoConnected),
+          teledriveMtprotoExpired: Boolean(res?.teledriveMtprotoExpired),
           teledriveMaxFileBytes: Number(res?.teledriveMaxFileBytes || TELEDRIVE_MAX_FILE_BYTES),
           teledriveEdition: res?.teledriveEdition === 'teldrive' ? 'teldrive' : 'senapati484',
           permanentStorageProvider: (
@@ -641,6 +643,7 @@ export async function getUploadConfig(purpose?: 'message' | 'default'): Promise<
             telecloudEnabled: false,
             teledriveEnabled: false,
             teledriveMtprotoConnected: false,
+            teledriveMtprotoExpired: false,
             teledriveMaxFileBytes: TELEDRIVE_MAX_FILE_BYTES,
             teledriveEdition: 'senapati484' as TeleDriveEdition,
             permanentStorageProvider: 'TELEGRAM' as PermanentStorageProvider,
@@ -1569,7 +1572,10 @@ export async function uploadOriginalAndTelegramSegments(
   const cfg = await getUploadConfig(options?.forMessage ? 'message' : undefined);
   const provider = cfg.permanentStorageProvider || 'TELEGRAM';
   const useTeleDrive = Boolean(
-    cfg.teledriveEnabled && (provider === 'TELEDRIVE' || (!cfg.driveEnabled && !cfg.telecloudEnabled))
+    cfg.teledriveEnabled &&
+      (provider === 'TELEDRIVE' ||
+        (provider === 'TELEGRAM' && cfg.teledriveMtprotoConnected) ||
+        (!cfg.driveEnabled && !cfg.telecloudEnabled))
   );
 
   // Path T: TeleDrive (Permanent storage until the uploader deletes it)

@@ -3628,6 +3628,12 @@ function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
   const permanent_storage_provider = ['TELEGRAM', 'TELECLOUD', 'TELEDRIVE', 'BOTH_REDUNDANT'].includes(providerRaw) ? providerRaw : 'TELEGRAM';
   const rateRaw = body.message_rate_limit_per_min !== undefined ? Number(body.message_rate_limit_per_min) : Number(store.systemSettings.message_rate_limit_per_min || 20);
   const message_rate_limit_per_min = Number.isFinite(rateRaw) ? Math.max(1, Math.min(120, Math.round(rateRaw))) : 20;
+  const effectiveTdEnabled = body.teledrive_enabled !== undefined
+    ? Boolean(body.teledrive_enabled)
+    : (body.permanent_storage_provider !== undefined && permanent_storage_provider === 'TELEDRIVE' ? true : store.systemSettings.teledrive_enabled);
+  const effectiveTcEnabled = body.telecloud_enabled !== undefined
+    ? Boolean(body.telecloud_enabled)
+    : (body.permanent_storage_provider !== undefined && (permanent_storage_provider === 'TELECLOUD' || permanent_storage_provider === 'BOTH_REDUNDANT') ? true : store.systemSettings.telecloud_enabled);
   store.systemSettings = {
     ...store.systemSettings,
     ...(body.ethiopian_calendar !== undefined ? { ethiopian_calendar: Boolean(body.ethiopian_calendar) } : {}),
@@ -3638,8 +3644,8 @@ function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
     ...(body.student_can_message_head !== undefined ? { student_can_message_head: Boolean(body.student_can_message_head) } : {}),
     ...(body.student_can_message_members !== undefined ? { student_can_message_members: Boolean(body.student_can_message_members) } : {}),
     ...(body.restrict_order_to_leadership !== undefined ? { restrict_order_to_leadership: Boolean(body.restrict_order_to_leadership) } : {}),
-    ...(body.telecloud_enabled !== undefined ? { telecloud_enabled: Boolean(body.telecloud_enabled) } : {}),
-    ...(body.teledrive_enabled !== undefined ? { teledrive_enabled: Boolean(body.teledrive_enabled) } : {}),
+    ...(effectiveTcEnabled !== undefined ? { telecloud_enabled: Boolean(effectiveTcEnabled) } : {}),
+    ...(effectiveTdEnabled !== undefined ? { teledrive_enabled: Boolean(effectiveTdEnabled) } : {}),
     permanent_storage_provider,
     message_rate_limit_per_min,
     updatedAt: now(),
@@ -3648,14 +3654,14 @@ function handleUpdateSystemSettings(req: AuthedRequest, res: Response) {
   if (body.telecloud_enabled !== undefined || body.permanent_storage_provider !== undefined) {
     store.telecloudConfig = {
       ...store.telecloudConfig,
-      enabled: store.systemSettings.telecloud_enabled,
+      enabled: effectiveTcEnabled !== undefined ? Boolean(effectiveTcEnabled) : Boolean(store.telecloudConfig?.enabled),
       permanentStorageProvider: permanent_storage_provider,
     };
   }
   if (body.teledrive_enabled !== undefined || body.permanent_storage_provider !== undefined) {
     store.teledriveConfig = {
       ...store.teledriveConfig,
-      enabled: store.systemSettings.teledrive_enabled,
+      enabled: effectiveTdEnabled !== undefined ? Boolean(effectiveTdEnabled) : Boolean(store.teledriveConfig?.enabled),
       permanentStorageProvider: permanent_storage_provider,
     };
   }
@@ -5125,6 +5131,8 @@ app.post('/api/admin/teledrive-config/test', requireAuth, asyncHandler(async (re
 function serializeTelegramConfigResponse() {
   const cfg = getTelegramConfig();
   const otpCfg = getOtpEmailConfig();
+  const tdCfg = getTeleDriveConfig();
+  const mtInvalid = tdCfg.hasMtproto ? checkServerMtprotoSession(tdCfg.sessionString).invalid : false;
   return {
     configured: Boolean(cfg.botToken && cfg.chatId),
     driveScriptConfigured: Boolean(getValidatedDriveScriptUrl()),
@@ -5138,6 +5146,13 @@ function serializeTelegramConfigResponse() {
     telegramBackupEnabled: cfg.telegramBackupEnabled,
     botUsername: cfg.botUsername,
     source: cfg.source,
+    apiId: tdCfg.apiId || '',
+    apiIdConfigured: Boolean(tdCfg.apiId),
+    apiHashConfigured: Boolean(tdCfg.apiHash),
+    apiHashMask: maskBotToken(tdCfg.apiHash),
+    phoneNumber: tdCfg.phoneNumber || '',
+    mtprotoConnected: Boolean(tdCfg.hasMtproto && !mtInvalid),
+    mtprotoExpired: Boolean(tdCfg.hasMtproto && mtInvalid),
     resendConfigured: Boolean(otpCfg.resendApiKey),
     resendApiKeyMask: maskBotToken(otpCfg.resendApiKey),
     resendFromEmail: otpCfg.resendFromEmail,
@@ -5233,6 +5248,22 @@ async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
     chatTitle = check.chatTitle || null;
   }
 
+  const rawApiId = typeof body.apiId === 'string' ? body.apiId.trim() : body.apiId != null ? String(body.apiId).trim() : '';
+  const rawApiHash = typeof body.apiHash === 'string' ? body.apiHash.trim() : '';
+  const rawPhoneNumber = typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '';
+  if (rawApiId && !/^\d{4,15}$/.test(rawApiId)) {
+    res.status(400).json({ error: 'ትክክለኛ Telegram API ID ያስገቡ (ቁጥር ብቻ)።' });
+    return;
+  }
+  if (rawApiHash && !/^[a-fA-F0-9]{16,64}$/.test(rawApiHash)) {
+    res.status(400).json({ error: 'ትክክለኛ Telegram API Hash ያስገቡ (32-character hex)።' });
+    return;
+  }
+  if (rawPhoneNumber && !/^\+?\d{7,20}$/.test(rawPhoneNumber.replace(/[\s()-]/g, ''))) {
+    res.status(400).json({ error: 'ትክክለኛ የስልክ ቁጥር ያስገቡ (ለምሳሌ +251911223344)።' });
+    return;
+  }
+
   store.telegramConfig = {
     driveScriptUrl,
     botToken,
@@ -5250,6 +5281,28 @@ async function handleSaveTelegramConfig(req: AuthedRequest, res: Response) {
     gasOtpUrl,
     gasHmacSecret,
   };
+  if (rawApiId || rawApiHash || rawPhoneNumber || chatId) {
+    const curTd = getTeleDriveConfig();
+    const credsChanged = (rawApiId && rawApiId !== String(curTd.apiId || '')) || (rawApiHash && rawApiHash !== String(curTd.apiHash || ''));
+    store.teledriveConfig = {
+      enabled: curTd.enabled,
+      edition: curTd.edition || 'senapati484',
+      endpointUrl: curTd.endpointUrl || '',
+      apiToken: curTd.apiToken || '',
+      botToken: botToken || curTd.botToken || '',
+      channelId: curTd.channelId && curTd.channelId !== 'me' ? curTd.channelId : (chatId || curTd.channelId || ''),
+      apiId: rawApiId || curTd.apiId || '',
+      apiHash: rawApiHash || curTd.apiHash || '',
+      phoneNumber: rawPhoneNumber || curTd.phoneNumber || '',
+      sessionString: credsChanged ? '' : (curTd.sessionString || ''),
+      accountName: credsChanged ? null : (curTd.accountName || null),
+      accountUsername: credsChanged ? null : (curTd.accountUsername || null),
+      isPremiumTelegram: credsChanged ? false : Boolean(curTd.isPremiumTelegram),
+      permanentStorageProvider: curTd.permanentStorageProvider || 'TELEGRAM',
+      updatedAt: now(),
+      updatedBy: req.actor.fullName,
+    };
+  }
 
   // Bidirectional D1 sync with multi-Drive registry
   if (driveScriptUrl) {
@@ -6329,10 +6382,10 @@ app.get('/api/files/upload-config', requireAuth, asyncHandler(async (req: Authed
   const hasDrive = driveConfigs.length > 0;
   const tcCfg = getTeleCloudConfig();
   const tdCfg = getTeleDriveConfig();
+  const permanentStorageProvider = store.systemSettings.permanent_storage_provider || tdCfg.permanentStorageProvider || tcCfg.permanentStorageProvider || 'TELEGRAM';
   const telecloudEnabled = Boolean(tcCfg.enabled && tcCfg.configured);
-  const teledriveEnabled = Boolean(tdCfg.enabled && tdCfg.configured);
+  const teledriveEnabled = Boolean((tdCfg.enabled || permanentStorageProvider === 'TELEDRIVE') && tdCfg.configured);
   const mtInvalid = tdCfg.hasMtproto ? checkServerMtprotoSession(tdCfg.sessionString).invalid : false;
-  const permanentStorageProvider = store.systemSettings.permanent_storage_provider || tcCfg.permanentStorageProvider || 'TELEGRAM';
   const serverMediaSplit = await checkFfmpegAvailable();
   res.json({
     enabled: hasDrive || telecloudEnabled || teledriveEnabled,
@@ -9129,13 +9182,20 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
   let sha256Hash: string | null = null;
   let isPermanentReport = false;
   let backupStatus: string = 'pending';
+  let reportResourceType: string | null = null;
+  let reportFileSize: number | null = null;
+  let reportMimeType: string | null = null;
+  let previewMsgId: number | null = null;
   if (body.uploadId) {
     const stored = finalizeToStoredFile(String(body.uploadId).trim(), actor.id);
-    if (!stored || resourceType(stored.fileName, stored.mimeType, 'pdf') !== 'pdf') {
-      res.status(400).json({ error: 'ለሪፖርት ማያያዣ የተፈቀደው PDF ፋይል ብቻ ነው።' });
+    if (!stored) {
+      res.status(400).json({ error: 'የሪፖርት ማያያዣ ፋይሉን መመዝገብ አልተቻለም።' });
       return;
     }
     pdfName = stored.fileName;
+    reportResourceType = resourceType(stored.fileName, stored.mimeType) || 'pdf';
+    reportFileSize = (stored as any).fileSize ?? null;
+    reportMimeType = stored.mimeType || null;
     storageKey = stored.fileKey;
     uploadId = stored.uploadId;
     googleDriveFileIds = stored.googleDriveFileIds;
@@ -9160,6 +9220,7 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     retentionPolicy = isPermanentReport ? 'UNTIL_UPLOADER_DELETED' : 'TEMP_21_DAYS';
     remoteChannelId = stored.remoteChannelId ?? null;
     remoteMsgId = stored.remoteMsgId ?? null;
+    previewMsgId = (stored as any).previewMsgId ?? null;
     sha256Hash = stored.sha256Hash ?? null;
     backupStatus = stored.backupStatus || computeBackupStatus(stored, getTelegramConfig());
   }
@@ -9173,6 +9234,9 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     content: String(body.content).trim(),
     pdfUrl: null,
     pdfName,
+    resourceType: reportResourceType,
+    fileSize: reportFileSize,
+    mimeType: reportMimeType,
     uploadId,
     storageKey,
     googleDriveFileIds,
@@ -9191,6 +9255,7 @@ app.post('/api/reports', requireAuth, (req: AuthedRequest, res) => {
     retentionPolicy,
     remoteChannelId,
     remoteMsgId,
+    previewMsgId,
     sha256Hash,
     backupStatus,
     expiresAt: storageKey && !isPermanentReport ? Date.now() + FILE_TTL_MS : null,
@@ -9716,13 +9781,25 @@ function serializeAttachmentSummaryServer(msgId: string, att: any) {
   if (!att || !att.fileName) return null;
   return {
     fileName: att.fileName,
-    resourceType: att.resourceType || 'doc',
+    resourceType: att.resourceType || att.fileType || 'doc',
+    fileSize: att.fileSize ?? null,
+    mimeType: att.mimeType || null,
     downloadUrl: `/api/files/download?kind=message&id=${encodeURIComponent(msgId)}`,
     previewUrl: `/api/files/preview?kind=message&id=${encodeURIComponent(msgId)}`,
     backupStatus: att.backupStatus || computeBackupStatus(att, getTelegramConfig()),
     driveBackedUp: Boolean(Array.isArray(att.googleDriveFileIds) && att.googleDriveFileIds.some(Boolean)),
-    telegramBackedUp: Boolean((Array.isArray(att.telegramFileIds) && att.telegramFileIds.some(Boolean)) || (Array.isArray(att.telegramParts) && att.telegramParts.some((p: any) => Boolean(p?.telegramFileId)))),
+    telegramBackedUp: Boolean(att.telegramFileId || (Array.isArray(att.telegramFileIds) && att.telegramFileIds.some(Boolean)) || (Array.isArray(att.telegramParts) && att.telegramParts.some((p: any) => Boolean(p?.telegramFileId)))),
     telecloudBackedUp: Boolean(att.telecloudObjectKey),
+    teledriveBackedUp: Boolean(att.teledriveFileId || att.providerId === 'TELEDRIVE' || att.storageMode === 'teledrive'),
+    teledriveFileId: att.teledriveFileId || null,
+    providerId: att.providerId || null,
+    providerEdition: att.providerEdition || null,
+    storageMode: att.storageMode || null,
+    retentionPolicy: att.retentionPolicy || null,
+    remoteChannelId: att.remoteChannelId || null,
+    remoteMsgId: att.remoteMsgId ?? null,
+    previewMsgId: att.previewMsgId ?? null,
+    sha256Hash: att.sha256Hash || null,
   };
 }
 
@@ -9920,8 +9997,13 @@ app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
       attachment = {
         fileName: stored.fileName,
         resourceType: resourceType(stored.fileName, stored.mimeType) || 'doc',
+        fileSize: (stored as any).fileSize ?? null,
+        mimeType: stored.mimeType || null,
         storageKey: stored.fileKey,
         googleDriveFileIds: stored.googleDriveFileIds,
+        telegramFileId: (stored as any).telegramFileId ?? null,
+        telegramMessageId: stored.telegramMessageId ?? null,
+        telegramBackedUpAt: stored.telegramBackedUpAt ?? null,
         telegramFileIds: stored.telegramFileIds,
         telegramParts: stored.telegramParts,
         telecloudBucket: stored.telecloudBucket,
@@ -9935,6 +10017,7 @@ app.post('/api/messages', requireAuth, (req: AuthedRequest, res) => {
         retentionPolicy: stored.retentionPolicy,
         remoteChannelId: stored.remoteChannelId,
         remoteMsgId: stored.remoteMsgId,
+        previewMsgId: (stored as any).previewMsgId ?? null,
         sha256Hash: stored.sha256Hash,
         backupStatus: stored.backupStatus,
       };

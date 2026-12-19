@@ -4510,12 +4510,24 @@ function formatMessageAttachmentSummary(messageId, attJson) {
   return {
     fileName: att.fileName,
     resourceType: att.resourceType || "doc",
+    fileSize: att.fileSize ?? null,
+    mimeType: att.mimeType || null,
     downloadUrl: `/api/files/download?kind=message&id=${encodeURIComponent(messageId)}`,
     previewUrl: `/api/files/preview?kind=message&id=${encodeURIComponent(messageId)}`,
     backupStatus: att.backupStatus || computeBackupStatus(att),
     driveBackedUp: Boolean((Array.isArray(att.googleDriveFileIds) && att.googleDriveFileIds.some(Boolean)) || (Array.isArray(att.storageChunks) && att.storageChunks.some((c) => Boolean(c?.googleDriveFileId)))),
     telegramBackedUp: Boolean(att.telegramFileId || (Array.isArray(att.telegramParts) && att.telegramParts.some((p) => Boolean(p?.telegramFileId)))),
-    telecloudBackedUp: Boolean(att.telecloudObjectKey)
+    telecloudBackedUp: Boolean(att.telecloudObjectKey),
+    teledriveBackedUp: Boolean(att.teledriveFileId || att.providerId === "TELEDRIVE" || att.storageMode === "teledrive"),
+    teledriveFileId: att.teledriveFileId || null,
+    providerId: att.providerId || null,
+    providerEdition: att.providerEdition || null,
+    storageMode: att.storageMode || null,
+    retentionPolicy: att.retentionPolicy || null,
+    remoteChannelId: att.remoteChannelId || null,
+    remoteMsgId: att.remoteMsgId ?? null,
+    previewMsgId: att.previewMsgId ?? null,
+    sha256Hash: att.sha256Hash || null
   };
 }
 
@@ -5328,6 +5340,12 @@ async function handler(request, env, ctx) {
     const permanent_storage_provider = ["TELEGRAM", "TELECLOUD", "TELEDRIVE", "BOTH_REDUNDANT"].includes(providerRaw) ? providerRaw : "TELEGRAM";
     const rateLimitRaw = body.message_rate_limit_per_min !== undefined ? Number(body.message_rate_limit_per_min) : Number(current.message_rate_limit_per_min || 20);
     const message_rate_limit_per_min = Number.isFinite(rateLimitRaw) ? Math.max(1, Math.min(120, Math.round(rateLimitRaw))) : 20;
+    const effectiveTdEnabled = body.teledrive_enabled !== undefined
+      ? Boolean(body.teledrive_enabled)
+      : (body.permanent_storage_provider !== undefined && permanent_storage_provider === "TELEDRIVE" ? true : current.teledrive_enabled);
+    const effectiveTcEnabled = body.telecloud_enabled !== undefined
+      ? Boolean(body.telecloud_enabled)
+      : (body.permanent_storage_provider !== undefined && (permanent_storage_provider === "TELECLOUD" || permanent_storage_provider === "BOTH_REDUNDANT") ? true : current.telecloud_enabled);
     const next = {
       ...current,
       ...(body.ethiopian_calendar !== undefined ? { ethiopian_calendar: Boolean(body.ethiopian_calendar) } : {}),
@@ -5340,8 +5358,8 @@ async function handler(request, env, ctx) {
       ...(body.restrict_order_to_leadership !== undefined ? { restrict_order_to_leadership: Boolean(body.restrict_order_to_leadership) } : {}),
       message_rate_limit_per_min,
       permanent_storage_provider,
-      ...(body.telecloud_enabled !== undefined ? { telecloud_enabled: Boolean(body.telecloud_enabled) } : {}),
-      ...(body.teledrive_enabled !== undefined ? { teledrive_enabled: Boolean(body.teledrive_enabled) } : {}),
+      ...(effectiveTcEnabled !== undefined ? { telecloud_enabled: Boolean(effectiveTcEnabled) } : {}),
+      ...(effectiveTdEnabled !== undefined ? { teledrive_enabled: Boolean(effectiveTdEnabled) } : {}),
       updatedAt: now(),
       updatedBy: actor.fullName
     };
@@ -5356,7 +5374,7 @@ async function handler(request, env, ctx) {
       if (savedTc && typeof savedTc === "object") {
         const syncedTc = {
           ...savedTc,
-          ...(body.telecloud_enabled !== undefined ? { enabled: Boolean(body.telecloud_enabled) } : {}),
+          ...(effectiveTcEnabled !== undefined ? { enabled: Boolean(effectiveTcEnabled) } : {}),
           ...(body.permanent_storage_provider !== undefined ? { permanentStorageProvider: permanent_storage_provider } : {}),
           updatedAt: now(),
           updatedBy: actor.fullName
@@ -5370,7 +5388,7 @@ async function handler(request, env, ctx) {
       if (savedTd && typeof savedTd === "object") {
         const syncedTd = {
           ...savedTd,
-          ...(body.teledrive_enabled !== undefined ? { enabled: Boolean(body.teledrive_enabled) } : {}),
+          ...(effectiveTdEnabled !== undefined ? { enabled: Boolean(effectiveTdEnabled) } : {}),
           ...(body.permanent_storage_provider !== undefined ? { permanentStorageProvider: permanent_storage_provider } : {}),
           updatedAt: now(),
           updatedBy: actor.fullName
@@ -6447,7 +6465,9 @@ async function handler(request, env, ctx) {
     });
 
     if (method === "GET") {
-      return json({ config: serializeTeleDrive(await getTeleDriveConfig(env)) });
+      const curTd = await getTeleDriveConfig(env);
+      const mtInvalid = curTd.hasMtproto ? (await isMtprotoSessionInvalid(env, curTd.sessionString)).invalid : false;
+      return json({ config: { ...serializeTeleDrive(curTd), mtprotoConnected: Boolean(curTd.hasMtproto && !mtInvalid), mtprotoExpired: Boolean(curTd.hasMtproto && mtInvalid) } });
     }
     if (method === "DELETE") {
       await deleteDbSetting(env, "teledrive_config");
@@ -6660,6 +6680,8 @@ async function handler(request, env, ctx) {
     const serializeCfg = async (cfg, otpCfg = null) => {
       const resolvedOtp = otpCfg || (await getOtpEmailConfig(env));
       const effectiveDrives = await resolveDriveConfigs(env);
+      const tdCfg = await getTeleDriveConfig(env);
+      const mtInvalid = tdCfg.hasMtproto ? (await isMtprotoSessionInvalid(env, tdCfg.sessionString)).invalid : false;
       return {
         configured: Boolean(cfg.botToken && cfg.chatId),
         driveScriptConfigured: effectiveDrives.length > 0,
@@ -6673,6 +6695,13 @@ async function handler(request, env, ctx) {
         telegramBackupEnabled: cfg.telegramBackupEnabled,
         botUsername: cfg.botUsername,
         source: cfg.source,
+        apiId: tdCfg.apiId || "",
+        apiIdConfigured: Boolean(tdCfg.apiId),
+        apiHashConfigured: Boolean(tdCfg.apiHash),
+        apiHashMask: maskSecret(tdCfg.apiHash),
+        phoneNumber: tdCfg.phoneNumber || "",
+        mtprotoConnected: Boolean(tdCfg.hasMtproto && !mtInvalid),
+        mtprotoExpired: Boolean(tdCfg.hasMtproto && mtInvalid),
         resendConfigured: Boolean(resolvedOtp.resendApiKey),
         resendApiKeyMask: maskSecret(resolvedOtp.resendApiKey),
         resendFromEmail: resolvedOtp.resendFromEmail,
@@ -6763,6 +6792,19 @@ async function handler(request, env, ctx) {
         chatTitle = chatData?.result?.title || null;
       }
 
+      const rawApiId = typeof body.apiId === "string" ? body.apiId.trim() : body.apiId != null ? String(body.apiId).trim() : "";
+      const rawApiHash = typeof body.apiHash === "string" ? body.apiHash.trim() : "";
+      const rawPhoneNumber = typeof body.phoneNumber === "string" ? body.phoneNumber.trim() : "";
+      if (rawApiId && !/^\d{4,15}$/.test(rawApiId)) {
+        return err("ትክክለኛ Telegram API ID ያስገቡ (ቁጥር ብቻ)።", 400);
+      }
+      if (rawApiHash && !/^[a-fA-F0-9]{16,64}$/.test(rawApiHash)) {
+        return err("ትክክለኛ Telegram API Hash ያስገቡ (32-character hex)።", 400);
+      }
+      if (rawPhoneNumber && !/^\+?\d{7,20}$/.test(rawPhoneNumber.replace(/[\s()-]/g, ""))) {
+        return err("ትክክለኛ የስልክ ቁጥር ያስገቡ (ለምሳሌ +251911223344)።", 400);
+      }
+
       const nextDriveTg = {
         driveScriptUrl, botToken, chatId, folderId, autoRelayOnDriveUpload, telegramBackupEnabled, botUsername,
         updatedAt: now(), updatedBy: actor.fullName
@@ -6770,12 +6812,37 @@ async function handler(request, env, ctx) {
       const nextOtp = {
         resendApiKey, resendFromEmail, gasOtpUrl, gasHmacSecret, updatedAt: now(), updatedBy: actor.fullName
       };
-      await Promise.all([
+      const writes = [
         setDbSetting(env, "drive_telegram", nextDriveTg, actor.fullName),
         setDbSetting(env, "otp_email", nextOtp, actor.fullName),
         kvPut(env, "meta:telegram_config", JSON.stringify(nextDriveTg)),
         kvPut(env, "meta:otp_email", JSON.stringify(nextOtp))
-      ]);
+      ];
+      if (rawApiId || rawApiHash || rawPhoneNumber || chatId) {
+        const curTd = await getTeleDriveConfig(env);
+        const credsChanged = (rawApiId && rawApiId !== String(curTd.apiId || "")) || (rawApiHash && rawApiHash !== String(curTd.apiHash || ""));
+        const syncedTd = {
+          enabled: curTd.enabled,
+          edition: curTd.edition || "senapati484",
+          endpointUrl: curTd.endpointUrl || "",
+          apiToken: curTd.apiToken || "",
+          botToken: botToken || curTd.botToken || "",
+          channelId: curTd.channelId && curTd.channelId !== "me" ? curTd.channelId : (chatId || curTd.channelId || ""),
+          apiId: rawApiId || curTd.apiId || "",
+          apiHash: rawApiHash || curTd.apiHash || "",
+          phoneNumber: rawPhoneNumber || curTd.phoneNumber || "",
+          sessionString: credsChanged ? "" : (curTd.sessionString || ""),
+          accountName: credsChanged ? null : (curTd.accountName || null),
+          accountUsername: credsChanged ? null : (curTd.accountUsername || null),
+          isPremiumTelegram: credsChanged ? false : Boolean(curTd.isPremiumTelegram),
+          permanentStorageProvider: curTd.permanentStorageProvider || "TELEGRAM",
+          updatedAt: now(),
+          updatedBy: actor.fullName
+        };
+        writes.push(setDbSetting(env, "teledrive_config", syncedTd, actor.fullName));
+        writes.push(kvPut(env, "meta:teledrive_config", JSON.stringify(syncedTd)));
+      }
+      await Promise.all(writes);
 
       // Sync D1 inside meta:drive_accounts as well
       const rawDrives = parsePayload(await rawKvGet(env, "meta:drive_accounts"));
@@ -7926,10 +7993,10 @@ async function handler(request, env, ctx) {
     const settings = await getSystemSettings(env);
     const driveEnabled = configs.length > 0;
     const telegramEnabled = Boolean(tgCfg.botToken && tgCfg.chatId && tgCfg.telegramBackupEnabled !== false);
+    const permanentStorageProvider = settings.permanent_storage_provider || tdCfg.permanentStorageProvider || tcCfg.permanentStorageProvider || "TELEGRAM";
     const telecloudEnabled = Boolean(tcCfg.enabled && tcCfg.configured);
-    const teledriveEnabled = Boolean(tdCfg.enabled && tdCfg.configured);
+    const teledriveEnabled = Boolean((tdCfg.enabled || permanentStorageProvider === "TELEDRIVE") && tdCfg.configured);
     const mtInvalid = tdCfg.hasMtproto ? (await isMtprotoSessionInvalid(env, tdCfg.sessionString)).invalid : false;
-    const permanentStorageProvider = settings.permanent_storage_provider || tcCfg.permanentStorageProvider || "TELEGRAM";
     return json({
       enabled: driveEnabled || telecloudEnabled || teledriveEnabled,
       directUpload: driveEnabled,
@@ -8587,8 +8654,8 @@ async function handler(request, env, ctx) {
     if (!body.title || !body.content) return err("እባክዎ የሪፖርቱን ርዕስና የፅሁፍ ዝርዝር ያስገቡ።");
     let pdfName = null, reportUpload = null;
     if (body.uploadId || body.googleDriveFileId) {
-      reportUpload = await createStoredFile(env, { ...body, resourceType: "pdf" }, actor);
-      if (!reportUpload || reportUpload.resourceType !== "pdf") return err("ለሪፖርት ማያያዣ የተፈቀደው PDF ፋይል ብቻ ነው።");
+      reportUpload = await createStoredFile(env, { ...body }, actor);
+      if (!reportUpload) return err("የሪፖርት ማያያዣ ፋይሉን መመዝገብ አልተቻለም።");
       pdfName = reportUpload.fileName;
     }
     const id = await nextId(env, "reports");
@@ -8607,7 +8674,9 @@ async function handler(request, env, ctx) {
     );
     const r = {
       id, department: actor.department, submittedBy: actor.id, title: String(body.title).trim(), content: String(body.content).trim(),
-      pdfUrl: null, pdfName, storageChunks: reportUpload?.storageChunks || null, driveId: reportUpload?.driveId || "D1",
+      pdfUrl: null, pdfName, resourceType: reportUpload?.resourceType || (pdfName ? "pdf" : null),
+      fileSize: reportUpload?.fileSize ?? null, mimeType: reportUpload?.mimeType || null,
+      storageChunks: reportUpload?.storageChunks || null, driveId: reportUpload?.driveId || "D1",
       providerId: reportUpload?.providerId || "DRIVE",
       providerEdition: reportUpload?.providerEdition || null,
       retentionPolicy: isPermanentRep ? "UNTIL_UPLOADER_DELETED" : "TEMP_21_DAYS",
@@ -8624,6 +8693,7 @@ async function handler(request, env, ctx) {
       teledriveFileId: reportUpload?.teledriveFileId ?? null,
       remoteChannelId: reportUpload?.remoteChannelId ?? null,
       remoteMsgId: reportUpload?.remoteMsgId ?? null,
+      previewMsgId: reportUpload?.previewMsgId ?? null,
       sha256Hash: reportUpload?.sha256Hash ?? null,
       backupStatus: reportUpload ? (reportUpload.backupStatus || computeBackupStatus({ ...reportUpload, telegramFileId: primaryTgRep })) : "pending",
       uploadId: reportUpload?.uploadId || null, storageMode: reportUpload?.storageMode || "gdrive_perm", status: "pending", createdAt: now(), expiresAt: isPermanentRep ? null : Date.now() + FILE_TTL_MS
@@ -9124,6 +9194,8 @@ async function handler(request, env, ctx) {
         attachmentJson = {
           fileName: storedAtt.fileName,
           resourceType: storedAtt.resourceType,
+          fileSize: storedAtt.fileSize ?? null,
+          mimeType: storedAtt.mimeType || null,
           uploadId: storedAtt.uploadId,
           driveId: storedAtt.driveId,
           storageChunks: storedAtt.storageChunks,
@@ -9137,6 +9209,15 @@ async function handler(request, env, ctx) {
           telecloudObjectKey: storedAtt.telecloudObjectKey,
           telecloudEtag: storedAtt.telecloudEtag,
           telecloudSizeBytes: storedAtt.telecloudSizeBytes,
+          teledriveFileId: storedAtt.teledriveFileId || null,
+          providerId: storedAtt.providerId || null,
+          providerEdition: storedAtt.providerEdition || null,
+          storageMode: storedAtt.storageMode || null,
+          retentionPolicy: storedAtt.retentionPolicy || null,
+          remoteChannelId: storedAtt.remoteChannelId || null,
+          remoteMsgId: storedAtt.remoteMsgId ?? null,
+          previewMsgId: storedAtt.previewMsgId ?? null,
+          sha256Hash: storedAtt.sha256Hash || null,
           backupStatus: storedAtt.backupStatus
         };
       }
@@ -9146,6 +9227,8 @@ async function handler(request, env, ctx) {
         attachmentJson = {
           fileName: mat.fileName,
           resourceType: mat.fileType || mat.resourceType || "doc",
+          fileSize: mat.fileSize ?? null,
+          mimeType: mat.mimeType || null,
           uploadId: mat.uploadId || null,
           driveId: mat.driveId || "D1",
           storageChunks: mat.storageChunks || [],
@@ -9159,6 +9242,15 @@ async function handler(request, env, ctx) {
           telecloudObjectKey: mat.telecloudObjectKey || null,
           telecloudEtag: mat.telecloudEtag || null,
           telecloudSizeBytes: mat.telecloudSizeBytes ?? null,
+          teledriveFileId: mat.teledriveFileId || null,
+          providerId: mat.providerId || null,
+          providerEdition: mat.providerEdition || null,
+          storageMode: mat.storageMode || null,
+          retentionPolicy: mat.retentionPolicy || null,
+          remoteChannelId: mat.remoteChannelId || null,
+          remoteMsgId: mat.remoteMsgId ?? null,
+          previewMsgId: mat.previewMsgId ?? null,
+          sha256Hash: mat.sha256Hash || null,
           backupStatus: mat.backupStatus || computeBackupStatus(mat)
         };
       }
@@ -9256,7 +9348,7 @@ async function handler(request, env, ctx) {
         title,
         body: msgBody,
         attachmentMaterialId,
-        attachment: attachmentJson ? { fileName: attachmentJson.fileName, resourceType: attachmentJson.resourceType, downloadUrl: `/api/files/download?kind=message&id=${encodeURIComponent(messageId)}`, previewUrl: `/api/files/preview?kind=message&id=${encodeURIComponent(messageId)}`, backupStatus: attachmentJson.backupStatus, telecloudBackedUp: Boolean(attachmentJson.telecloudObjectKey), telegramBackedUp: Boolean(attachmentJson.telegramFileId), driveBackedUp: Boolean((attachmentJson.googleDriveFileIds || []).some(Boolean)) } : null,
+        attachment: formatMessageAttachmentSummary(messageId, attachmentJson),
         recipientCount: resolvedRecipients.length,
         createdAt
       }

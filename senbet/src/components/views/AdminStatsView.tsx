@@ -569,11 +569,14 @@ export function AdminStatsView({
         ...(provider === 'TELEDRIVE' ? { teledrive_enabled: true } : {}),
       });
       setLocalSettings(nextSettings);
+      if (provider === 'TELEDRIVE') setTdEnabled(true);
+      if (provider === 'TELECLOUD' || provider === 'BOTH_REDUNDANT') setTcEnabled(true);
       onSettingsUpdated?.(nextSettings);
       invalidateUploadConfigCache();
+      await refreshBackupStatus();
       setStatusMsg(
         provider === 'TELEDRIVE'
-          ? 'የፋይል ማከማቻ ወደ TeleDrive (ቋሚ ማከማቻ — የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል) ተቀይሯል፤ Google Driveም እንደ አማራጭ አብሮ ይኖራል።'
+          ? 'የፋይል ማከማቻ ወደ TeleDrive (ቋሚ ማከማቻ — እስከ 2 GB ያለ መከፋፈል) ተቀይሯል።'
           : provider === 'TELECLOUD'
           ? 'ቋሚ የፋይል ማከማቻ ወደ Ethio telecom TeleCloud (ሙሉ ፋይል እስከ 2 GiB ያለ መከፋፈል) ተቀይሯል።'
           : provider === 'BOTH_REDUNDANT'
@@ -665,8 +668,15 @@ export function AdminStatsView({
         setTdApiToken(res.generatedApiToken);
         setTdShowApiToken(true);
       }
-      if (res.channelId) setTdChannelId(res.channelId);
+      if (res.channelId) {
+        setTdChannelId(res.channelId);
+        if (!tgChatIdInput.trim() && /^(-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/.test(res.channelId.trim())) {
+          setTgChatIdInput(res.channelId.trim());
+        }
+      }
       setTdEnabled(true);
+      setTgAutoRelay(true);
+      invalidateUploadConfigCache();
       if (res.settings) {
         setLocalSettings(res.settings);
         onSettingsUpdated?.(res.settings);
@@ -676,7 +686,7 @@ export function AdminStatsView({
         ok: true,
         message: `Telegram (${res.account?.name || res.account?.phone || ''}) ተገናኝቷል! TeleDrive API URL እና Bearer Token በራስ-ሰር ተሞልተዋል (ገደብ: 2 GB / ፋይል)።`,
       });
-      setStatusMsg('TeleDrive MTProto ተገናኝቷል፤ API URL እና Bearer Token በራስ-ሰር ተዘጋጅተዋል።');
+      setStatusMsg('TeleDrive MTProto 2 GB ተገናኝቷል፤ ሁሉም የፋይል መጫኛዎች እስከ 2 GB ያለ መከፋፈል ወደ TeleDrive ይላካሉ።');
     } catch (err: any) {
       setTdTestResult({
         ok: false,
@@ -1428,21 +1438,27 @@ export function AdminStatsView({
           resendFromEmail: resendFromEmailInput.trim(),
           gasOtpUrl: gasOtpUrlInput.trim(),
           gasHmacSecret: gasHmacSecretInput.trim() || undefined,
+          apiId: tdApiId.trim() || undefined,
+          apiHash: tdApiHash.trim() || undefined,
+          phoneNumber: tdPhoneNumber.trim() || undefined,
         }),
       });
       applyBridgeConfigToInputs(res.config);
       invalidateUploadConfigCache();
       setTgBotTokenInput('');
+      setTdApiHash('');
       setResendApiKeyInput('');
       setGasHmacSecretInput('');
-      const [diagRes, queueRes, infraRes] = await Promise.all([
+      const [diagRes, queueRes, infraRes, tdRes] = await Promise.all([
         apiFetch<DiagnosticsReport>('/api/admin/diagnostics?probe=1', { method: 'POST' }).catch(() => null),
         apiFetch<BackupQueueResponse>('/api/admin/backup-queue').catch(() => null),
         apiFetch<InfrastructureSnapshot>('/api/admin/infrastructure').catch(() => null),
+        fetchTeleDriveConfig().catch(() => null),
       ]);
       if (diagRes) setDiagnostics(diagRes);
       if (queueRes) setBackupQueue(queueRes);
       if (infraRes) applyInfrastructureSnapshot(infraRes);
+      if (tdRes) applyTeleDriveConfigToInputs(tdRes);
       const tgLabel = res.config.configured
         ? `${res.botUsername ? `@${res.botUsername}` : 'Telegram Bot'} (${res.config.chatId})`
         : 'Google Drive';
@@ -2267,6 +2283,139 @@ export function AdminStatsView({
                     className="glass-input w-full px-3.5 py-2.5 text-xs font-mono"
                   />
                 </div>
+              </div>
+
+              <div className="border-t border-white/10 pt-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-100">
+                    <ShieldCheck className="h-4 w-4 text-emerald-300" />
+                    <span>Telegram MTProto 2 GB (ያለ መከፋፈል · አንድ ሙሉ ፋይል እስከ 2 GB)</span>
+                  </div>
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
+                      tdConfig?.mtprotoConnected
+                        ? 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+                        : tdConfig?.mtprotoExpired
+                        ? 'border-rose-400/40 bg-rose-500/20 text-rose-200'
+                        : 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                    }`}
+                  >
+                    {tdConfig?.mtprotoConnected
+                      ? 'MTProto 2 GB Active'
+                      : tdConfig?.mtprotoExpired
+                      ? 'Session Expired — እንደገና ይግቡ'
+                      : 'OTP ያረጋግጡ'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/85">Telegram API ID (my.telegram.org)</label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={tdApiId}
+                      onChange={(e) => setTdApiId(e.target.value)}
+                      placeholder="ለምሳሌ 12345678"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-white/85">Telegram API Hash</label>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={tdApiHash}
+                      onChange={(e) => setTdApiHash(e.target.value)}
+                      placeholder={
+                        tdConfig?.apiHashConfigured
+                          ? `ተቀምጧል (${tdConfig.apiHashMask}) — ለመቀየር ያስገቡ`
+                          : '32-character api_hash'
+                      }
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="inline-flex items-center gap-1 text-[11px] font-semibold text-white/85">
+                      <Phone className="h-3 w-3 text-sky-300" />
+                      <span>Telegram ስልክ ቁጥር</span>
+                    </label>
+                    <input
+                      type="tel"
+                      value={tdPhoneNumber}
+                      onChange={(e) => setTdPhoneNumber(e.target.value)}
+                      placeholder="+251911223344"
+                      className="glass-input w-full px-3 py-2 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={sendingTdCode || verifyingTdCode}
+                    onClick={handleSendTeleDriveOtp}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/20 px-3.5 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    <span>{sendingTdCode ? 'ኮድ በመላክ ላይ...' : '1. የማረጋገጫ ኮድ (OTP) ላክ'}</span>
+                  </button>
+                  <span className="text-[11px] text-white/60">
+                    OTP ሲረጋገጥ Channel ID፣ TeleDrive API URL እና Bearer Token በራስ-ሰር ይሞላሉ።
+                  </span>
+                </div>
+
+                {tdAuthSessionId && (
+                  <div className="grid grid-cols-1 gap-3 rounded-lg border border-amber-400/30 bg-amber-950/30 p-3 md:grid-cols-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-amber-100">የTelegram OTP ኮድ</label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={tdPhoneCode}
+                        onChange={(e) => setTdPhoneCode(e.target.value)}
+                        placeholder="ለምሳሌ 12345"
+                        className="glass-input w-full px-3 py-2 text-xs font-mono"
+                      />
+                    </div>
+                    {tdNeedsPassword && (
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-semibold text-amber-100">Telegram 2FA Cloud Password</label>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={td2faPassword}
+                          onChange={(e) => setTd2faPassword(e.target.value)}
+                          placeholder="የTelegram 2FA የይለፍ ቃል"
+                          className="glass-input w-full px-3 py-2 text-xs"
+                        />
+                      </div>
+                    )}
+                    <div className="flex items-end">
+                      <button
+                        type="button"
+                        disabled={verifyingTdCode}
+                        onClick={handleVerifyTeleDriveOtp}
+                        className="glass-btn-primary w-full justify-center"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>{verifyingTdCode ? 'በማረጋገጥ ላይ...' : '2. አረጋግጥ & 2 GB አንቃ'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {tdTestResult && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      tdTestResult.ok
+                        ? 'border-emerald-400/35 bg-emerald-950/55 text-emerald-100'
+                        : 'border-rose-400/35 bg-rose-950/55 text-rose-100'
+                    }`}
+                  >
+                    {tdTestResult.message}
+                  </div>
+                )}
               </div>
             </div>
 

@@ -106,7 +106,9 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
 
   const isTeleDriveActive = Boolean(
     uploadCfg?.teledriveEnabled &&
-      (uploadCfg.permanentStorageProvider === 'TELEDRIVE' || (!uploadCfg.driveEnabled && !uploadCfg.telecloudEnabled))
+      (uploadCfg.permanentStorageProvider === 'TELEDRIVE' ||
+        (uploadCfg.permanentStorageProvider === 'TELEGRAM' && uploadCfg.teledriveMtprotoConnected) ||
+        (!uploadCfg.driveEnabled && !uploadCfg.telecloudEnabled))
   );
   const isTeleCloudActive = Boolean(
     !isTeleDriveActive &&
@@ -284,7 +286,8 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       const reportUpload = repPdf
         ? await uploadOriginalAndTelegramSegments(repPdf, setRepUploadProgress, {
             deptId: currentUser.department || undefined,
-            storageMode: 'both',
+            storageMode: isTeleDriveActive ? 'teledrive' : 'both',
+            allowLargeTeledrive: isTeleDriveActive,
           })
         : null;
       const splitWarning = reportUpload?.splitWarning;
@@ -473,10 +476,11 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-white/80">የPDF ፋይል ማያያዣ (አማራጭ)</label>
+                  <label className="block text-xs font-semibold text-white/80">
+                    {isTeleDriveActive ? 'የፋይል ማያያዣ — ሁሉም ዓይነቶች እስከ 2 GB (አማራጭ)' : 'የPDF ወይም ፋይል ማያያዣ (አማራጭ)'}
+                  </label>
                   <input
                     type="file"
-                    accept=".pdf,application/pdf"
                     onChange={(e) => {
                       const selected = e.target.files?.[0] || null;
                       setRepPdf(selected);
@@ -508,7 +512,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
               {submittingRep && repUploadProgress !== null && (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs text-white/85">
-                    <span>የPDF ፋይሉን በመጫን ላይ...</span>
+                    <span>ፋይሉን በመጫን ላይ...</span>
                     <span className="font-mono font-semibold tabular-nums">{repUploadProgress}%</span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
@@ -557,21 +561,36 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                         <>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              const ext = (rep.pdfName || '').split('.').pop()?.toLowerCase() || '';
+                              const inferredType: ResourceType =
+                                rep.resourceType ||
+                                (ext === 'pdf'
+                                  ? 'pdf'
+                                  : ['mp4', 'webm', 'mov', 'mkv', 'avi'].includes(ext)
+                                  ? 'video'
+                                  : ['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac'].includes(ext)
+                                  ? 'audio'
+                                  : 'doc');
                               setPreviewItem({
                                 title: rep.title,
                                 description: rep.content,
-                                fileType: 'pdf',
+                                fileType: inferredType,
                                 fileUrl: rep.pdfUrl!,
                                 fileName: rep.pdfName!,
+                                fileSize: rep.fileSize ?? null,
                                 entityKind: 'report',
                                 entityId: rep.id,
-                              })
-                            }
+                                sha256Hash: rep.sha256Hash ?? null,
+                                remoteChannelId: rep.remoteChannelId ?? null,
+                                remoteMsgId: rep.remoteMsgId ?? null,
+                                previewMsgId: rep.previewMsgId ?? null,
+                              });
+                            }}
                             className="glass-btn-secondary px-3 py-1.5"
                           >
                             <Eye className="h-3.5 w-3.5" />
-                            <span>PDF ክፈት</span>
+                            <span>{rep.pdfName.toLowerCase().endsWith('.pdf') ? 'PDF ክፈት' : 'ፋይል ክፈት'}</span>
                           </button>
                           <a
                             href={getEntityDownloadUrl('report', rep.id, rep.pdfUrl, rep.pdfName)}

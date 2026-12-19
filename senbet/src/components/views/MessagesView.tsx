@@ -487,6 +487,7 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
     const allowLargeTeledrive = Boolean(
       uploadConfig?.teledriveEnabled &&
         (uploadConfig.permanentStorageProvider === 'TELEDRIVE' ||
+          (uploadConfig.permanentStorageProvider === 'TELEGRAM' && uploadConfig.teledriveMtprotoConnected) ||
           (!uploadConfig.driveEnabled && !uploadConfig.telecloudEnabled))
     );
     const allowLargeTelecloud = Boolean(
@@ -532,13 +533,19 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
       } = {};
 
       if (attachmentFile) {
+        const allowLargeTeledrive = Boolean(
+          uploadConfig?.teledriveEnabled &&
+            (uploadConfig.permanentStorageProvider === 'TELEDRIVE' ||
+              (uploadConfig.permanentStorageProvider === 'TELEGRAM' && uploadConfig.teledriveMtprotoConnected) ||
+              (!uploadConfig.driveEnabled && !uploadConfig.telecloudEnabled))
+        );
         const uploaded = await uploadOriginalAndTelegramSegments(
           attachmentFile,
           (pct, _loaded, _total, status) => {
             setUploadPercent(pct);
             if (status) setUploadStatusText(status);
           },
-          { forMessage: true, storageMode: 'both' }
+          { forMessage: true, storageMode: allowLargeTeledrive ? 'teledrive' : 'both', allowLargeTeledrive }
         );
         attachmentPayload = {
           uploadId: uploaded.uploadId,

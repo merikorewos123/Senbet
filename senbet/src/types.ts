@@ -306,6 +306,7 @@ export interface DepartmentReport extends FileBackupMetadata {
   content: string;
   pdfUrl: string | null;
   pdfName: string | null;
+  resourceType?: ResourceType | null;
   status: 'pending' | 'reviewed';
   createdAt: string;
 }
@@ -628,6 +629,7 @@ export interface TeleDriveConfig {
   apiHashMask?: string;
   phoneNumber?: string;
   mtprotoConnected?: boolean;
+  mtprotoExpired?: boolean;
   accountName?: string | null;
   accountUsername?: string | null;
   isPremiumTelegram?: boolean;
