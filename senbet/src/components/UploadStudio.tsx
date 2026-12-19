@@ -499,7 +499,7 @@ export function UploadStudio({
                   statusText:
                     info.status === 'throttled'
                       ? info.statusText
-                      : `${info.percent}% (${info.completedParts}/${info.totalParts})`,
+                      : `Single file · ${info.percent}%`,
                   percent: info.percent,
                   uploadedBytes: info.loadedBytes,
                   completedParts: info.completedParts,
@@ -567,7 +567,7 @@ export function UploadStudio({
             deptId: mode === 'materials' ? targetDept : undefined,
             grade: mode === 'resources' && targetGrade ? Number(targetGrade) : undefined,
             allowLargeTeledrive: true,
-            storageMode: 'both',
+            storageMode: uploadCfg?.teledriveEnabled ? 'teledrive' : 'both',
             signal: controller.signal,
           }
         );
@@ -615,7 +615,7 @@ export function UploadStudio({
         abortControllersRef.current.delete(item.id);
       }
     },
-    [mode, targetDept, targetGrade, updateQueueItem]
+    [mode, targetDept, targetGrade, updateQueueItem, uploadCfg?.teledriveEnabled]
   );
 
   // Batch Submit Pipeline
@@ -984,7 +984,7 @@ export function UploadStudio({
                         <span>•</span>
                         <span>{item.category.toUpperCase()}</span>
                         <span>•</span>
-                        <span>{item.totalParts} parts</span>
+                        <span>1 ሙሉ ፋይል</span>
                         <span
                           className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
                             item.status === 'over_limit' || item.status === 'blocked' || item.status === 'error'
@@ -1232,7 +1232,7 @@ export function UploadStudio({
             isOpen={true}
             onClose={() => setPreviewQueueIdx(null)}
             title={previewItem.name}
-            description={batchDescription || `${formatBytes(previewItem.size)} · ${previewItem.totalParts} MTProto parts`}
+            description={batchDescription || `${formatBytes(previewItem.size)} · 1 ሙሉ ፋይል (ያለ መከፋፈል)`}
             fileType={classifyUploadKind(previewItem.file)}
             fileUrl=""
             fileName={previewItem.name}

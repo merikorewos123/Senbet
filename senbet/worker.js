@@ -3758,14 +3758,20 @@ async function savePortalOrTelegramChunk(env, actor, {
 }) {
   const stageKey = "upload:" + uploadId;
   const tgCfg = await getTelegramConfig(env).catch(() => ({ botToken: "", chatId: "" }));
-  const useTelegram = Boolean(tgCfg.botToken && tgCfg.chatId && body?.storageMode !== "gdrive_temp" && !body?.skipTelegram);
+  const useTelegram = Boolean(
+    tgCfg.botToken &&
+      tgCfg.chatId &&
+      body?.storageMode !== "gdrive_temp" &&
+      !body?.skipTelegram &&
+      totalChunks === 1 &&
+      bytes.byteLength <= TELEGRAM_MAX_FILE_BYTES
+  );
   let tgFileId = null;
   let tgMsgId = null;
   let tgBackedAt = null;
   if (useTelegram) {
     try {
-      const partName = totalChunks === 1 ? originalName : `${originalName}.part${chunkIndex + 1}`;
-      const storedTg = await telegramStoreChunkWithMeta(env, { blob: new Blob([bytes], { type: mimeType }), fileName: partName, mimeType });
+      const storedTg = await telegramStoreChunkWithMeta(env, { blob: new Blob([bytes], { type: mimeType }), fileName: originalName, mimeType });
       tgFileId = storedTg.fileId;
       tgMsgId = storedTg.messageId ?? null;
       tgBackedAt = storedTg.backedUpAt ?? now();
@@ -7648,10 +7654,17 @@ async function handler(request, env, ctx) {
     }
     const totalChunksExpected = Number(stage.totalChunks || 1);
     const doneSet = new Set(Array.isArray(stage.uploadedChunkIndices) ? stage.uploadedChunkIndices : []);
-    const markerKeys = await kvListKeysByPrefix(env, `${stageKey}:tdchunk:`).catch(() => []);
-    for (const mk of markerKeys) {
-      const idx = Number(mk.slice(mk.lastIndexOf(":") + 1));
-      if (Number.isInteger(idx) && idx >= 0 && idx < totalChunksExpected) doneSet.add(idx);
+    const collectMarkers = async () => {
+      const markerKeys = await kvListKeysByPrefix(env, `${stageKey}:tdchunk:`).catch(() => []);
+      for (const mk of markerKeys) {
+        const idx = Number(mk.slice(mk.lastIndexOf(":") + 1));
+        if (Number.isInteger(idx) && idx >= 0 && idx < totalChunksExpected) doneSet.add(idx);
+      }
+    };
+    await collectMarkers();
+    if (doneSet.size < totalChunksExpected) {
+      await new Promise((r) => setTimeout(r, 1500));
+      await collectMarkers();
     }
     if (doneSet.size < totalChunksExpected) {
       return err(`ሁሉም የፋይሉ ክፍሎች አልተጫኑም (${doneSet.size}/${totalChunksExpected})።`, 400);

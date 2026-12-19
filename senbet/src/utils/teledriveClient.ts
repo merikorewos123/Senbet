@@ -1183,7 +1183,7 @@ export async function uploadFileDirectBrowserMtproto(params: {
     });
   };
 
-  emit('uploading', `Streaming (${completedParts}/${totalParts} parts)`);
+  emit('uploading', `Uploading single file (${Math.round((completedParts / totalParts) * 100)}%)`);
 
   const runPartWorker = async () => {
     while (cursor < pendingParts.length) {
@@ -1232,7 +1232,7 @@ export async function uploadFileDirectBrowserMtproto(params: {
               updatedAt: Date.now(),
             });
           }
-          emit('uploading', `Part ${completedParts}/${totalParts}`);
+          emit('uploading', `Single file · ${Math.min(97, Math.round((completedParts / totalParts) * 97))}%`);
           break;
         } catch (err) {
           if (isBrowserMtprotoAuthError(err)) {

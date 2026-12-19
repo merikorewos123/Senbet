@@ -850,7 +850,7 @@ export async function uploadFileToTeleDrive(
           pct,
           maxBytesReported,
           file.size,
-          customStatus || `ፋይሉን በTeleDrive በመጫን ላይ (${completedCount}/${totalChunks})...`
+          customStatus || `ወደ Telegram እንደ አንድ ሙሉ ፋይል በመጫን ላይ (${pct}%)...`
         );
       };
 
@@ -906,7 +906,7 @@ export async function uploadFileToTeleDrive(
                 chunkIndex,
                 0,
                 slice.size,
-                `አገልጋዩ ተጨናንቋል — ክፍል ${chunkIndex + 1}/${totalChunks} ዳግም በመሞከር ላይ (${attempt + 1}/${maxRetries - 1})...`
+                `አገልጋዩ ተጨናንቋል — ሙሉ ፋይሉን ዳግም በመሞከር ላይ (${attempt + 1}/${maxRetries - 1})...`
               );
               await new Promise((resolve) => setTimeout(resolve, backoffMs));
             }
@@ -959,13 +959,12 @@ export async function uploadFileToTeleDrive(
     }
   }
 
-  if (file.size > SINGLE_UPLOAD_LIMIT) {
-    return uploadFileToStorage(file, onProgress, {
-      ...options,
-      allowLargeTeledrive: true,
-      storageMode: 'both',
-      forcePortalFallback: true,
-    });
+  if (file.size > TELEGRAM_POLICY_MAX_BYTES) {
+    throw new Error(
+      cfg?.teledriveMtprotoExpired
+        ? 'የTelegram MTProto ክፍለ-ጊዜ ጊዜው አልፏል። ከ20 MB በላይ እስከ 2 GB ያለ መከፋፈል እንደ አንድ ሙሉ ፋይል ወደ Telegram ለመላክ በAdmin Settings → 1. Telegram Permanent Vault ውስጥ በOTP እንደገና ይግቡ።'
+        : 'ከ20 MB በላይ እስከ 2 GB ያለ መከፋፈል እንደ አንድ ሙሉ ፋይል ወደ Telegram ለመላክ በAdmin Settings → 1. Telegram Permanent Vault ውስጥ API ID፣ API Hash፣ ስልክ ቁጥር እና OTP ያረጋግጡ።'
+    );
   }
 
   return uploadSingleChannelTeleDrive();
@@ -1578,7 +1577,7 @@ export async function uploadOriginalAndTelegramSegments(
         (!cfg.driveEnabled && !cfg.telecloudEnabled))
   );
 
-  // Path T: TeleDrive (Permanent storage until the uploader deletes it)
+  // Path T: TeleDrive (Permanent single-file storage up to 2 GB until the uploader deletes it)
   if (useTeleDrive) {
     try {
       const stored = await uploadFileToTeleDrive(file, onProgress, {
@@ -1588,17 +1587,17 @@ export async function uploadOriginalAndTelegramSegments(
       });
       return { ...stored, telegramPartCount: 0 };
     } catch (tdErr) {
-      if (!shouldAutoFallbackToPortal(tdErr)) {
-        throw tdErr;
+      if (file.size <= TELEGRAM_POLICY_MAX_BYTES && shouldAutoFallbackToPortal(tdErr)) {
+        onProgress?.(0, 0, file.size, 'TeleDrive ስላልተሳካ እንደ አንድ ሙሉ ፋይል በTelegram/Portal በማስቀመጥ ላይ...');
+        const stored = await uploadFileToStorage(file, onProgress, {
+          ...options,
+          allowLargeTeledrive: true,
+          storageMode: 'both',
+          forcePortalFallback: true,
+        });
+        return { ...stored, telegramPartCount: 0 };
       }
-      onProgress?.(0, 0, file.size, 'TeleDrive ስላልተሳካ ወደ ተለዋጭ የፖርታል/Telegram ማከማቻ በመቀየር ላይ...');
-      const stored = await uploadFileToStorage(file, onProgress, {
-        ...options,
-        allowLargeTeledrive: true,
-        storageMode: 'both',
-        forcePortalFallback: true,
-      });
-      return { ...stored, telegramPartCount: 0 };
+      throw tdErr;
     }
   }
 
@@ -1724,114 +1723,42 @@ export async function uploadOriginalAndTelegramSegments(
     }
   }
 
-  // Path B: Default Google Drive / Portal Storage + Optional Telegram Vault
-  if (!cfg.driveEnabled || file.size <= TELEGRAM_POLICY_MAX_BYTES) {
+  // Path B: Default Google Drive / Portal Storage + Optional Single-File Telegram Vault (never cut >20 MB into parts)
+  if (!cfg.driveEnabled) {
+    if (file.size > TELEGRAM_POLICY_MAX_BYTES) {
+      throw new Error(
+        cfg.teledriveMtprotoExpired
+          ? 'የTelegram MTProto ክፍለ-ጊዜ ጊዜው አልፏል። ከ20 MB በላይ እስከ 2 GB ያለ መከፋፈል እንደ አንድ ሙሉ ፋይል ወደ Telegram ለመላክ በAdmin Settings → 1. Telegram Permanent Vault ውስጥ በOTP እንደገና ይግቡ።'
+          : 'ከ20 MB በላይ እስከ 2 GB ያለ መከፋፈል እንደ አንድ ሙሉ ፋይል ወደ Telegram ለመላክ በAdmin Settings → 1. Telegram Permanent Vault ውስጥ API ID፣ API Hash፣ ስልክ ቁጥር እና OTP ያረጋግጡ።'
+      );
+    }
     const stored = await uploadFileToStorage(file, onProgress, {
       ...options,
-      storageMode: cfg.driveEnabled ? 'gdrive_perm' : 'both',
+      storageMode: 'both',
     });
     return { ...stored, telegramPartCount: 0 };
   }
 
-  const extension = file.name.toLowerCase().split('.').pop() || '';
-  const splitSupported = extension === 'pdf' || isMediaFile(file);
-  if (!splitSupported || !cfg.telegramEnabled) {
+  if (file.size <= TELEGRAM_POLICY_MAX_BYTES) {
     const stored = await uploadFileToStorage(file, onProgress, {
       ...options,
       storageMode: 'gdrive_perm',
-      skipTelegram: true,
-      telegramSegmented: true,
     });
-    return {
-      ...stored,
-      telegramPartCount: 0,
-    };
+    return { ...stored, telegramPartCount: 0 };
   }
 
-  let prepared: Awaited<ReturnType<typeof prepareUploadParts>>;
-  try {
-    prepared = await prepareUploadParts(file, (status, percent) => {
-      onProgress?.(
-        Math.min(25, Math.round(percent * 0.25)),
-        Math.round(file.size * percent / 100),
-        file.size,
-        status
-      );
-    });
-  } catch (error) {
-    const stored = await uploadFileToStorage(file, onProgress, {
-      ...options,
-      storageMode: 'gdrive_perm',
-      skipTelegram: true,
-      telegramSegmented: true,
-    });
-    return {
-      ...stored,
-      telegramPartCount: 0,
-      splitWarning: `Original saved in Google Drive, but safe splitting was not possible: ${String((error as Error)?.message || error)}`,
-    };
-  }
-
-  if (prepared.parts.length < 1 || prepared.parts.length > 64) {
-    const stored = await uploadFileToStorage(file, onProgress, {
-      ...options,
-      storageMode: 'gdrive_perm',
-      skipTelegram: true,
-      telegramSegmented: true,
-    });
-    return {
-      ...stored,
-      telegramPartCount: 0,
-      splitWarning: 'Original saved in Google Drive. No valid set of Telegram-sized segments could be produced.',
-    };
-  }
-
-  // Register the original in Drive first; Telegram is strictly secondary.
   const stored = await uploadFileToStorage(file, onProgress, {
     ...options,
     storageMode: 'gdrive_perm',
     skipTelegram: true,
-    telegramSegmented: true,
+    telegramSegmented: false,
   });
-
-  let uploadedParts = 0;
-  for (let index = 0; index < prepared.parts.length; index += 1) {
-    const part = prepared.parts[index];
-    if (part.file.size <= 0 || part.file.size > MAX_PART_BYTES) {
-      return {
-        ...stored,
-        telegramPartCount: uploadedParts,
-        splitWarning: 'Original saved in Google Drive. A generated segment exceeded the safe Telegram size, so Telegram splitting stopped.',
-      };
-    }
-
-    const form = new FormData();
-    form.append('uploadId', stored.uploadId);
-    form.append('partIndex', String(index));
-    form.append('totalParts', String(prepared.parts.length));
-    form.append('partFilename', part.partFilename);
-    form.append('partLabel', part.partLabel || part.partFilename);
-    form.append('mimeType', part.file.type || 'application/octet-stream');
-    if (options?.forMessage) form.append('forMessage', '1');
-    form.append('file', part.file, part.partFilename);
-
-    try {
-      await uploadFormDataWithProgress('/api/files/upload-telegram-part', form, () => {
-        const pct = 25 + Math.round(((index + 1) / prepared.parts.length) * 75);
-        onProgress?.(pct, Math.round(file.size * pct / 100), file.size, `Telegram ክፍል ${index + 1}/${prepared.parts.length} በመላክ ላይ...`);
-      });
-      uploadedParts += 1;
-    } catch (error) {
-      return {
-        ...stored,
-        telegramPartCount: uploadedParts,
-        splitWarning: `Original saved in Google Drive. Telegram stopped after ${uploadedParts} of ${prepared.parts.length} parts: ${String((error as Error)?.message || error)}`,
-      };
-    }
-  }
-
-  onProgress?.(100, file.size, file.size, `Original saved in Drive; ${uploadedParts} valid Telegram segments uploaded.`);
-  return { ...stored, telegramPartCount: uploadedParts };
+  return {
+    ...stored,
+    telegramPartCount: 0,
+    splitWarning:
+      'ሙሉ ፋይሉ ያለ መከፋፈል በGoogle Drive ተቀምጧል። እስከ 2 GB ያለ መከፋፈል እንደ አንድ ሙሉ ፋይል ወደ Telegram ለመላክ በAdmin Settings → 1. Telegram Permanent Vault ውስጥ API ID + API Hash + OTP ያረጋግጡ።',
+  };
 }
 
 export interface HybridVideoUploadProgress {
