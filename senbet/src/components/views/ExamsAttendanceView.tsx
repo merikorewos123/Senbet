@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -12,14 +12,13 @@ import {
   Plus,
   Save,
   Trash2,
-  Upload,
   Users,
   X,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { apiFetch } from '../../utils/api';
 import { exportExamResultsPdf } from '../../utils/pdfExport';
-import { exportUniversal, parseAttendanceExcel, type UniversalExportFormat } from '../../utils/universalExport';
+import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
 import {
   ATTENDANCE_LABELS,
   formatEthiopianNumeric,
@@ -103,7 +102,6 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const [deleteDateTarget, setDeleteDateTarget] = useState<string | null>(null);
   const [deletingDate, setDeletingDate] = useState(false);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
-  const excelInputRef = useRef<HTMLInputElement>(null);
 
   const isAdmin = isAdminStaff(currentUser.role);
   const isTeacherEditor = currentUser.role === 'teacher' && Number(currentUser.assignedGrade || 0) > 0;
@@ -537,50 +535,6 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
       setErrorMsg(err.message);
     } finally {
       setSavingAtt(false);
-    }
-  }
-
-  async function handleImportExcel(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setErrorMsg('');
-    setStatusMsg('');
-    try {
-      const latestIso = sundayCols[sundayCols.length - 1]?.iso || attDate;
-      const parsed = await parseAttendanceExcel(file, latestIso);
-      if (parsed.length === 0) {
-        setErrorMsg('ከExcel ፋይሉ ውስጥ የሚነበብ የአቴንዳንስ መረጃ አልተገኘም።');
-        return;
-      }
-
-      let matchedCount = 0;
-      setDirtyCells((prev) => {
-        const next = { ...prev };
-        for (const item of parsed) {
-          const targetName = item.studentName.trim().toLowerCase();
-          const student = visibleStudents.find(
-            (s) =>
-              s.fullName.trim().toLowerCase() === targetName ||
-              s.fullName.trim().toLowerCase().includes(targetName) ||
-              targetName.includes(s.fullName.trim().toLowerCase())
-          );
-          if (student) {
-            const key = `${student.id}|${item.date}`;
-            next[key] = { status: item.status, note: 'ከExcel የገባ' };
-            matchedCount++;
-          }
-        }
-        return next;
-      });
-
-      if (matchedCount === 0) {
-        setErrorMsg('በExcel ውስጥ ያሉ ስሞች ከክፍሉ ተማሪዎች ጋር አልተዛመዱም።');
-      } else {
-        setStatusMsg(`${matchedCount} የአቴንዳንስ መዝገቦች ከExcel ወደ ሰንጠረዡ ገብተዋል። "ሁሉንም አስቀምጥ" ይጫኑ።`);
-      }
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Excel ፋይሉን ማንበብ አልተቻለም።');
     }
   }
 
@@ -1037,22 +991,6 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>+ አዲስ ቀን ጨምር (Add Date)</span>
-                  </button>
-
-                  <input
-                    ref={excelInputRef}
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    onChange={handleImportExcel}
-                    className="hidden"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => excelInputRef.current?.click()}
-                    className="glass-btn-secondary"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    <span>ከExcel አስገባ</span>
                   </button>
 
                   <button
