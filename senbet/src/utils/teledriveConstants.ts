@@ -16,6 +16,7 @@ export interface BrowserTeleDriveState {
   isPremium?: boolean;
   savedAt?: number;
   authExpired?: boolean;
+  error?: string;
 }
 
 export interface StoredVaultPayload {

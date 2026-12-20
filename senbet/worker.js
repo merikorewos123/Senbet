@@ -7838,6 +7838,33 @@ async function handler(request, env, ctx) {
     }, 201);
   }
 
+  if (path === "/api/files/teledrive/browser-session" && method === "GET") {
+    const allowedCaller = canUploadActor || (actor.status === "ACTIVE" && url.searchParams.get("forMessage") === "1");
+    if (!allowedCaller) return err("ፈቃድ የለዎትም።", 403);
+    const tdCfg = await getTeleDriveConfig(env);
+    if (!tdCfg.hasMtproto) {
+      return json({ ok: true, connected: false, authExpired: false });
+    }
+    const mtInvalid = (await isMtprotoSessionInvalid(env, tdCfg.sessionString)).invalid;
+    if (mtInvalid) {
+      return json({ ok: true, connected: false, authExpired: true });
+    }
+    return json({
+      ok: true,
+      connected: true,
+      authExpired: false,
+      apiId: Number(tdCfg.apiId),
+      apiHash: tdCfg.apiHash,
+      sessionString: tdCfg.sessionString,
+      channelId: tdCfg.channelId || "me",
+      phoneNumber: tdCfg.phoneNumber || "",
+      accountName: tdCfg.accountName || null,
+      accountUsername: tdCfg.accountUsername || null,
+      isPremium: Boolean(tdCfg.isPremiumTelegram),
+      savedAt: tdCfg.updatedAt || Date.now()
+    });
+  }
+
   if (path === "/api/files/upload-config" && method === "GET") {
     const allowedCaller = canUploadActor || (actor.status === "ACTIVE" && url.searchParams.get("purpose") === "message");
     if (!allowedCaller) return json({ enabled: false, directUpload: false, driveEnabled: false, telegramEnabled: false, telecloudEnabled: false, teledriveEnabled: false, teledriveMtprotoConnected: false, teledriveMaxFileBytes: BATCH_MAX_BYTES, docLimitBytes: DOC_LIMIT_BYTES, mediaLimitBytes: MEDIA_LIMIT_BYTES, batchMaxBytes: BATCH_MAX_BYTES, permanentStorageProvider: "TELEDRIVE", telecloudMaxFileBytes: TELECLOUD_MAX_FILE_BYTES, serverMediaSplit: false, runtime: "cloudflare-worker", workerSafeChunkBytes: TELEDRIVE_WORKER_HTTP_CHUNK_BYTES, recommendedChunkConcurrency: 1, drives: [] });

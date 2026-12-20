@@ -775,6 +775,9 @@ export function AdminStatsView({
         onSettingsUpdated?.(res.settings);
       }
       await refreshBackupStatus();
+      import('../../utils/teledriveClient')
+        .then((tdClient) => tdClient.reconnectBrowserTeleDriveSilent(currentUser?.id ?? 'head', { forceServerRefresh: true }))
+        .catch(() => {});
       setTdTestResult({
         ok: true,
         message: `Telegram (${res.account?.name || res.account?.phone || ''}) ተገናኝቷል! TeleDrive API URL እና Bearer Token በራስ-ሰር ተሞልተዋል (ገደብ: 2 GB / ፋይል)።`,

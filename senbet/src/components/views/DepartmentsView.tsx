@@ -288,10 +288,19 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       if (repPdf) {
         if (repPdf.size > TELEGRAM_BOT_MAX_BYTES) {
           const tdClient = await import('../../utils/teledriveClient');
-          const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+          const tdState: { connected: boolean; error?: string; authExpired?: boolean } = await tdClient
+            .reconnectBrowserTeleDriveSilent(currentUser.id)
+            .catch((e: any) => ({
+              connected: false,
+              error: String(e?.message || ''),
+            }));
           if (!tdState.connected) {
             throw new Error(
-              'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
+              tdState.error
+                ? `ከBrowser-Direct Telegram Vault ጋር መገናኘት አልተቻለም: ${tdState.error}`
+                : tdState.authExpired
+                ? 'የTelegram Vault (OTP) ክፍለ-ጊዜ ጊዜው አልፏል። እባክዎ በAdmin Settings → Telegram Vault በOTP እንደገና ይግቡ።'
+                : 'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
             );
           }
           setRepUploadProgress(2);

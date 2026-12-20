@@ -6474,6 +6474,38 @@ app.post('/api/files/teledrive/register-direct', requireAuth, (req: AuthedReques
   });
 });
 
+app.get('/api/files/teledrive/browser-session', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
+  const allowedCaller = canActorUpload(req.actor) || (req.actor.status === 'ACTIVE' && req.query.forMessage === '1');
+  if (!allowedCaller) {
+    res.status(403).json({ error: 'ፈቃድ የለዎትም።' });
+    return;
+  }
+  const tdCfg = getTeleDriveConfig();
+  if (!tdCfg.hasMtproto) {
+    res.json({ ok: true, connected: false, authExpired: false });
+    return;
+  }
+  const mtInvalid = checkServerMtprotoSession(tdCfg.sessionString).invalid;
+  if (mtInvalid) {
+    res.json({ ok: true, connected: false, authExpired: true });
+    return;
+  }
+  res.json({
+    ok: true,
+    connected: true,
+    authExpired: false,
+    apiId: Number(tdCfg.apiId),
+    apiHash: tdCfg.apiHash,
+    sessionString: tdCfg.sessionString,
+    channelId: tdCfg.channelId || 'me',
+    phoneNumber: tdCfg.phoneNumber || '',
+    accountName: tdCfg.accountName || null,
+    accountUsername: tdCfg.accountUsername || null,
+    isPremium: Boolean(tdCfg.isPremiumTelegram),
+    savedAt: tdCfg.updatedAt || Date.now(),
+  });
+}));
+
 // File upload endpoints
 app.get('/api/files/upload-config', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const allowedCaller = canActorUpload(req.actor) || (req.actor.status === 'ACTIVE' && req.query.purpose === 'message');

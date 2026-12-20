@@ -529,10 +529,16 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
         };
         if (attachmentFile.size > TELEGRAM_BOT_MAX_BYTES) {
           const tdClient = await import('../../utils/teledriveClient');
-          const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+          const tdState: { connected: boolean; error?: string; authExpired?: boolean } = await tdClient
+            .reconnectBrowserTeleDriveSilent(currentUser.id, { forMessage: true })
+            .catch((e: any) => ({ connected: false, error: String(e?.message || '') }));
           if (!tdState.connected) {
             throw new Error(
-              'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
+              tdState.error
+                ? `ከBrowser-Direct Telegram Vault ጋር መገናኘት አልተቻለም: ${tdState.error}`
+                : tdState.authExpired
+                ? 'የTelegram Vault (OTP) ክፍለ-ጊዜ ጊዜው አልፏል። እባክዎ በAdmin Settings → Telegram Vault በOTP እንደገና ይግቡ።'
+                : 'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
             );
           }
           setUploadPercent(2);
@@ -567,7 +573,9 @@ export function MessagesView({ currentUser, systemSettings }: MessagesViewProps)
             );
           } catch (relayErr) {
             const tdClient = await import('../../utils/teledriveClient');
-            const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
+            const tdState = await tdClient
+              .reconnectBrowserTeleDriveSilent(currentUser.id, { forMessage: true })
+              .catch(() => ({ connected: false }));
             if (!tdState.connected) throw relayErr;
             setUploadPercent(2);
             setUploadStatusText('ወደ Telegram እንደ አንድ ሙሉ ፋይል በቀጥታ በመጫን ላይ (Browser-Direct)...');

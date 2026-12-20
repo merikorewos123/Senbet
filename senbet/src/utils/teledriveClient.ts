@@ -668,11 +668,10 @@ function createBrowserTelegramClient(apiId: number, apiHash: string, sessionStr 
   const session = new StringSession(String(sessionStr || '').trim());
   const rawDc = Number(session.dcId || 4);
   const dcId = rawDc >= 1 && rawDc <= 5 ? rawDc : 4;
-  const addr = String(session.serverAddress || '');
-  if (!addr || /^\d+\.\d+\.\d+\.\d+$/.test(addr) || addr.includes(':')) {
-    session.setDC(dcId, WEB_DC_HOSTS[dcId] || WEB_DC_HOSTS[4], 443);
-  }
-  const client = new TelegramClient(session, apiId, apiHash, {
+  const addr = String(session.serverAddress || '').trim();
+  const isBrowserWsHost = /\.web\.telegram\.org$/i.test(addr);
+  session.setDC(dcId, isBrowserWsHost ? addr : WEB_DC_HOSTS[dcId] || WEB_DC_HOSTS[4], 443);
+  const client = new TelegramClient(session, Number(apiId), String(apiHash || '').trim(), {
     connectionRetries: 4,
     requestRetries: 2,
     retryDelay: 500,
@@ -909,58 +908,164 @@ export async function verifyBrowserTeleDriveCode(params: {
   }
 }
 
-export async function reconnectBrowserTeleDriveSilent(userId: number | string): Promise<BrowserTeleDriveState> {
-  const userKey = String(userId);
-  if (activeClient && activeClient.connected && activeState.connected) {
-    return activeState;
-  }
-  const saved = await loadEncryptedSession(userKey);
-  if (!saved || !saved.sessionString || !saved.apiId || !saved.apiHash) {
-    return { connected: false };
-  }
-  let client: TelegramClient | null = null;
+let reconnectInFlight: Promise<BrowserTeleDriveState> | null = null;
+
+async function fetchSharedServerVaultSession(forMessage?: boolean): Promise<{
+  payload: StoredVaultPayload | null;
+  authExpired?: boolean;
+}> {
   try {
-    const parsedSession = new StringSession(String(saved.sessionString || '').trim());
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('senbet_auth_token') : null;
+    if (!token) return { payload: null };
+    const qs = forMessage ? '?forMessage=1' : '';
+    const res = await fetch(`/api/files/teledrive/browser-session${qs}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      cache: 'no-store',
+    });
+    if (!res.ok) return { payload: null };
+    const data = await res.json().catch(() => null);
+    if (!data || !data.connected || !data.sessionString || !data.apiId || !data.apiHash) {
+      return { payload: null, authExpired: Boolean(data?.authExpired) };
+    }
+    return {
+      payload: {
+        apiId: Number(data.apiId),
+        apiHash: String(data.apiHash),
+        phoneNumber: String(data.phoneNumber || ''),
+        sessionString: String(data.sessionString),
+        channelId: String(data.channelId || 'me'),
+        dcId: Number(data.dcId || 4),
+        accountName: String(data.accountName || 'Telegram'),
+        accountUsername: data.accountUsername ? String(data.accountUsername) : null,
+        isPremium: Boolean(data.isPremium),
+        savedAt: Number(data.savedAt || Date.now()),
+      },
+    };
+  } catch {
+    return { payload: null };
+  }
+}
+
+function hasValidKeyInSessionString(sessionStr: string): boolean {
+  try {
+    const parsedSession = new StringSession(String(sessionStr || '').trim());
     const keyObj = (parsedSession as any).getAuthKey?.() || (parsedSession as any).authKey;
     const keyBytes = keyObj?.getKey?.() || (parsedSession as any)._key;
-    if (!keyBytes || keyBytes.length < 128) {
-      await clearEncryptedSession(userKey);
-      return { connected: false, authExpired: true };
-    }
-    client = createBrowserTelegramClient(saved.apiId, saved.apiHash, saved.sessionString);
-    await client.connect();
-    const authorized = await client.checkAuthorization();
-    if (!authorized) {
-      await client.disconnect().catch(() => {});
-      await clearEncryptedSession(userKey);
-      return { connected: false, authExpired: true };
-    }
-    activeClient = client;
-    activeVaultPayload = saved;
-    activeVaultUserKey = userKey;
-    activeState = {
-      connected: true,
-      apiId: String(saved.apiId),
-      phoneNumber: saved.phoneNumber,
-      channelId: saved.channelId || 'me',
-      dcId: saved.dcId,
-      accountName: saved.accountName,
-      accountUsername: saved.accountUsername,
-      isPremium: saved.isPremium,
-      savedAt: saved.savedAt,
-    };
-    return activeState;
-  } catch (err) {
-    console.warn('[TeleDrive Browser] Silent reconnect failed:', err);
-    if (client) {
-      await client.disconnect().catch(() => {});
-    }
-    if (isBrowserMtprotoAuthError(err)) {
-      await clearEncryptedSession(userKey);
-      return { connected: false, authExpired: true };
-    }
-    return { connected: false };
+    return Boolean(keyBytes && keyBytes.length >= 128);
+  } catch {
+    return false;
   }
+}
+
+export async function reconnectBrowserTeleDriveSilent(
+  userId: number | string,
+  options?: { forMessage?: boolean; forceServerRefresh?: boolean }
+): Promise<BrowserTeleDriveState> {
+  if (reconnectInFlight && !options?.forceServerRefresh) {
+    return reconnectInFlight;
+  }
+  const run = async (): Promise<BrowserTeleDriveState> => {
+    const userKey = String(userId);
+    if (!options?.forceServerRefresh && activeClient && activeClient.connected && activeState.connected) {
+      return activeState;
+    }
+
+    let saved: StoredVaultPayload | null = options?.forceServerRefresh
+      ? null
+      : await loadEncryptedSession(userKey);
+    let fromLocalCache = Boolean(saved);
+
+    if (saved && (!saved.sessionString || !saved.apiId || !saved.apiHash || !hasValidKeyInSessionString(saved.sessionString))) {
+      await clearEncryptedSession(userKey);
+      saved = null;
+      fromLocalCache = false;
+    }
+
+    if (!saved) {
+      const serverSnap = await fetchSharedServerVaultSession(options?.forMessage);
+      if (serverSnap.payload && hasValidKeyInSessionString(serverSnap.payload.sessionString)) {
+        saved = serverSnap.payload;
+        await saveEncryptedSession(userKey, saved).catch(() => {});
+      } else if (serverSnap.authExpired) {
+        return { connected: false, authExpired: true };
+      }
+    }
+
+    if (!saved || !saved.sessionString || !saved.apiId || !saved.apiHash) {
+      return { connected: false };
+    }
+
+    const connectWithPayload = async (payload: StoredVaultPayload): Promise<BrowserTeleDriveState> => {
+      let client: TelegramClient | null = null;
+      try {
+        client = createBrowserTelegramClient(payload.apiId, payload.apiHash, payload.sessionString);
+        await client.connect();
+        const authorized = await client.checkAuthorization();
+        if (!authorized) {
+          await client.disconnect().catch(() => {});
+          return { connected: false, authExpired: true };
+        }
+        if (activeClient && activeClient !== client) {
+          await activeClient.disconnect().catch(() => {});
+        }
+        activeClient = client;
+        activeVaultPayload = payload;
+        activeVaultUserKey = userKey;
+        activeState = {
+          connected: true,
+          apiId: String(payload.apiId),
+          phoneNumber: payload.phoneNumber,
+          channelId: payload.channelId || 'me',
+          dcId: payload.dcId,
+          accountName: payload.accountName,
+          accountUsername: payload.accountUsername,
+          isPremium: payload.isPremium,
+          savedAt: payload.savedAt,
+        };
+        return activeState;
+      } catch (err: any) {
+        console.warn('[TeleDrive Browser] Silent reconnect failed:', err);
+        if (client) {
+          await client.disconnect().catch(() => {});
+        }
+        if (isBrowserMtprotoAuthError(err)) {
+          return { connected: false, authExpired: true };
+        }
+        return {
+          connected: false,
+          error: String(err?.errorMessage || err?.message || 'ከTelegram WebSocket DC ጋር መገናኘት አልተቻለም።'),
+        };
+      }
+    };
+
+    let result = await connectWithPayload(saved);
+    if (!result.connected && result.authExpired) {
+      await clearEncryptedSession(userKey);
+      if (fromLocalCache) {
+        const freshServer = await fetchSharedServerVaultSession(options?.forMessage);
+        if (
+          freshServer.payload &&
+          freshServer.payload.sessionString !== saved.sessionString &&
+          hasValidKeyInSessionString(freshServer.payload.sessionString)
+        ) {
+          await saveEncryptedSession(userKey, freshServer.payload).catch(() => {});
+          result = await connectWithPayload(freshServer.payload);
+          if (!result.connected && result.authExpired) {
+            await clearEncryptedSession(userKey);
+          }
+        }
+      }
+    }
+    return result;
+  };
+
+  reconnectInFlight = run().finally(() => {
+    reconnectInFlight = null;
+  });
+  return reconnectInFlight;
 }
 
 export async function disconnectBrowserTeleDrive(userId: number | string): Promise<void> {
@@ -1050,12 +1155,27 @@ function extractMsgIdFromUpdates(res: any): number | null {
 async function resolveTargetPeer(client: TelegramClient, channelId?: string | null): Promise<any> {
   const ch = String(channelId || 'me').trim();
   if (!ch || ch === 'me') return 'me';
-  try {
-    return await client.getInputEntity(ch);
-  } catch {
-    const clean = ch.replace(/^-100/, '');
-    return await client.getInputEntity(Number(clean)).catch(() => 'me');
-  }
+  const tryResolve = async () => {
+    try {
+      return await client.getInputEntity(ch);
+    } catch {
+      const clean = ch.replace(/^-100/, '');
+      if (clean && clean !== ch) {
+        try {
+          return await client.getInputEntity(Number(clean));
+        } catch {
+          // continue
+        }
+      }
+      return null;
+    }
+  };
+  const direct = await tryResolve();
+  if (direct) return direct;
+  // Fresh/shared StringSession starts with an empty entity cache: warm dialogs so channel accessHash is known
+  await client.getDialogs({ limit: 60 }).catch(() => []);
+  const warmed = await tryResolve();
+  return warmed || 'me';
 }
 
 export async function uploadCompanionBufferDirect(params: {

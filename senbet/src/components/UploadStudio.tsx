@@ -554,6 +554,9 @@ export function UploadStudio({
         }
 
         // Telegram-only Worker Bot API Relay Path (<= 20 MB; > 20 MB requires Browser-Direct OTP)
+        if (item.file.size > 20 * 1024 * 1024 && tdState.error) {
+          throw new Error(`ከBrowser-Direct Telegram Vault ጋር መገናኘት አልተቻለም: ${tdState.error}`);
+        }
         updateQueueItem(item.id, { status: 'uploading', statusText: 'Uploading...' });
         const uploaded = await uploadOriginalAndTelegramSegments(
           item.file,
