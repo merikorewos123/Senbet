@@ -1902,6 +1902,22 @@ function reconcileDeptMemberPermissionsServer(deptId: string | null | undefined)
   }
 }
 
+const SAFE_PROFILE_IMAGE_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
+const MAX_PROFILE_IMAGE_CHARS = 65536;
+function sanitizeProfileImage(value: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (value === null || value === '') return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'የመገለጫ ምስል ቅርጸት ትክክል አይደለም።' };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (trimmed.length > MAX_PROFILE_IMAGE_CHARS) {
+    return { ok: false, error: 'የመገለጫ ምስሉ መጠን ከተፈቀደው ገደብ (48 KB) በልጧል። እባክዎ አነስ ያለ ምስል ይምረጡ።' };
+  }
+  if (!SAFE_PROFILE_IMAGE_RE.test(trimmed)) {
+    return { ok: false, error: 'የሚፈቀዱ የመገለጫ ምስል አይነቶች WebP፣ JPEG እና PNG ብቻ ናቸው።' };
+  }
+  return { ok: true, value: trimmed };
+}
+
 function safeUser(u: any) {
   if (!u) return null;
   const { password: _p, passwordHash: _ph, passwordSalt: _ps, peppered: _pep, ...rest } = u;
@@ -1909,6 +1925,12 @@ function safeUser(u: any) {
     u.role === 'dept_head' || u.role === 'dept_member'
       ? computeEffectiveDelegatedPermissions(u)
       : [];
+  const profileImage =
+    typeof rest.profileImage === 'string' &&
+    rest.profileImage.length <= MAX_PROFILE_IMAGE_CHARS &&
+    SAFE_PROFILE_IMAGE_RE.test(rest.profileImage)
+      ? rest.profileImage
+      : null;
   return {
     ...rest,
     email: rest.email || null,
@@ -1917,6 +1939,7 @@ function safeUser(u: any) {
     tokenVersion: Number(rest.tokenVersion || 1),
     subDeptId: rest.subDeptId || null,
     delegatedPermissions,
+    profileImage,
     lastSeenAt: rest.lastSeenAt || null,
   };
 }
@@ -3425,6 +3448,15 @@ app.post('/api/auth/register-student', asyncHandler(async (req, res) => {
   const salt = crypto.randomBytes(16);
   const peppered = Boolean(process.env.PASSWORD_PEPPER);
   const calculatedGrade = gradeByAge(age);
+  let regProfileImage: string | null = null;
+  if (body.profileImage !== undefined) {
+    const imgCheck = sanitizeProfileImage(body.profileImage);
+    if (!imgCheck.ok) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
+    regProfileImage = imgCheck.value;
+  }
   const user = {
     id,
     username,
@@ -3444,6 +3476,7 @@ app.post('/api/auth/register-student', asyncHandler(async (req, res) => {
     subDeptId: null,
     subject: null,
     phone: body.phone ? String(body.phone).trim() : null,
+    profileImage: regProfileImage,
     createdAt: now(),
   };
   store.users.set(id, user);
@@ -6482,18 +6515,40 @@ app.get('/api/files/teledrive/browser-session', requireAuth, asyncHandler(async 
   }
   const tdCfg = getTeleDriveConfig();
   if (!tdCfg.hasMtproto) {
-    res.json({ ok: true, connected: false, authExpired: false });
+    const missing: string[] = [];
+    if (!tdCfg.apiId) missing.push('API ID');
+    if (!tdCfg.apiHash) missing.push('API Hash');
+    if (!tdCfg.sessionString) missing.push('OTP Session');
+    const reason = !tdCfg.apiId
+      ? 'MISSING_API_ID'
+      : !tdCfg.apiHash
+      ? 'MISSING_API_HASH'
+      : 'MISSING_SESSION';
+    res.json({
+      ok: true,
+      connected: false,
+      authExpired: false,
+      reason,
+      message: `የTelegram Vault መረጃ በአገልጋዩ ላይ አልተሟላም (${missing.join('፣ ')})። እባክዎ በAdmin Settings → Telegram Vault OTP አረጋግጠው ያስቀምጡ።`,
+    });
     return;
   }
   const mtInvalid = checkServerMtprotoSession(tdCfg.sessionString).invalid;
   if (mtInvalid) {
-    res.json({ ok: true, connected: false, authExpired: true });
+    res.json({
+      ok: true,
+      connected: false,
+      authExpired: true,
+      reason: 'SESSION_INVALID',
+      message: 'የTelegram Vault (OTP) ክፍለ-ጊዜ ጊዜው አልፏል ወይም ተሰርዟል። እባክዎ በAdmin Settings → Telegram Vault እንደገና በOTP ይግቡ።',
+    });
     return;
   }
   res.json({
     ok: true,
     connected: true,
     authExpired: false,
+    reason: 'OK',
     apiId: Number(tdCfg.apiId),
     apiHash: tdCfg.apiHash,
     sessionString: tdCfg.sessionString,
@@ -8723,6 +8778,15 @@ app.post('/api/users', requireAuth, asyncHandler(async (req: AuthedRequest, res)
   const salt = crypto.randomBytes(16);
   const peppered = Boolean(process.env.PASSWORD_PEPPER);
   const id = nextId('users');
+  let newProfileImage: string | null = null;
+  if (body.profileImage !== undefined) {
+    const imgCheck = sanitizeProfileImage(body.profileImage);
+    if (!imgCheck.ok) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
+    newProfileImage = imgCheck.value;
+  }
   const u = {
     id,
     username,
@@ -8743,6 +8807,7 @@ app.post('/api/users', requireAuth, asyncHandler(async (req: AuthedRequest, res)
     subject: role === 'teacher' && body.subject ? String(body.subject).trim() : null,
     phone: body.phone ? String(body.phone).trim() : null,
     delegatedPermissions,
+    profileImage: newProfileImage,
     createdAt: now(),
   };
   store.users.set(id, u);
@@ -8839,6 +8904,14 @@ app.patch('/api/users/:id', requireAuth, asyncHandler(async (req: AuthedRequest,
     }
   }
 
+  if (body.profileImage !== undefined) {
+    const imgCheck = sanitizeProfileImage(body.profileImage);
+    if (!imgCheck.ok) {
+      res.status(400).json({ error: imgCheck.error });
+      return;
+    }
+    u.profileImage = imgCheck.value;
+  }
   if (body.password) {
     const salt = crypto.randomBytes(16);
     const peppered = Boolean(process.env.PASSWORD_PEPPER);

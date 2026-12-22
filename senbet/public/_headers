@@ -9,6 +9,9 @@
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
 
+/favicon.png
+  Cache-Control: public, max-age=604800
+
 /sw-stream.js
   Cache-Control: no-cache
   Service-Worker-Allowed: /

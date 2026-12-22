@@ -74,6 +74,7 @@ export interface UserRecord {
   subject: string | null;
   phone: string | null;
   delegatedPermissions?: DelegatedPermission[];
+  profileImage?: string | null;
   lastSeenAt?: string | null;
   createdAt: string;
 }

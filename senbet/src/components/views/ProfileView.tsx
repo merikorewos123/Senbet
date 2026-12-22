@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
-import { Check, KeyRound } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Camera, Check, KeyRound, Trash2 } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../../utils/api';
+import { compressProfileImage } from '../../utils/imageCompress';
 import { formatEthiopianDate, getDepartmentLabel, getGradeLabel, ROLE_LABELS } from '../../utils/school';
+import { UserAvatar } from '../UserAvatar';
 import type { SystemSettings, UserRecord } from '../../types';
 
 interface ProfileViewProps {
@@ -17,14 +19,56 @@ export function ProfileView({ currentUser, systemSettings, onProfileUpdated }: P
   const [educationLevel, setEducationLevel] = useState(currentUser.educationLevel || '');
   const [phone, setPhone] = useState(currentUser.phone || '');
   const [saving, setSaving] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   // Password change state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [changingPwd, setChangingPwd] = useState(false);
+
+  async function handleAvatarChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setStatusMsg('');
+    setErrorMsg('');
+    setSavingAvatar(true);
+    try {
+      const dataUrl = await compressProfileImage(file, 160);
+      const res = await apiFetch<{ user: UserRecord }>(`/api/users/${currentUser.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ profileImage: dataUrl }),
+      });
+      onProfileUpdated(res.user);
+      setStatusMsg('የመገለጫ ፎቶዎ በተሳካ ሁኔታ ተቀምጧል።');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'የመገለጫ ፎቶ መጫን አልተቻለም።');
+    } finally {
+      setSavingAvatar(false);
+    }
+  }
+
+  async function handleRemoveAvatar() {
+    setStatusMsg('');
+    setErrorMsg('');
+    setSavingAvatar(true);
+    try {
+      const res = await apiFetch<{ user: UserRecord }>(`/api/users/${currentUser.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ profileImage: null }),
+      });
+      onProfileUpdated(res.user);
+      setStatusMsg('የመገለጫ ፎቶዎ ተነስቷል።');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'የመገለጫ ፎቶ ማስወገድ አልተቻለም።');
+    } finally {
+      setSavingAvatar(false);
+    }
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -85,11 +129,65 @@ export function ProfileView({ currentUser, systemSettings, onProfileUpdated }: P
       <div>
         <h2 className="text-lg font-bold text-white">የግል መገለጫ (Profile)</h2>
         <p className="mt-0.5 text-xs text-white/70">
-          የመለያ መረጃዎን፣ ኢሜይልዎን እና የይለፍ ቃልዎን እዚህ ማየትና ማስተካከል ይችላሉ
+          የመገለጫ ፎቶዎን፣ የመለያ መረጃዎን፣ ኢሜይልዎን እና የይለፍ ቃልዎን እዚህ ማየትና ማስተካከል ይችላሉ
         </p>
       </div>
 
-      <div className="glass-card rounded-2xl p-6 space-y-3">
+      <div className="glass-card rounded-2xl p-6 space-y-5">
+        <div className="flex flex-wrap items-center gap-4 border-b border-white/10 pb-5">
+          <UserAvatar
+            src={currentUser.profileImage}
+            name={currentUser.fullName}
+            size="xl"
+            className="ring-2 ring-amber-300/60"
+          />
+          <div className="min-w-0 flex-1 space-y-2">
+            <div>
+              <p className="text-sm font-bold text-white">{currentUser.fullName}</p>
+              <p className="text-xs text-white/65">
+                {currentUser.profileImage
+                  ? 'የመገለጫ ፎቶዎ ተጨምሯል። በማንኛውም ጊዜ መቀየር ይችላሉ።'
+                  : 'እባክዎ የግል መገለጫ ፎቶዎን ያክሉ (ለሁሉም ተጠቃሚዎች አስፈላጊ ነው)።'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleAvatarChange}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={savingAvatar}
+                onClick={() => avatarInputRef.current?.click()}
+                className="glass-btn-primary px-4 py-1.5 text-xs"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <span>
+                  {savingAvatar
+                    ? 'በመጫን ላይ...'
+                    : currentUser.profileImage
+                    ? 'ፎቶ ቀይር'
+                    : 'የመገለጫ ፎቶ ጨምር'}
+                </span>
+              </button>
+              {currentUser.profileImage && (
+                <button
+                  type="button"
+                  disabled={savingAvatar}
+                  onClick={handleRemoveAvatar}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-500/25 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>አስወግድ</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
           <div>
             <span className="text-white/60">የስራ ድርሻ / ሚና</span>

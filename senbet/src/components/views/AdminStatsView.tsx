@@ -775,12 +775,23 @@ export function AdminStatsView({
         onSettingsUpdated?.(res.settings);
       }
       await refreshBackupStatus();
-      import('../../utils/teledriveClient')
-        .then((tdClient) => tdClient.reconnectBrowserTeleDriveSilent(currentUser?.id ?? 'head', { forceServerRefresh: true }))
-        .catch(() => {});
+      let browserSyncWarning = '';
+      try {
+        const tdClient = await import('../../utils/teledriveClient');
+        const syncState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser?.id ?? 'head', {
+          forceServerRefresh: true,
+        });
+        if (!syncState.connected) {
+          browserSyncWarning = syncState.error
+            ? ` (ማስጠንቀቂያ - Browser-Direct sync: ${syncState.error})`
+            : ' (ማስጠንቀቂያ: Browser-Direct session sync አልተጠናቀቀም)';
+        }
+      } catch (syncErr: any) {
+        browserSyncWarning = ` (ማስጠንቀቂያ - Browser-Direct sync: ${String(syncErr?.message || syncErr)})`;
+      }
       setTdTestResult({
-        ok: true,
-        message: `Telegram (${res.account?.name || res.account?.phone || ''}) ተገናኝቷል! TeleDrive API URL እና Bearer Token በራስ-ሰር ተሞልተዋል (ገደብ: 2 GB / ፋይል)።`,
+        ok: !browserSyncWarning,
+        message: `Telegram (${res.account?.name || res.account?.phone || ''}) ተገናኝቷል! TeleDrive API URL እና Bearer Token በራስ-ሰር ተሞልተዋል (ገደብ: 2 GB / ፋይል)።${browserSyncWarning}`,
       });
       setStatusMsg('TeleDrive MTProto 2 GB ተገናኝቷል፤ ሁሉም የፋይል መጫኛዎች እስከ 2 GB ያለ መከፋፈል ወደ TeleDrive ይላካሉ።');
     } catch (err: any) {

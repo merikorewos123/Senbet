@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
   Banknote,
   BookOpen,
   Briefcase,
+  Camera,
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
@@ -18,7 +19,9 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { apiFetch, fetchMessageInbox } from '../utils/api';
+import { compressProfileImage } from '../utils/imageCompress';
 import { isSaveDataMode } from '../utils/network';
+import { UserAvatar } from './UserAvatar';
 import {
   formatEthiopianDate,
   formatEthiopianDateTime,
@@ -174,6 +177,19 @@ function getNavItems(user: UserRecord): NavItem[] {
   return memberItems;
 }
 
+const EthiopianClock = React.memo(function EthiopianClock() {
+  const [clockNow, setClockNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNow(new Date()), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <>
+      {formatEthiopianDate(clockNow, true, 'weekday')} ({formatEthiopianNumeric(clockNow)}) · {formatEthiopianTime(clockNow, true)}
+    </>
+  );
+});
+
 interface WorkspaceLayoutProps {
   currentUser: UserRecord;
   systemSettings: SystemSettings;
@@ -208,6 +224,29 @@ export function WorkspaceLayout({
   const [hoveredRailId, setHoveredRailId] = useState<WorkspaceTabId | null>(null);
   const [departments, setDepartments] = useState<DepartmentRecord[]>([]);
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+  const [uploadingQuickAvatar, setUploadingQuickAvatar] = useState(false);
+  const [quickAvatarError, setQuickAvatarError] = useState('');
+  const quickAvatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  async function handleQuickAvatarUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setQuickAvatarError('');
+    setUploadingQuickAvatar(true);
+    try {
+      const dataUrl = await compressProfileImage(file, 160);
+      const res = await apiFetch<{ user: UserRecord }>(`/api/users/${currentUser.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ profileImage: dataUrl }),
+      });
+      onUserUpdated(res.user);
+    } catch (err: any) {
+      setQuickAvatarError(err?.message || 'የመገለጫ ፎቶ መጫን አልተቻለም።');
+    } finally {
+      setUploadingQuickAvatar(false);
+    }
+  }
 
   useEffect(() => {
     try {
@@ -275,14 +314,6 @@ export function WorkspaceLayout({
       : currentUser.department
       ? getDepartmentLabel(currentUser.department, departments.length ? departments : undefined)
       : 'ዋና የሰንበት ትምህርት ቤት አስተዳደር';
-
-  const [clockNow, setClockNow] = useState(() => new Date());
-  useEffect(() => {
-    const timer = window.setInterval(() => setClockNow(new Date()), 30000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  const todayEtLabel = `${formatEthiopianDate(clockNow, true, 'weekday')} (${formatEthiopianNumeric(clockNow)}) · ${formatEthiopianTime(clockNow, true)}`;
 
   const filteredNav = navItems.filter((item) => {
     if (!sidebarSearch.trim()) return true;
@@ -442,9 +473,7 @@ export function WorkspaceLayout({
 
               <div className="border-t border-white/15 p-3 space-y-2.5">
                 <div className="flex items-center gap-2.5 rounded-2xl border border-white/15 bg-white/[0.06] p-2.5">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-400 to-orange-500 text-xs font-bold text-zinc-950 shadow-sm">
-                    {currentUser.fullName.slice(0, 1)}
-                  </div>
+                  <UserAvatar src={currentUser.profileImage} name={currentUser.fullName} size="md" className="ring-2 ring-amber-300/50" />
                   <div className="min-w-0">
                     <p className="truncate text-xs font-bold text-white">{currentUser.fullName}</p>
                     <p className="truncate text-[10px] text-amber-200">{roleScopeText}</p>
@@ -487,7 +516,7 @@ export function WorkspaceLayout({
                   እንኳን ደህና መጡ፣ {currentUser.fullName}
                 </p>
                 <p className="truncate text-[11px] text-white/75 tabular-nums">
-                  {ROLE_LABELS[currentUser.role]} · {roleScopeText} · {todayEtLabel}
+                  {ROLE_LABELS[currentUser.role]} · {roleScopeText} · <EthiopianClock />
                   {lastConnectionAt
                     ? ` · የመጨረሻ ግንኙነት፡ ${formatEthiopianDateTime(lastConnectionAt, systemSettings.ethiopian_calendar, { compact: true })}`
                     : ''}
@@ -525,11 +554,15 @@ export function WorkspaceLayout({
               onClick={() => setActiveTab('profile')}
               title="የግል መገለጫ"
               aria-label="የግል መገለጫ"
-              className={`glass-dock inline-flex h-10 w-10 items-center justify-center rounded-full transition-colors ${
-                activeTab === 'profile' ? 'bg-white text-zinc-950' : 'text-white hover:bg-white/20'
+              className={`glass-dock inline-flex h-10 w-10 items-center justify-center overflow-hidden rounded-full transition-colors ${
+                activeTab === 'profile' ? 'ring-2 ring-amber-300' : 'hover:bg-white/20'
               }`}
             >
-              <User className="h-4 w-4" />
+              {currentUser.profileImage ? (
+                <UserAvatar src={currentUser.profileImage} name={currentUser.fullName} size="md" className="border-0" />
+              ) : (
+                <User className="h-4 w-4 text-white" />
+              )}
             </motion.button>
 
             <motion.button
@@ -747,9 +780,7 @@ export function WorkspaceLayout({
               {desktopSidebarExpanded ? (
                 <div className="space-y-2.5">
                   <div className="flex items-center gap-2.5 rounded-2xl border border-white/15 bg-white/[0.06] p-2.5">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-amber-400 to-orange-500 text-xs font-bold text-zinc-950 shadow-sm">
-                      {currentUser.fullName.slice(0, 1)}
-                    </div>
+                    <UserAvatar src={currentUser.profileImage} name={currentUser.fullName} size="md" className="ring-2 ring-amber-300/50" />
                     <div className="min-w-0">
                       <p className="truncate text-xs font-bold text-white">{currentUser.fullName}</p>
                       <p className="truncate text-[10px] text-amber-200">{roleScopeText}</p>
@@ -766,9 +797,9 @@ export function WorkspaceLayout({
                     type="button"
                     onClick={() => setActiveTab('profile')}
                     title={currentUser.fullName}
-                    className="flex h-9 w-9 items-center justify-center rounded-full bg-gradient-to-br from-amber-400 to-orange-500 text-xs font-bold text-zinc-950 ring-2 ring-white/40"
+                    className="rounded-full ring-2 ring-white/40"
                   >
-                    {currentUser.fullName.slice(0, 1)}
+                    <UserAvatar src={currentUser.profileImage} name={currentUser.fullName} size="md" className="border-0" />
                   </button>
                   <button
                     type="button"
@@ -804,6 +835,41 @@ export function WorkspaceLayout({
               </div>
             )}
 
+            {!currentUser.profileImage && (
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-400/40 bg-sky-950/60 px-4 py-3 text-xs text-sky-100">
+                <div className="flex items-center gap-3 min-w-0">
+                  <UserAvatar name={currentUser.fullName} size="md" className="ring-2 ring-sky-300/60" />
+                  <div className="min-w-0">
+                    <p className="font-bold text-white">የመገለጫ ፎቶዎን ያክሉ (ለሁሉም ተጠቃሚዎች አስፈላጊ ነው)</p>
+                    <p className="text-[11px] text-sky-100/80">
+                      እባክዎ አጭር እና ቀላል የመገለጫ ፎቶ ይጫኑ። በራስ-ሰር ተጨምቆ (≈5 KB) በፍጥነት ይከፈታል።
+                    </p>
+                    {quickAvatarError && (
+                      <p className="mt-1 text-[11px] font-semibold text-rose-200">{quickAvatarError}</p>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    ref={quickAvatarInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleQuickAvatarUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={uploadingQuickAvatar}
+                    onClick={() => quickAvatarInputRef.current?.click()}
+                    className="glass-btn-primary px-3.5 py-1.5 text-xs whitespace-nowrap"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    <span>{uploadingQuickAvatar ? 'በመጫን ላይ...' : 'ፎቶ ጨምር'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/15 pb-4">
               <div className="min-w-0">
                 <p className="text-[11px] font-medium text-amber-200/95 truncate">
@@ -821,20 +887,20 @@ export function WorkspaceLayout({
                 initial={
                   shouldReduceMotion
                     ? { opacity: 1 }
-                    : { opacity: 0, y: 14, scale: 0.965, filter: 'blur(8px)' }
+                    : { opacity: 0, y: 8 }
                 }
                 animate={
                   shouldReduceMotion
                     ? { opacity: 1 }
-                    : { opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }
+                    : { opacity: 1, y: 0 }
                 }
                 exit={
                   shouldReduceMotion
                     ? { opacity: 0 }
-                    : { opacity: 0, y: -10, scale: 0.97, filter: 'blur(8px)' }
+                    : { opacity: 0, y: -6 }
                 }
                 transition={{
-                  duration: 0.24,
+                  duration: 0.16,
                   ease: [0.22, 1, 0.36, 1],
                 }}
                 className="flex-1"

@@ -1558,12 +1558,31 @@ async function reconcileDeptMemberPermissions(env, deptId, usersList) {
   }
 }
 
+const SAFE_PROFILE_IMAGE_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
+const MAX_PROFILE_IMAGE_CHARS = 65536;
+const sanitizeProfileImage = (value) => {
+  if (value === null || value === "") return { ok: true, value: null };
+  if (typeof value !== "string") return { ok: false, error: "የመገለጫ ምስል ቅርጸት ትክክል አይደለም።" };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (trimmed.length > MAX_PROFILE_IMAGE_CHARS) {
+    return { ok: false, error: "የመገለጫ ምስሉ መጠን ከተፈቀደው ገደብ (48 KB) በልጧል። እባክዎ አነስ ያለ ምስል ይምረጡ።" };
+  }
+  if (!SAFE_PROFILE_IMAGE_RE.test(trimmed)) {
+    return { ok: false, error: "የሚፈቀዱ የመገለጫ ምስል አይነቶች WebP፣ JPEG እና PNG ብቻ ናቸው።" };
+  }
+  return { ok: true, value: trimmed };
+};
+
 const safeUser = (u, presenceMap = null, usersList = null) => {
   if (!u) return null;
   const { password, passwordHash, passwordSalt, ...rest } = u;
   const delegatedPermissions = (u.role === "dept_head" || u.role === "dept_member")
     ? (usersList ? computeEffectiveDelegatedPermissions(u, usersList) : sanitizeDelegatedPermissions(u.delegatedPermissions))
     : [];
+  const profileImage = (typeof rest.profileImage === "string" && rest.profileImage.length <= MAX_PROFILE_IMAGE_CHARS && SAFE_PROFILE_IMAGE_RE.test(rest.profileImage))
+    ? rest.profileImage
+    : null;
   return {
     ...rest,
     email: rest.email || null,
@@ -1572,6 +1591,7 @@ const safeUser = (u, presenceMap = null, usersList = null) => {
     tokenVersion: Number(rest.tokenVersion || 1),
     subDeptId: rest.subDeptId || null,
     delegatedPermissions,
+    profileImage,
     lastSeenAt: presenceMap?.[String(u.id)] || rest.lastSeenAt || null
   };
 };
@@ -2587,16 +2607,27 @@ async function decryptProviderConfigJson(env, raw) {
 }
 
 async function getTeleDriveConfig(env) {
-  let saved = null;
-  try { saved = await getDbSetting(env, "teledrive_config"); } catch {}
+  let dbSaved = null;
+  let kvSaved = null;
+  try { dbSaved = await getDbSetting(env, "teledrive_config"); } catch {}
+  try { kvSaved = parsePayload(await kvGet(env, "meta:teledrive_config")); } catch {}
+  let saved = dbSaved || kvSaved;
+  if (dbSaved && kvSaved) {
+    const dbHasSess = Boolean(dbSaved.apiId && dbSaved.apiHash && dbSaved.sessionString);
+    const kvHasSess = Boolean(kvSaved.apiId && kvSaved.apiHash && kvSaved.sessionString);
+    const dbTs = new Date(dbSaved.updatedAt || 0).getTime() || 0;
+    const kvTs = new Date(kvSaved.updatedAt || 0).getTime() || 0;
+    if (!dbHasSess && kvHasSess) {
+      saved = kvSaved;
+    } else if (kvHasSess && dbHasSess && kvTs > dbTs) {
+      saved = kvSaved;
+    }
+  }
   if (!saved && hasTiDbConfig(env)) {
     try {
       const spRows = await sql(env, "SELECT config_enc FROM storage_providers WHERE id = 'TELEDRIVE' LIMIT 1");
       if (spRows[0]?.config_enc) saved = await decryptProviderConfigJson(env, spRows[0].config_enc);
     } catch {}
-  }
-  if (!saved) {
-    try { saved = parsePayload(await kvGet(env, "meta:teledrive_config")); } catch {}
   }
   const settings = await getSystemSettings(env).catch(() => defaultSystemSettings());
   const tgCfg = await getTelegramConfig(env).catch(() => ({ botToken: "", chatId: "" }));
@@ -5130,6 +5161,12 @@ async function handler(request, env, ctx) {
     const salt = crypto.getRandomValues(new Uint8Array(16));
     const peppered = Boolean(env.PASSWORD_PEPPER);
     const calculatedGrade = gradeByAge(age);
+    let regProfileImage = null;
+    if (body.profileImage !== undefined) {
+      const imgCheck = sanitizeProfileImage(body.profileImage);
+      if (!imgCheck.ok) return err(imgCheck.error, 400);
+      regProfileImage = imgCheck.value;
+    }
     const user = {
       id, username, email,
       passwordHash: await hashPassword(env, password, salt, peppered),
@@ -5138,7 +5175,9 @@ async function handler(request, env, ctx) {
       mustChangePassword: false, tokenVersion: 1,
       age, educationLevel: String(body.educationLevel).trim(),
       assignedGrade: calculatedGrade, department: null, subject: null,
-      phone: body.phone ? String(body.phone).trim() : null, createdAt: now()
+      phone: body.phone ? String(body.phone).trim() : null,
+      profileImage: regProfileImage,
+      createdAt: now()
     };
     await put(env, "users", user);
 
@@ -6878,7 +6917,11 @@ async function handler(request, env, ctx) {
       ];
       if (rawApiId || rawApiHash || rawPhoneNumber || chatId) {
         const curTd = await getTeleDriveConfig(env);
-        const credsChanged = (rawApiId && rawApiId !== String(curTd.apiId || "")) || (rawApiHash && rawApiHash !== String(curTd.apiHash || ""));
+        const normApiId = (v) => String(v || "").trim().replace(/^0+/, "");
+        const normApiHash = (v) => String(v || "").trim().toLowerCase();
+        const credsChanged =
+          (rawApiId && normApiId(rawApiId) !== normApiId(curTd.apiId)) ||
+          (rawApiHash && normApiHash(rawApiHash) !== normApiHash(curTd.apiHash));
         const syncedTd = {
           enabled: curTd.enabled,
           edition: curTd.edition || "senapati484",
@@ -7843,16 +7886,38 @@ async function handler(request, env, ctx) {
     if (!allowedCaller) return err("ፈቃድ የለዎትም።", 403);
     const tdCfg = await getTeleDriveConfig(env);
     if (!tdCfg.hasMtproto) {
-      return json({ ok: true, connected: false, authExpired: false });
+      const missing = [];
+      if (!tdCfg.apiId) missing.push("API ID");
+      if (!tdCfg.apiHash) missing.push("API Hash");
+      if (!tdCfg.sessionString) missing.push("OTP Session");
+      const reason = !tdCfg.apiId
+        ? "MISSING_API_ID"
+        : !tdCfg.apiHash
+        ? "MISSING_API_HASH"
+        : "MISSING_SESSION";
+      return json({
+        ok: true,
+        connected: false,
+        authExpired: false,
+        reason,
+        message: `የTelegram Vault መረጃ በአገልጋዩ ላይ አልተሟላም (${missing.join("፣ ")})። እባክዎ በAdmin Settings → Telegram Vault OTP አረጋግጠው ያስቀምጡ።`
+      });
     }
-    const mtInvalid = (await isMtprotoSessionInvalid(env, tdCfg.sessionString)).invalid;
-    if (mtInvalid) {
-      return json({ ok: true, connected: false, authExpired: true });
+    const mtInvalidCheck = await isMtprotoSessionInvalid(env, tdCfg.sessionString);
+    if (mtInvalidCheck.invalid) {
+      return json({
+        ok: true,
+        connected: false,
+        authExpired: true,
+        reason: "SESSION_INVALID",
+        message: "የTelegram Vault (OTP) ክፍለ-ጊዜ ጊዜው አልፏል ወይም ተሰርዟል። እባክዎ በAdmin Settings → Telegram Vault እንደገና በOTP ይግቡ።"
+      });
     }
     return json({
       ok: true,
       connected: true,
       authExpired: false,
+      reason: "OK",
       apiId: Number(tdCfg.apiId),
       apiHash: tdCfg.apiHash,
       sessionString: tdCfg.sessionString,
@@ -8224,6 +8289,12 @@ async function handler(request, env, ctx) {
     } else return err("አዲስ አባል ወይም መምህር ለመመዝገብ ፈቃድ የለዎትም።", 403);
 
     const salt = crypto.getRandomValues(new Uint8Array(16)), peppered = Boolean(env.PASSWORD_PEPPER), id = await nextId(env, "users");
+    let newProfileImage = null;
+    if (body.profileImage !== undefined) {
+      const imgCheck = sanitizeProfileImage(body.profileImage);
+      if (!imgCheck.ok) return err(imgCheck.error, 400);
+      newProfileImage = imgCheck.value;
+    }
     const u = {
       id, username, email,
       passwordHash: await hashPassword(env, String(body.password), salt, peppered), passwordSalt: Array.from(salt), peppered,
@@ -8234,6 +8305,7 @@ async function handler(request, env, ctx) {
       subject: role === "teacher" && body.subject ? String(body.subject).trim() : null,
       phone: body.phone ? String(body.phone).trim() : null,
       delegatedPermissions,
+      profileImage: newProfileImage,
       createdAt: now()
     };
     await put(env, "users", u);
@@ -8294,6 +8366,11 @@ async function handler(request, env, ctx) {
       if (u.role !== "dept_head" && u.role !== "dept_member") u.delegatedPermissions = [];
     } else {
       for (const k of ["fullName", "educationLevel", "phone", "email"]) if (body[k] !== undefined) u[k] = body[k] ? String(body[k]).trim() : null;
+    }
+    if (body.profileImage !== undefined) {
+      const imgCheck = sanitizeProfileImage(body.profileImage);
+      if (!imgCheck.ok) return err(imgCheck.error, 400);
+      u.profileImage = imgCheck.value;
     }
     if (body.password) {
       const salt = crypto.getRandomValues(new Uint8Array(16)), peppered = Boolean(env.PASSWORD_PEPPER);

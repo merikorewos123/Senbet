@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowRightLeft,
+  Camera,
   Check,
   CheckCircle2,
   ClipboardCheck,
@@ -19,6 +20,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../../utils/api';
+import { compressProfileImage } from '../../utils/imageCompress';
+import { UserAvatar } from '../UserAvatar';
 import {
   copyTextToClipboard,
   DEFAULT_DEPARTMENTS,
@@ -108,6 +111,7 @@ export function AccountsAdminView({
   const [newPhone, setNewPhone] = useState('');
   const [newMustChangePwd, setNewMustChangePwd] = useState(false);
   const [newDelegatedPerms, setNewDelegatedPerms] = useState<DelegatedPermission[]>([]);
+  const [newProfileImage, setNewProfileImage] = useState<string | null>(null);
 
   // Inline Create New Department
   const [showCreateDeptInForm, setShowCreateDeptInForm] = useState(false);
@@ -275,6 +279,7 @@ export function AccountsAdminView({
         educationLevel: newEduLevel || null,
         phone: newPhone || null,
         mustChangePassword: newMustChangePwd,
+        profileImage: newProfileImage,
       };
 
       if (canManageAccounts) {
@@ -324,6 +329,7 @@ export function AccountsAdminView({
       setNewPhone('');
       setNewMustChangePwd(false);
       setNewDelegatedPerms([]);
+      setNewProfileImage(null);
       setShowCreate(false);
       setStatusMsg(`መለያው (${createdUser.fullName}) በተሳካ ሁኔታ ተፈጥሯል።`);
     } catch (err: any) {
@@ -361,6 +367,7 @@ export function AccountsAdminView({
             ? editingUser.subDeptId || null
             : null,
         phone: editingUser.phone,
+        ...(editingUser.profileImage !== undefined ? { profileImage: editingUser.profileImage } : {}),
       };
       if (editPassword.trim().length > 0) {
         payload.password = editPassword.trim();
@@ -735,12 +742,35 @@ export function AccountsAdminView({
         <div className="space-y-6">
           {showCreate && canCreate && (
             <form onSubmit={handleCreateUser} className="glass-card rounded-2xl p-6 space-y-4">
-              <div className="border-b border-white/15 pb-3">
+              <div className="border-b border-white/15 pb-3 flex flex-wrap items-center justify-between gap-3">
                 <h3 className="text-sm font-bold text-white">
                   {isDeptHead && !isMemberAdminHead
                     ? `ለ${getDepartmentLabel(currentUser.department, departments)} አዲስ አባል መመዝገቢያ`
                     : 'አዲስ መለያ መፍጠሪያ (መምህር፣ ጸሐፊ፣ ምክትል ሀላፊ፣ ሂሳብ ሹም፣ የክፍል ሀላፊ ወይም ተማሪ)'}
                 </h3>
+                <div className="flex items-center gap-2.5">
+                  <UserAvatar src={newProfileImage} name={newFullName || 'U'} size="sm" />
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20">
+                    <Camera className="h-3.5 w-3.5" />
+                    <span>{newProfileImage ? 'ፎቶ ቀይር' : 'ፎቶ ጨምር'}</span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!f) return;
+                        try {
+                          const dataUrl = await compressProfileImage(f, 160);
+                          setNewProfileImage(dataUrl);
+                        } catch (err: any) {
+                          setErrorMsg(err?.message || 'ምስል መጫን አልተቻለም።');
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -1106,8 +1136,13 @@ export function AccountsAdminView({
                       return (
                         <tr key={u.id} className="hover:bg-white/[0.04]">
                           <td className="px-4 py-3">
-                            <p className="font-semibold text-white">{u.fullName}</p>
-                            {u.phone && <p className="font-mono text-[11px] text-white/60">{u.phone}</p>}
+                            <div className="flex items-center gap-2.5">
+                              <UserAvatar src={u.profileImage} name={u.fullName} size="sm" />
+                              <div className="min-w-0">
+                                <p className="font-semibold text-white">{u.fullName}</p>
+                                {u.phone && <p className="font-mono text-[11px] text-white/60">{u.phone}</p>}
+                              </div>
+                            </div>
                           </td>
                           <td className="px-4 py-3 text-white/80">
                             <p>{ROLE_LABELS[u.role] || u.role}</p>
@@ -1530,6 +1565,45 @@ export function AccountsAdminView({
               >
                 <X className="h-4 w-4" />
               </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-white/15 bg-white/5 p-3">
+              <UserAvatar src={editingUser.profileImage} name={editingUser.fullName} size="lg" />
+              <div className="flex-1 min-w-0">
+                <p className="text-xs font-semibold text-white">የመገለጫ ፎቶ (Profile Image)</p>
+                <p className="text-[11px] text-white/60">በራስ-ሰር ተጨምቆ (≈5 KB) ይቀመጣል</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20">
+                  <Camera className="h-3.5 w-3.5" />
+                  <span>{editingUser.profileImage ? 'ፎቶ ቀይር' : 'ፎቶ ጨምር'}</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!f) return;
+                      try {
+                        const dataUrl = await compressProfileImage(f, 160);
+                        setEditingUser({ ...editingUser, profileImage: dataUrl });
+                      } catch (err: any) {
+                        setErrorMsg(err?.message || 'ምስል መጫን አልተቻለም።');
+                      }
+                    }}
+                  />
+                </label>
+                {editingUser.profileImage && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingUser({ ...editingUser, profileImage: null })}
+                    className="rounded-xl border border-rose-400/35 bg-rose-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/25"
+                  >
+                    አስወግድ
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

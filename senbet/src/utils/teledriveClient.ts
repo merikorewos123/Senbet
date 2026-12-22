@@ -913,10 +913,17 @@ let reconnectInFlight: Promise<BrowserTeleDriveState> | null = null;
 async function fetchSharedServerVaultSession(forMessage?: boolean): Promise<{
   payload: StoredVaultPayload | null;
   authExpired?: boolean;
+  error?: string;
+  reason?: string;
 }> {
   try {
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('senbet_auth_token') : null;
-    if (!token) return { payload: null };
+    if (!token) {
+      return {
+        payload: null,
+        error: 'የመግቢያ ማስመሰከሪያ (Auth Token) አልተገኘም። እባክዎ ገጹን አድሰው እንደገና ይግቡ።',
+      };
+    }
     const qs = forMessage ? '?forMessage=1' : '';
     const res = await fetch(`/api/files/teledrive/browser-session${qs}`, {
       headers: {
@@ -925,10 +932,49 @@ async function fetchSharedServerVaultSession(forMessage?: boolean): Promise<{
       },
       cache: 'no-store',
     });
-    if (!res.ok) return { payload: null };
-    const data = await res.json().catch(() => null);
-    if (!data || !data.connected || !data.sessionString || !data.apiId || !data.apiHash) {
-      return { payload: null, authExpired: Boolean(data?.authExpired) };
+    const rawText = await res.text().catch(() => '');
+    let data: any = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      if (res.status === 404) {
+        return {
+          payload: null,
+          error:
+            'የTelegram Vault session endpoint (/api/files/teledrive/browser-session) በተሰማራው Cloudflare Worker ላይ አልተገኘም (HTTP 404)። እባክዎ አዲሱን worker.js እና dist ወደ Cloudflare እንደገና ይጫኑ (Redeploy)።',
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return {
+          payload: null,
+          error:
+            String(data?.error || '') ||
+            `የTelegram Vault session ለማንበብ ፈቃድ የለዎትም (HTTP ${res.status})።`,
+        };
+      }
+      return {
+        payload: null,
+        error:
+          String(data?.error || '') ||
+          `የTelegram Vault session ከአገልጋዩ ማንበብ አልተቻለም (HTTP ${res.status})።`,
+      };
+    }
+    if (!data) {
+      return {
+        payload: null,
+        error: 'አገልጋዩ ለTelegram Vault session ትክክለኛ JSON ምላሽ አልሰጠም። እባክዎ Worker መዘመኑን ያረጋግጡ።',
+      };
+    }
+    if (!data.connected || !data.sessionString || !data.apiId || !data.apiHash) {
+      return {
+        payload: null,
+        authExpired: Boolean(data.authExpired),
+        reason: data.reason ? String(data.reason) : undefined,
+        error: data.message ? String(data.message) : undefined,
+      };
     }
     return {
       payload: {
@@ -944,20 +990,38 @@ async function fetchSharedServerVaultSession(forMessage?: boolean): Promise<{
         savedAt: Number(data.savedAt || Date.now()),
       },
     };
-  } catch {
-    return { payload: null };
+  } catch (err: any) {
+    return {
+      payload: null,
+      error: `ከአገልጋዩ የTelegram Vault session ለማምጣት የኔትወርክ ስህተት ተፈጥሯል: ${String(err?.message || err)}`,
+    };
   }
 }
 
 function hasValidKeyInSessionString(sessionStr: string): boolean {
+  const cleaned = String(sessionStr || '').trim();
+  if (!cleaned) return false;
   try {
-    const parsedSession = new StringSession(String(sessionStr || '').trim());
+    const parsedSession = new StringSession(cleaned);
+    const rawKey = (parsedSession as any)._key;
+    if (rawKey && rawKey.length >= 128) return true;
     const keyObj = (parsedSession as any).getAuthKey?.() || (parsedSession as any).authKey;
-    const keyBytes = keyObj?.getKey?.() || (parsedSession as any)._key;
-    return Boolean(keyBytes && keyBytes.length >= 128);
+    const keyBytes = keyObj?.getKey?.();
+    if (keyBytes && keyBytes.length >= 128) return true;
+  } catch {
+    // Fallback to raw base64 StringSession length verification below
+  }
+  try {
+    if (cleaned[0] === '1' && cleaned.length >= 300) {
+      const b64 = cleaned.slice(1).replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const bin = atob(padded);
+      return bin.length >= 260;
+    }
   } catch {
     return false;
   }
+  return false;
 }
 
 export async function reconnectBrowserTeleDriveSilent(
@@ -989,13 +1053,24 @@ export async function reconnectBrowserTeleDriveSilent(
       if (serverSnap.payload && hasValidKeyInSessionString(serverSnap.payload.sessionString)) {
         saved = serverSnap.payload;
         await saveEncryptedSession(userKey, saved).catch(() => {});
+      } else if (serverSnap.payload) {
+        return {
+          connected: false,
+          authExpired: true,
+          error: 'በአገልጋዩ የተቀመጠው የTelegram Session ቁልፍ ትክክል አይደለም። እባክዎ እንደገና በOTP ይግቡ።',
+        };
       } else if (serverSnap.authExpired) {
-        return { connected: false, authExpired: true };
+        return { connected: false, authExpired: true, error: serverSnap.error };
+      } else if (serverSnap.error) {
+        return { connected: false, error: serverSnap.error };
       }
     }
 
     if (!saved || !saved.sessionString || !saved.apiId || !saved.apiHash) {
-      return { connected: false };
+      return {
+        connected: false,
+        error: 'የTelegram Vault (OTP) Session በአገልጋዩ ላይ አልተገኘም። እባክዎ በAdmin Settings → Telegram Vault OTP አረጋግጠው ያስቀምጡ።',
+      };
     }
 
     const connectWithPayload = async (payload: StoredVaultPayload): Promise<BrowserTeleDriveState> => {

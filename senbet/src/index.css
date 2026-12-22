@@ -38,15 +38,15 @@
 
 @layer components {
   .glass-window {
-    @apply border border-white/25 bg-slate-950/38 backdrop-blur-2xl shadow-[0_28px_90px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.22)];
+    @apply border border-white/25 bg-slate-950/55 backdrop-blur-md shadow-[0_24px_70px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.2)];
   }
 
   .glass-card {
-    @apply border border-white/20 bg-slate-950/42 backdrop-blur-xl shadow-[0_12px_36px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.18)];
+    @apply border border-white/20 bg-slate-950/58 backdrop-blur-sm shadow-[0_10px_28px_rgba(0,0,0,0.22),inset_0_1px_0_rgba(255,255,255,0.16)];
   }
 
   .glass-dock {
-    @apply border border-white/25 bg-slate-950/55 backdrop-blur-2xl shadow-[0_14px_40px_rgba(0,0,0,0.38),inset_0_1px_0_rgba(255,255,255,0.25)];
+    @apply border border-white/25 bg-slate-950/65 backdrop-blur-md shadow-[0_12px_32px_rgba(0,0,0,0.34),inset_0_1px_0_rgba(255,255,255,0.22)];
   }
 
   .glass-input {

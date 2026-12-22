@@ -19,7 +19,6 @@ import type {
   TeleDriveEdition,
   TeleDrivePublicStatus,
 } from '../types';
-import { prepareUploadParts, isMediaFile, MAX_PART_BYTES } from './fileSplitter';
 
 const TOKEN_KEY = 'senbet_auth_token';
 
@@ -96,6 +95,24 @@ export function shouldAutoFallbackToPortal(err: unknown): boolean {
   );
 }
 
+const CACHEABLE_GET_PATHS = new Set([
+  '/api/departments',
+  '/api/public/overview',
+]);
+const GET_CACHE_TTL_MS = 20_000;
+const getResponseCache = new Map<string, { expiresAt: number; data: any }>();
+const inFlightGets = new Map<string, Promise<any>>();
+
+export function clearApiReadCache(pathPrefix?: string): void {
+  if (!pathPrefix) {
+    getResponseCache.clear();
+    return;
+  }
+  for (const key of getResponseCache.keys()) {
+    if (key.includes(pathPrefix)) getResponseCache.delete(key);
+  }
+}
+
 export async function apiFetch<T = any>(
   url: string,
   options: RequestInit & { retryOnTransient?: boolean } = {}
@@ -120,6 +137,26 @@ export async function apiFetch<T = any>(
   const canRetry = canRetryGet || retryOnTransient;
   const maxAttempts = canRetry ? 3 : 1;
 
+  // Invalidate cached GET reads on any state-changing mutation
+  if (!canRetryGet) {
+    getResponseCache.clear();
+  }
+
+  // Lightweight in-flight deduplication + short TTL cache for shared read-only metadata
+  const isCacheableRead = method === 'GET' && !fetchOptions.signal && CACHEABLE_GET_PATHS.has(url.split('?')[0]);
+  const cacheKey = `${token || 'anon'}::${url}`;
+  if (isCacheableRead) {
+    const cached = getResponseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+    const existing = inFlightGets.get(cacheKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+  }
+
+  const execute = async (): Promise<T> => {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let res: Response;
     try {
@@ -236,6 +273,22 @@ export async function apiFetch<T = any>(
   }
 
   throw new Error('የአገልጋዩ ምላሽ በትክክል አልተነበበም። እባክዎ እንደገና ይሞክሩ።');
+  };
+
+  if (!isCacheableRead) {
+    return execute();
+  }
+
+  const reqPromise = execute()
+    .then((result) => {
+      getResponseCache.set(cacheKey, { expiresAt: Date.now() + GET_CACHE_TTL_MS, data: result });
+      return result;
+    })
+    .finally(() => {
+      inFlightGets.delete(cacheKey);
+    });
+  inFlightGets.set(cacheKey, reqPromise);
+  return reqPromise;
 }
 
 export async function getSystemSettings(): Promise<SystemSettings> {
