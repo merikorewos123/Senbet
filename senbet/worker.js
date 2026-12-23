@@ -1559,14 +1559,14 @@ async function reconcileDeptMemberPermissions(env, deptId, usersList) {
 }
 
 const SAFE_PROFILE_IMAGE_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
-const MAX_PROFILE_IMAGE_CHARS = 65536;
+const MAX_PROFILE_IMAGE_CHARS = 21 * 1024 * 1024;
 const sanitizeProfileImage = (value) => {
   if (value === null || value === "") return { ok: true, value: null };
   if (typeof value !== "string") return { ok: false, error: "የመገለጫ ምስል ቅርጸት ትክክል አይደለም።" };
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, value: null };
   if (trimmed.length > MAX_PROFILE_IMAGE_CHARS) {
-    return { ok: false, error: "የመገለጫ ምስሉ መጠን ከተፈቀደው ገደብ (48 KB) በልጧል። እባክዎ አነስ ያለ ምስል ይምረጡ።" };
+    return { ok: false, error: "የመገለጫ ምስሉ መጠን ከተፈቀደው ገደብ (15 MB) በልጧል። እባክዎ አነስ ያለ ምስል ይምረጡ።" };
   }
   if (!SAFE_PROFILE_IMAGE_RE.test(trimmed)) {
     return { ok: false, error: "የሚፈቀዱ የመገለጫ ምስል አይነቶች WebP፣ JPEG እና PNG ብቻ ናቸው።" };

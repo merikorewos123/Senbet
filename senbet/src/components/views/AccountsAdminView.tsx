@@ -1571,7 +1571,7 @@ export function AccountsAdminView({
               <UserAvatar src={editingUser.profileImage} name={editingUser.fullName} size="lg" />
               <div className="flex-1 min-w-0">
                 <p className="text-xs font-semibold text-white">የመገለጫ ፎቶ (Profile Image)</p>
-                <p className="text-[11px] text-white/60">በራስ-ሰር ተጨምቆ (≈5 KB) ይቀመጣል</p>
+                <p className="text-[11px] text-white/60">ያለምንም መጭመቅ በዋናው ከፍተኛ ጥራት (Ultra Quality) ይቀመጣል</p>
               </div>
               <div className="flex items-center gap-2">
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-white/20">

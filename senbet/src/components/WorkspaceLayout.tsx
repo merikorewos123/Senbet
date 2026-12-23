@@ -842,7 +842,7 @@ export function WorkspaceLayout({
                   <div className="min-w-0">
                     <p className="font-bold text-white">የመገለጫ ፎቶዎን ያክሉ (ለሁሉም ተጠቃሚዎች አስፈላጊ ነው)</p>
                     <p className="text-[11px] text-sky-100/80">
-                      እባክዎ አጭር እና ቀላል የመገለጫ ፎቶ ይጫኑ። በራስ-ሰር ተጨምቆ (≈5 KB) በፍጥነት ይከፈታል።
+                      እባክዎ የመገለጫ ፎቶ ይጫኑ። ያለምንም መጭመቅ በዋናው ከፍተኛ ጥራት (Ultra Quality) ይቀመጣል።
                     </p>
                     {quickAvatarError && (
                       <p className="mt-1 text-[11px] font-semibold text-rose-200">{quickAvatarError}</p>
