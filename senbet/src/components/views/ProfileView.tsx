@@ -4,6 +4,7 @@ import { apiFetch, setStoredToken } from '../../utils/api';
 import { compressProfileImage } from '../../utils/imageCompress';
 import { formatEthiopianDate, getDepartmentLabel, getGradeLabel, ROLE_LABELS } from '../../utils/school';
 import { UserAvatar } from '../UserAvatar';
+import { ActiveSessionsSection } from '../ActiveSessionsSection';
 import type { SystemSettings, UserRecord } from '../../types';
 
 interface ProfileViewProps {
@@ -353,6 +354,12 @@ export function ProfileView({ currentUser, systemSettings, onProfileUpdated }: P
           </button>
         </div>
       </form>
+
+      <ActiveSessionsSection
+        currentUser={currentUser}
+        systemSettings={systemSettings}
+        onProfileUpdated={onProfileUpdated}
+      />
     </div>
   );
 }

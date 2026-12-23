@@ -4,7 +4,7 @@
  */
 
 import React, { Suspense, useEffect, useState } from 'react';
-import { apiFetch, getStoredToken, setStoredToken } from './utils/api';
+import { apiFetch, getStoredToken, SESSION_EXPIRED_EVENT, setStoredToken } from './utils/api';
 import { getBrowserConnectionInfo } from './utils/connectionHistory';
 import { isSaveDataMode } from './utils/network';
 import { isStudentRegistrationUrl } from './utils/school';
@@ -33,6 +33,7 @@ export default function App() {
   const [systemSettings, setSystemSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [showWelcomeOverlay, setShowWelcomeOverlay] = useState(false);
+  const [authNotice, setAuthNotice] = useState('');
   const [saveData] = useState(() => isSaveDataMode());
   const [connectionInfo] = useState(() => getBrowserConnectionInfo());
   const [forcePublicRegister, setForcePublicRegister] = useState(() => isStudentRegistrationUrl());
@@ -86,6 +87,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onSessionExpired = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      setShowWelcomeOverlay(false);
+      setStoredToken(null);
+      setUser(null);
+      setAuthNotice(
+        detail?.message ||
+          'የመግቢያ ክፍለ-ጊዜዎ ተዘግቷል ወይም ጊዜው አብቅቷል። እባክዎ እንደገና ይግቡ።'
+      );
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+  }, []);
+
+  useEffect(() => {
     const token = getStoredToken();
     if (!token) {
       setCheckingAuth(false);
@@ -111,6 +128,7 @@ export default function App() {
       // ignore
     }
     setShowWelcomeOverlay(false);
+    setAuthNotice('');
     setStoredToken(null);
     setUser(null);
   }
@@ -143,6 +161,7 @@ export default function App() {
         <PublicPortal
           lastConnectionAt={connectionInfo.previousConnectionAt}
           loggedInUser={user}
+          sessionNotice={authNotice}
           onExitRegistration={
             user
               ? () => {
@@ -155,6 +174,7 @@ export default function App() {
           }
           onAuthenticated={(u, settings, options) => {
             setForcePublicRegister(false);
+            setAuthNotice('');
             if (typeof window !== 'undefined' && isStudentRegistrationUrl()) {
               window.history.replaceState(null, '', '/');
             }

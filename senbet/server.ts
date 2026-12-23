@@ -1940,6 +1940,7 @@ function safeUser(u: any) {
     subDeptId: rest.subDeptId || null,
     delegatedPermissions,
     profileImage,
+    sessionExpireDays: [30, 90, 180].includes(Number(rest.sessionExpireDays)) ? Number(rest.sessionExpireDays) : 90,
     lastSeenAt: rest.lastSeenAt || null,
   };
 }
@@ -2060,7 +2061,7 @@ function defaultDeptPermission(deptId: string) {
 
 const store = {
   users: new Map<number, any>(),
-  sessions: new Map<string, { id: string; token: string; userId: number; tokenVersion: number; createdAt: string }>(),
+  sessions: new Map<string, { id: string; token: string; sessionId?: string; userId: number; tokenVersion: number; createdAt: string }>(),
   departments: new Map<string, any>(),
   subDepartments: new Map<string, any>(),
   deptPermissions: new Map<string, any>(),
@@ -2273,13 +2274,115 @@ async function seedDatabase() {
   seq.users = 1;
 }
 
-function makeToken(user: any): string {
+const SESSION_EXPIRE_OPTIONS = [30, 90, 180];
+const DEFAULT_SESSION_EXPIRE_DAYS = 90;
+const SESSION_LAST_ACTIVE_THROTTLE_MS = 5 * 60 * 1000;
+
+interface UserSessionRow {
+  id: string;
+  user_id: string;
+  device_name: string;
+  device_type: 'mobile' | 'tablet' | 'desktop';
+  browser_name: string;
+  ip_address: string;
+  location: string;
+  created_at: string;
+  last_active_at: string;
+  revoked_at: string | null;
+}
+
+const userSessionsStore = new Map<string, UserSessionRow>();
+
+function sanitizeSessionExpireDays(val: unknown): number {
+  const n = Number(val);
+  return SESSION_EXPIRE_OPTIONS.includes(n) ? n : DEFAULT_SESSION_EXPIRE_DAYS;
+}
+
+function parseClientDeviceMeta(req?: Request) {
+  const ua = String(req?.headers?.['user-agent'] || '');
+  let device_type: 'mobile' | 'tablet' | 'desktop' = 'desktop';
+  if (/ipad|tablet|playbook|silk|(android(?!.*mobile))/i.test(ua)) {
+    device_type = 'tablet';
+  } else if (/mobile|iphone|ipod|android|blackberry|iemobile|opera mini/i.test(ua)) {
+    device_type = 'mobile';
+  }
+
+  let browser_name = 'Browser';
+  if (/Edg\//i.test(ua)) browser_name = 'Microsoft Edge';
+  else if (/OPR\/|Opera/i.test(ua)) browser_name = 'Opera';
+  else if (/SamsungBrowser/i.test(ua)) browser_name = 'Samsung Internet';
+  else if (/Firefox\/|FxiOS/i.test(ua)) browser_name = 'Firefox';
+  else if (/Chrome\/|CriOS/i.test(ua)) browser_name = 'Chrome';
+  else if (/Safari\//i.test(ua)) browser_name = 'Safari';
+
+  let os_name = 'Unknown OS';
+  if (/iPhone/i.test(ua)) os_name = 'iPhone';
+  else if (/iPad/i.test(ua)) os_name = 'iPad';
+  else if (/Android/i.test(ua)) os_name = 'Android';
+  else if (/Windows NT/i.test(ua)) os_name = 'Windows';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os_name = 'macOS';
+  else if (/CrOS/i.test(ua)) os_name = 'ChromeOS';
+  else if (/Linux/i.test(ua)) os_name = 'Linux';
+
+  const device_name = `${browser_name} on ${os_name}`.slice(0, 120);
+  const ipHeader = String(req?.headers?.['cf-connecting-ip'] || req?.headers?.['x-forwarded-for'] || req?.ip || 'Unknown');
+  const ip_address = (ipHeader.split(',')[0] || 'Unknown').trim().slice(0, 45) || 'Unknown';
+  const city = String(req?.headers?.['cf-ipcity'] || '').trim();
+  const country = String(req?.headers?.['cf-ipcountry'] || '').trim();
+  const location = ([city, country].filter(Boolean).join(', ') || 'Unknown').slice(0, 100);
+
+  return { device_name, device_type, browser_name: browser_name.slice(0, 60), ip_address, location };
+}
+
+function makeSessionId(): string {
+  return crypto.randomBytes(18).toString('base64url');
+}
+
+function revokeUserSessionRowLocal(sessionId: string, userId: number | string) {
+  const row = userSessionsStore.get(sessionId);
+  if (row && String(row.user_id) === String(userId) && !row.revoked_at) {
+    row.revoked_at = now();
+    userSessionsStore.set(sessionId, row);
+  }
+  for (const [token, s] of store.sessions.entries()) {
+    if (String(s.userId) === String(userId) && String(s.sessionId) === String(sessionId)) {
+      store.sessions.delete(token);
+    }
+  }
+}
+
+function makeToken(user: any, req?: Request): string {
   const token = crypto.randomBytes(24).toString('hex');
-  store.sessions.set(token, { id: token, token, userId: user.id, tokenVersion: Number(user.tokenVersion || 1), createdAt: now() });
+  const sessionId = makeSessionId();
+  const ts = now();
+  const meta = parseClientDeviceMeta(req);
+  userSessionsStore.set(sessionId, {
+    id: sessionId,
+    user_id: String(user.id),
+    ...meta,
+    created_at: ts,
+    last_active_at: ts,
+    revoked_at: null,
+  });
+  store.sessions.set(token, {
+    id: token,
+    token,
+    sessionId,
+    userId: user.id,
+    tokenVersion: Number(user.tokenVersion || 1),
+    createdAt: ts,
+  });
   return token;
 }
 
 function invalidateUserSessions(userId: number) {
+  const ts = now();
+  for (const [sid, row] of userSessionsStore.entries()) {
+    if (String(row.user_id) === String(userId) && !row.revoked_at) {
+      row.revoked_at = ts;
+      userSessionsStore.set(sid, row);
+    }
+  }
   for (const [token, s] of store.sessions.entries()) {
     if (s.userId === userId) store.sessions.delete(token);
   }
@@ -3202,6 +3305,7 @@ const uploadMiddleware = multer({
 interface AuthedRequest extends Request {
   actor?: any;
   authToken?: string;
+  sessionId?: string;
 }
 
 function asyncHandler(
@@ -3221,7 +3325,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   }
   const session = store.sessions.get(token);
   const user = session ? store.users.get(session.userId) : null;
-  if (!user) {
+  if (!session || !user) {
     res.status(401).json({ error: 'የመግቢያ ጊዜዎ አብቅቷል፤ እባክዎ እንደገና ይግቡ።' });
     return;
   }
@@ -3231,11 +3335,49 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   }
   if (session?.tokenVersion && Number(user.tokenVersion || 1) !== Number(session.tokenVersion)) {
     store.sessions.delete(token);
+    if (session.sessionId) revokeUserSessionRowLocal(session.sessionId, user.id);
     res.status(401).json({ error: 'የይለፍ ቃልዎ ስለተቀየረ እባክዎ እንደገና ይግቡ።' });
     return;
   }
+  let sessionId = session.sessionId ? String(session.sessionId) : '';
+  if (!sessionId) {
+    // Gracefully bind legacy pre-upgrade token once
+    sessionId = makeSessionId();
+    const ts = session.createdAt || now();
+    const meta = parseClientDeviceMeta(req);
+    userSessionsStore.set(sessionId, {
+      id: sessionId,
+      user_id: String(user.id),
+      ...meta,
+      created_at: ts,
+      last_active_at: now(),
+      revoked_at: null,
+    });
+    session.sessionId = sessionId;
+    store.sessions.set(token, session);
+  }
+  const sessionRow = userSessionsStore.get(sessionId);
+  if (!sessionRow || String(sessionRow.user_id) !== String(user.id) || sessionRow.revoked_at) {
+    store.sessions.delete(token);
+    res.status(401).json({ error: 'ይህ የመግቢያ ክፍለ-ጊዜ ተዘግቷል፤ እባክዎ እንደገና ይግቡ።' });
+    return;
+  }
+  const expireDays = sanitizeSessionExpireDays(user.sessionExpireDays);
+  const lastActiveMs = new Date(sessionRow.last_active_at || sessionRow.created_at || 0).getTime();
+  if (Number.isFinite(lastActiveMs) && Date.now() - lastActiveMs > expireDays * 86_400_000) {
+    sessionRow.revoked_at = now();
+    userSessionsStore.set(sessionId, sessionRow);
+    store.sessions.delete(token);
+    res.status(401).json({ error: 'የመግቢያ ጊዜዎ አብቅቷል፤ እባክዎ እንደገና ይግቡ።' });
+    return;
+  }
+  if (!Number.isFinite(lastActiveMs) || Date.now() - lastActiveMs >= SESSION_LAST_ACTIVE_THROTTLE_MS) {
+    sessionRow.last_active_at = now();
+    userSessionsStore.set(sessionId, sessionRow);
+  }
   req.actor = user;
   req.authToken = token;
+  req.sessionId = sessionId;
   next();
 }
 
@@ -3513,7 +3655,7 @@ app.post('/api/auth/register-student', asyncHandler(async (req, res) => {
     return;
   }
 
-  const token = makeToken(user);
+  const token = makeToken(user, req);
   res.status(201).json({ token, user: safeUser(user) });
 }));
 
@@ -3540,7 +3682,7 @@ app.post('/api/auth/login', asyncHandler(async (req, res) => {
     return;
   }
   touchUserPresenceServer(u, true);
-  res.json({ token: makeToken(u), user: safeUser(u) });
+  res.json({ token: makeToken(u, req), user: safeUser(u) });
 }));
 
 app.post('/api/auth/forgot-password', asyncHandler(async (req, res) => {
@@ -3694,14 +3836,105 @@ app.post('/api/auth/change-password', requireAuth, asyncHandler(async (req: Auth
   delete actor.password;
   store.users.set(actor.id, actor);
   invalidateUserSessions(actor.id);
-  const newToken = makeToken(actor);
+  const newToken = makeToken(actor, req);
   recordAuditLog(actor, 'AUTH_PASSWORD_CHANGE', 'user', actor.id, 'Self password change', traceId);
   res.json({ ok: true, token: newToken, user: safeUser(actor) });
 }));
 
 app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  if (req.sessionId) revokeUserSessionRowLocal(req.sessionId, req.actor.id);
   if (req.authToken) store.sessions.delete(req.authToken);
   res.json({ ok: true });
+});
+
+// Multi-Device Active Sessions Management
+app.get('/api/sessions', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const expireDays = sanitizeSessionExpireDays(actor.sessionExpireDays);
+  const cutoffMs = Date.now() - expireDays * 86_400_000;
+  const sessions = Array.from(userSessionsStore.values())
+    .filter((r) => {
+      if (String(r.user_id) !== String(actor.id) || r.revoked_at) return false;
+      const ms = new Date(r.last_active_at || r.created_at || 0).getTime();
+      return !Number.isFinite(ms) || ms >= cutoffMs;
+    })
+    .map((r) => ({
+      id: String(r.id),
+      device_name: r.device_name || 'Unknown Device',
+      device_type: r.device_type || 'desktop',
+      browser_name: r.browser_name || 'Browser',
+      ip_address: r.ip_address || 'Unknown',
+      location: r.location || 'Unknown',
+      created_at: r.created_at,
+      last_active_at: r.last_active_at,
+      is_current: Boolean(req.sessionId && String(r.id) === String(req.sessionId)),
+    }))
+    .sort((x, y) =>
+      x.is_current === y.is_current
+        ? new Date(y.last_active_at || 0).getTime() - new Date(x.last_active_at || 0).getTime()
+        : x.is_current
+          ? -1
+          : 1
+    );
+  res.json({ sessions, expireDays, currentSessionId: req.sessionId || null });
+});
+
+const handleUpdateSessionSettings = (req: AuthedRequest, res: Response) => {
+  const reqDays = Number(req.body?.expireDays);
+  if (!SESSION_EXPIRE_OPTIONS.includes(reqDays)) {
+    res.status(400).json({ error: 'ትክክለኛ የመግቢያ ጊዜ ገደብ ይምረጡ (30፣ 90 ወይም 180 ቀን)።' });
+    return;
+  }
+  req.actor.sessionExpireDays = reqDays;
+  store.users.set(req.actor.id, req.actor);
+  res.json({ ok: true, expireDays: reqDays, user: safeUser(req.actor) });
+};
+app.patch('/api/sessions/settings', requireAuth, handleUpdateSessionSettings);
+app.put('/api/sessions/settings', requireAuth, handleUpdateSessionSettings);
+
+app.delete('/api/sessions/others', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const ts = now();
+  let revokedCount = 0;
+  for (const [sid, r] of userSessionsStore.entries()) {
+    if (String(r.user_id) === String(actor.id) && !r.revoked_at && String(sid) !== String(req.sessionId || '')) {
+      r.revoked_at = ts;
+      userSessionsStore.set(sid, r);
+      revokedCount++;
+    }
+  }
+  for (const [token, s] of store.sessions.entries()) {
+    if (String(s.userId) === String(actor.id) && token !== req.authToken && (!req.sessionId || s.sessionId !== req.sessionId)) {
+      store.sessions.delete(token);
+    }
+  }
+  recordAuditLog(actor, 'SESSION_REVOKE_OTHERS', 'user', actor.id, `Revoked ${revokedCount} other sessions`, makeTraceId());
+  res.json({ ok: true, revokedCount });
+});
+
+app.delete('/api/sessions/:id', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const targetSessionId = String(req.params.id || '');
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(targetSessionId)) {
+    res.status(400).json({ error: 'ትክክለኛ ያልሆነ የመግቢያ መለያ።' });
+    return;
+  }
+  const targetRow = userSessionsStore.get(targetSessionId);
+  if (!targetRow || String(targetRow.user_id) !== String(actor.id) || targetRow.revoked_at) {
+    res.status(404).json({ error: 'የመግቢያ ክፍለ-ጊዜው አልተገኘም።' });
+    return;
+  }
+  revokeUserSessionRowLocal(targetSessionId, actor.id);
+  const currentRevoked = Boolean(req.sessionId && targetSessionId === String(req.sessionId));
+  recordAuditLog(
+    actor,
+    'SESSION_REVOKE',
+    'user_session',
+    targetSessionId,
+    currentRevoked ? 'Revoked current session' : 'Revoked other device session',
+    makeTraceId()
+  );
+  res.json({ ok: true, revokedId: targetSessionId, currentRevoked });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {

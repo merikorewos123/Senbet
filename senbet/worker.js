@@ -439,7 +439,8 @@ const DDL = [
   "CREATE TABLE IF NOT EXISTS message_recipients (id VARCHAR(64) NOT NULL PRIMARY KEY, message_id VARCHAR(64) NOT NULL, recipient_id VARCHAR(64) NOT NULL, recipient_role_snapshot VARCHAR(32) NOT NULL, delivery_status VARCHAR(20) NOT NULL DEFAULT 'UNREAD', read_at DATETIME NULL, acknowledged_at DATETIME NULL, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, UNIQUE KEY uq_msg_recip (message_id, recipient_id), INDEX idx_recip_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS recipient_inbox_index (recipient_id VARCHAR(64) NOT NULL, message_id VARCHAR(64) NOT NULL, message_shard_id VARCHAR(64) NOT NULL, msg_kind VARCHAR(16) NOT NULL DEFAULT 'MESSAGE', target_mode VARCHAR(24) NOT NULL DEFAULT 'DIRECT_USERS', target_value VARCHAR(255) NULL, sender_id VARCHAR(64) NOT NULL, is_unread TINYINT(1) NOT NULL DEFAULT 1, recipient_deleted_at DATETIME NULL, created_at DATETIME NOT NULL, PRIMARY KEY (recipient_id, message_id), INDEX idx_rii_inbox (recipient_id, recipient_deleted_at, created_at DESC)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
   "CREATE TABLE IF NOT EXISTS storage_providers (id VARCHAR(32) NOT NULL PRIMARY KEY, display_name VARCHAR(128) NOT NULL, is_enabled TINYINT(1) NOT NULL DEFAULT 1, is_default TINYINT(1) NOT NULL DEFAULT 0, priority_order INT NOT NULL DEFAULT 10, max_file_bytes BIGINT NOT NULL DEFAULT 73400320, retention_policy VARCHAR(32) NOT NULL DEFAULT 'TEMP_21_DAYS', endpoint_url VARCHAR(512) NULL, config_enc LONGTEXT NULL, updated_by VARCHAR(191) NULL, updated_at DATETIME NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
-  "CREATE TABLE IF NOT EXISTS dept_storage_permissions (dept_id VARCHAR(64) NOT NULL, provider_id VARCHAR(32) NOT NULL, allowed TINYINT(1) NOT NULL DEFAULT 1, updated_at DATETIME NULL, PRIMARY KEY (dept_id, provider_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+  "CREATE TABLE IF NOT EXISTS dept_storage_permissions (dept_id VARCHAR(64) NOT NULL, provider_id VARCHAR(32) NOT NULL, allowed TINYINT(1) NOT NULL DEFAULT 1, updated_at DATETIME NULL, PRIMARY KEY (dept_id, provider_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+  "CREATE TABLE IF NOT EXISTS user_sessions (id VARCHAR(64) NOT NULL PRIMARY KEY, user_id VARCHAR(191) NOT NULL, device_name VARCHAR(120) NOT NULL, device_type VARCHAR(20) NOT NULL, browser_name VARCHAR(60) NOT NULL, ip_address VARCHAR(45) NOT NULL, location VARCHAR(100) NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, last_active_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, revoked_at TIMESTAMP NULL, KEY idx_us_user_revoked (user_id, revoked_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
 ];
 
 const SHARD_DDL = [DDL[0], DDL[1], DDL[2], DDL[3], DDL[4], DDL[20], DDL[21]];
@@ -1592,6 +1593,7 @@ const safeUser = (u, presenceMap = null, usersList = null) => {
     subDeptId: rest.subDeptId || null,
     delegatedPermissions,
     profileImage,
+    sessionExpireDays: [30, 90, 180].includes(Number(rest.sessionExpireDays)) ? Number(rest.sessionExpireDays) : 90,
     lastSeenAt: presenceMap?.[String(u.id)] || rest.lastSeenAt || null
   };
 };
@@ -1665,9 +1667,216 @@ async function sha256Hex(value) {
   return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function makeToken(env, user) {
+const SESSION_EXPIRE_OPTIONS = [30, 90, 180];
+const DEFAULT_SESSION_EXPIRE_DAYS = 90;
+const SESSION_LAST_ACTIVE_THROTTLE_MS = 5 * 60 * 1000;
+
+function sanitizeSessionExpireDays(val) {
+  const n = Number(val);
+  return SESSION_EXPIRE_OPTIONS.includes(n) ? n : DEFAULT_SESSION_EXPIRE_DAYS;
+}
+
+function parseClientDeviceMeta(req) {
+  const ua = String(req?.headers?.get?.("user-agent") || "").slice(0, 512);
+  let deviceType = "desktop";
+  if (/iPad|Tablet|PlayBook|Silk|(Android(?!.*Mobile))/i.test(ua)) deviceType = "tablet";
+  else if (/Mobile|iPhone|iPod|Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua)) deviceType = "mobile";
+
+  let osName = "Unknown OS";
+  if (/iPhone/i.test(ua)) osName = "iPhone";
+  else if (/iPad/i.test(ua)) osName = "iPad";
+  else if (/Android/i.test(ua)) osName = deviceType === "tablet" ? "Android Tablet" : "Android Phone";
+  else if (/Windows NT/i.test(ua)) osName = "Windows PC";
+  else if (/Macintosh|Mac OS X/i.test(ua)) osName = "Mac";
+  else if (/CrOS/i.test(ua)) osName = "Chromebook";
+  else if (/Linux/i.test(ua)) osName = "Linux PC";
+
+  let browserName = "Browser";
+  if (/Telegram/i.test(ua)) browserName = "Telegram";
+  else if (/EdgA?|Edge\//i.test(ua)) browserName = "Edge";
+  else if (/OPR\/|Opera/i.test(ua)) browserName = "Opera";
+  else if (/SamsungBrowser/i.test(ua)) browserName = "Samsung Internet";
+  else if (/Firefox|FxiOS/i.test(ua)) browserName = "Firefox";
+  else if (/CriOS|Chrome\//i.test(ua)) browserName = "Chrome";
+  else if (/Safari\//i.test(ua)) browserName = "Safari";
+
+  const deviceName = `${osName} · ${browserName}`.slice(0, 120);
+  const rawIp = req?.headers?.get?.("cf-connecting-ip")
+    || String(req?.headers?.get?.("x-forwarded-for") || "").split(",")[0].trim()
+    || "Unknown";
+  const ipAddress = String(rawIp || "Unknown").slice(0, 45);
+
+  const cf = req?.cf || null;
+  const city = String(cf?.city || req?.headers?.get?.("cf-ipcity") || "").trim();
+  const country = String(cf?.country || req?.headers?.get?.("cf-ipcountry") || "").trim();
+  let location = "Unknown";
+  if (city && country && country !== "XX") location = `${city}, ${country}`;
+  else if (country && country !== "XX") location = country;
+  else if (city) location = city;
+  location = location.slice(0, 100);
+
+  return { deviceName, deviceType, browserName: browserName.slice(0, 60), ipAddress, location };
+}
+
+function makeSessionId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16))).map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+function sqlDateToIso(val) {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString();
+  const s = String(val).trim();
+  if (!s) return null;
+  if (s.includes("T")) {
+    const d = new Date(s);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const d = new Date(s.replace(" ", "T") + "Z");
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+async function createUserSessionRow(env, user, req) {
+  const sessionId = makeSessionId();
+  const meta = parseClientDeviceMeta(req);
+  const tsIso = now();
+  const tsSql = sqlDateTime(tsIso);
+  if (hasTiDbConfig(env)) {
+    try {
+      await sql(
+        env,
+        "INSERT INTO user_sessions (id, user_id, device_name, device_type, browser_name, ip_address, location, created_at, last_active_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        [sessionId, String(user.id), meta.deviceName, meta.deviceType, meta.browserName, meta.ipAddress, meta.location, tsSql, tsSql]
+      );
+      return { id: sessionId, user_id: String(user.id), ...meta, created_at: tsIso, last_active_at: tsIso, revoked_at: null };
+    } catch {}
+  }
+  const row = {
+    id: sessionId,
+    user_id: String(user.id),
+    device_name: meta.deviceName,
+    device_type: meta.deviceType,
+    browser_name: meta.browserName,
+    ip_address: meta.ipAddress,
+    location: meta.location,
+    created_at: tsIso,
+    last_active_at: tsIso,
+    revoked_at: null
+  };
+  await kvPut(env, `user_session:${sessionId}`, JSON.stringify(row)).catch(() => {});
+  const listKey = `user_sessions_idx:${user.id}`;
+  const existingIds = parsePayload(await kvGet(env, listKey)) || [];
+  if (Array.isArray(existingIds) && !existingIds.includes(sessionId)) {
+    await kvPut(env, listKey, JSON.stringify([sessionId, ...existingIds].slice(0, 100))).catch(() => {});
+  }
+  return row;
+}
+
+async function getUserSessionRow(env, sessionId) {
+  if (!sessionId) return null;
+  if (hasTiDbConfig(env)) {
+    try {
+      const rows = await sql(
+        env,
+        "SELECT id, user_id, device_name, device_type, browser_name, ip_address, location, created_at, last_active_at, revoked_at FROM user_sessions WHERE id = ? LIMIT 1",
+        [String(sessionId)]
+      );
+      if (rows[0]) {
+        return {
+          ...rows[0],
+          created_at: sqlDateToIso(rows[0].created_at),
+          last_active_at: sqlDateToIso(rows[0].last_active_at),
+          revoked_at: sqlDateToIso(rows[0].revoked_at)
+        };
+      }
+      return null;
+    } catch {}
+  }
+  return parsePayload(await kvGet(env, `user_session:${sessionId}`));
+}
+
+async function listActiveUserSessionRows(env, userId, expireDays) {
+  const cutoffMs = Date.now() - sanitizeSessionExpireDays(expireDays) * 86400_000;
+  let rows = [];
+  if (hasTiDbConfig(env)) {
+    try {
+      const dbRows = await sql(
+        env,
+        "SELECT id, user_id, device_name, device_type, browser_name, ip_address, location, created_at, last_active_at, revoked_at FROM user_sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_active_at DESC",
+        [String(userId)]
+      );
+      rows = dbRows.map((r) => ({
+        ...r,
+        created_at: sqlDateToIso(r.created_at),
+        last_active_at: sqlDateToIso(r.last_active_at),
+        revoked_at: sqlDateToIso(r.revoked_at)
+      }));
+    } catch {}
+  } else {
+    const ids = parsePayload(await kvGet(env, `user_sessions_idx:${userId}`)) || [];
+    if (Array.isArray(ids)) {
+      const fetched = await Promise.all(ids.map((id) => kvGet(env, `user_session:${id}`).then(parsePayload).catch(() => null)));
+      rows = fetched.filter((r) => r && String(r.user_id) === String(userId) && !r.revoked_at);
+    }
+  }
+  return rows.filter((r) => {
+    const t = new Date(r.last_active_at || r.created_at || 0).getTime();
+    return Number.isFinite(t) && t >= cutoffMs;
+  });
+}
+
+async function touchUserSessionRow(env, sessionRow) {
+  if (!sessionRow?.id) return;
+  const prevMs = new Date(sessionRow.last_active_at || 0).getTime() || 0;
+  const nowMs = Date.now();
+  if (nowMs - prevMs < SESSION_LAST_ACTIVE_THROTTLE_MS) return;
+  const tsIso = now();
+  const tsSql = sqlDateTime(tsIso);
+  if (hasTiDbConfig(env)) {
+    await sql(env, "UPDATE user_sessions SET last_active_at = ? WHERE id = ? AND revoked_at IS NULL", [tsSql, String(sessionRow.id)]).catch(() => {});
+  } else {
+    await kvPut(env, `user_session:${sessionRow.id}`, JSON.stringify({ ...sessionRow, last_active_at: tsIso })).catch(() => {});
+  }
+}
+
+async function revokeUserSessionRow(env, sessionId, userId = null) {
+  if (!sessionId) return false;
+  const tsIso = now();
+  const tsSql = sqlDateTime(tsIso);
+  if (hasTiDbConfig(env)) {
+    try {
+      if (userId != null) {
+        await sql(env, "UPDATE user_sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL", [tsSql, String(sessionId), String(userId)]);
+      } else {
+        await sql(env, "UPDATE user_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", [tsSql, String(sessionId)]);
+      }
+    } catch {}
+  } else {
+    const existing = parsePayload(await kvGet(env, `user_session:${sessionId}`));
+    if (existing && (userId == null || String(existing.user_id) === String(userId))) {
+      await kvPut(env, `user_session:${sessionId}`, JSON.stringify({ ...existing, revoked_at: tsIso })).catch(() => {});
+    }
+  }
+  const allSessions = await all(env, "sessions").catch(() => []);
+  for (const s of allSessions) {
+    if (s && s.sessionId === sessionId && (userId == null || String(s.userId) === String(userId))) {
+      await remove(env, "sessions", s.token);
+    }
+  }
+  return true;
+}
+
+async function makeToken(env, user, req = null) {
   const token = Array.from(crypto.getRandomValues(new Uint8Array(24))).map((x) => x.toString(16).padStart(2, "0")).join("");
-  await put(env, "sessions", { id: token, token, userId: user.id, tokenVersion: Number(user.tokenVersion || 1), createdAt: now() });
+  const userSess = await createUserSessionRow(env, user, req);
+  await put(env, "sessions", {
+    id: token,
+    token,
+    sessionId: userSess.id,
+    userId: user.id,
+    tokenVersion: Number(user.tokenVersion || 1),
+    lastActiveMs: Date.now(),
+    createdAt: now()
+  });
   return token;
 }
 
@@ -1675,6 +1884,21 @@ async function invalidateUserSessions(env, userId) {
   const sessions = await all(env, "sessions");
   for (const s of sessions) {
     if (String(s.userId) === String(userId)) await remove(env, "sessions", s.token);
+  }
+  const tsIso = now();
+  const tsSql = sqlDateTime(tsIso);
+  if (hasTiDbConfig(env)) {
+    await sql(env, "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", [tsSql, String(userId)]).catch(() => {});
+  } else {
+    const ids = parsePayload(await kvGet(env, `user_sessions_idx:${userId}`)) || [];
+    if (Array.isArray(ids)) {
+      for (const id of ids) {
+        const existing = parsePayload(await kvGet(env, `user_session:${id}`));
+        if (existing && !existing.revoked_at) {
+          await kvPut(env, `user_session:${id}`, JSON.stringify({ ...existing, revoked_at: tsIso })).catch(() => {});
+        }
+      }
+    }
   }
 }
 
@@ -1688,9 +1912,40 @@ async function auth(req, env) {
   if (u.status === "DISABLED") return { error: "ይህ መለያ በአስተዳደር ታግዷል።", status: 403 };
   if (s.tokenVersion && Number(u.tokenVersion || 1) !== Number(s.tokenVersion)) {
     await remove(env, "sessions", token);
+    if (s.sessionId) await revokeUserSessionRow(env, s.sessionId, u.id);
     return { error: "የይለፍ ቃል ስለተቀየረ የመግቢያ ክፍለ ጊዜዎ ተቋርጧል። እባክዎ እንደገና ይግቡ።", status: 401 };
   }
-  return { user: u, token };
+  const expireDays = sanitizeSessionExpireDays(u.sessionExpireDays);
+  let sessionId = s.sessionId || null;
+  let userSess = null;
+  if (sessionId) {
+    userSess = await getUserSessionRow(env, sessionId);
+    if (!userSess || String(userSess.user_id) !== String(u.id)) {
+      await remove(env, "sessions", token);
+      return { error: "የመግቢያ ክፍለ ጊዜዎ ተቋርጧል፤ እባክዎ እንደገና ይግቡ።", status: 401 };
+    }
+    if (userSess.revoked_at) {
+      await remove(env, "sessions", token);
+      return { error: "ይህ መሣሪያ ከመለያዎ ወጥቷል (Session revoked)። እባክዎ እንደገና ይግቡ።", status: 401 };
+    }
+    const lastMs = new Date(userSess.last_active_at || userSess.created_at || 0).getTime() || 0;
+    if (lastMs && Date.now() - lastMs > expireDays * 86400_000) {
+      await revokeUserSessionRow(env, sessionId, u.id);
+      return { error: "የመግቢያ ክፍለ ጊዜዎ ጊዜው አልፏል። እባክዎ እንደገና ይግቡ።", status: 401 };
+    }
+    await touchUserSessionRow(env, userSess);
+  } else {
+    // Gracefully bind legacy pre-upgrade tokens once without disrupting active users
+    const createdMs = new Date(s.createdAt || 0).getTime() || Date.now();
+    if (Date.now() - createdMs > expireDays * 86400_000) {
+      await remove(env, "sessions", token);
+      return { error: "የመግቢያ ክፍለ ጊዜዎ ጊዜው አልፏል። እባክዎ እንደገና ይግቡ።", status: 401 };
+    }
+    userSess = await createUserSessionRow(env, u, req);
+    sessionId = userSess.id;
+    await put(env, "sessions", { ...s, sessionId, lastActiveMs: Date.now() });
+  }
+  return { user: u, token, sessionId };
 }
 
 function defaultSystemSettings() {
@@ -5195,7 +5450,7 @@ async function handler(request, env, ctx) {
       return json({ pending: true, message: "ምዝገባዎ በተሳካ ሁኔታ ተመዝግቧል! የአባላት አስተዳደር ክፍል መረጃዎን አረጋግጦ ሲያጸድቀው (ACTIVE) መግባት ይችላሉ።", request: reqRow }, 201);
     }
 
-    const token = await makeToken(env, user);
+    const token = await makeToken(env, user, request);
     return json({ token, user: safeUser(user), settings }, 201);
   }
 
@@ -5252,7 +5507,7 @@ async function handler(request, env, ctx) {
     if (u.status === "PENDING") return err("መለያዎ በመጠባበቅ ላይ (PENDING) ነው፤ እባክዎ የአባላት አስተዳደር ክፍል እስኪያጸድቀው ይጠብቁ።", 403);
     if (u.status === "DISABLED") return err("ይህ መለያ በአስተዳደር ታግዷል።", 403);
     const [token, settings, presenceMap] = await Promise.all([
-      makeToken(env, u),
+      makeToken(env, u, request),
       getSystemSettings(env),
       touchUserPresence(env, u, true).catch(() => ({}))
     ]);
@@ -5380,12 +5635,89 @@ async function handler(request, env, ctx) {
     delete actor.password;
     await put(env, "users", actor);
     await invalidateUserSessions(env, actor.id);
-    const newToken = await makeToken(env, actor);
+    const newToken = await makeToken(env, actor, request);
     await recordAuditLog(env, actor, "AUTH_PASSWORD_CHANGE", "user", actor.id, "Self password change", traceId);
     return json({ ok: true, token: newToken, user: safeUser(actor) });
   }
 
-  if (path === "/api/auth/logout" && method === "POST") { await remove(env, "sessions", a.token); return json({ ok: true }); }
+  if (path === "/api/auth/logout" && method === "POST") {
+    if (a.sessionId) await revokeUserSessionRow(env, a.sessionId, actor.id);
+    await remove(env, "sessions", a.token);
+    return json({ ok: true });
+  }
+
+  // Multi-Device Active Sessions Management
+  if (path === "/api/sessions" && method === "GET") {
+    const expireDays = sanitizeSessionExpireDays(actor.sessionExpireDays);
+    const rows = await listActiveUserSessionRows(env, actor.id, expireDays);
+    const sessions = rows
+      .map((r) => ({
+        id: String(r.id),
+        device_name: r.device_name || "Unknown Device",
+        device_type: r.device_type || "desktop",
+        browser_name: r.browser_name || "Browser",
+        ip_address: r.ip_address || "Unknown",
+        location: r.location || "Unknown",
+        created_at: r.created_at,
+        last_active_at: r.last_active_at,
+        is_current: Boolean(a.sessionId && String(r.id) === String(a.sessionId))
+      }))
+      .sort((x, y) => (x.is_current === y.is_current ? new Date(y.last_active_at || 0).getTime() - new Date(x.last_active_at || 0).getTime() : x.is_current ? -1 : 1));
+    return json({ sessions, expireDays, currentSessionId: a.sessionId || null });
+  }
+  if (path === "/api/sessions/settings" && (method === "PATCH" || method === "PUT")) {
+    const reqDays = Number(body.expireDays);
+    if (!SESSION_EXPIRE_OPTIONS.includes(reqDays)) {
+      return err("ትክክለኛ የመግቢያ ጊዜ ገደብ ይምረጡ (30፣ 90 ወይም 180 ቀን)።", 400);
+    }
+    actor.sessionExpireDays = reqDays;
+    await put(env, "users", actor);
+    return json({ ok: true, expireDays: reqDays, user: safeUser(actor, null, actorUsersForPerms) });
+  }
+  if (path === "/api/sessions/others" && method === "DELETE") {
+    const expireDays = sanitizeSessionExpireDays(actor.sessionExpireDays);
+    const rows = await listActiveUserSessionRows(env, actor.id, expireDays);
+    let revokedCount = 0;
+    const tsIso = now();
+    const tsSql = sqlDateTime(tsIso);
+    if (hasTiDbConfig(env)) {
+      try {
+        await sql(
+          env,
+          "UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND id <> ? AND revoked_at IS NULL",
+          [tsSql, String(actor.id), String(a.sessionId || "")]
+        );
+      } catch {}
+    }
+    for (const r of rows) {
+      if (String(r.id) === String(a.sessionId)) continue;
+      if (!hasTiDbConfig(env)) {
+        await kvPut(env, `user_session:${r.id}`, JSON.stringify({ ...r, revoked_at: tsIso })).catch(() => {});
+      }
+      revokedCount++;
+    }
+    const allTokens = await all(env, "sessions").catch(() => []);
+    for (const s of allTokens) {
+      if (String(s.userId) === String(actor.id) && s.token !== a.token && (!a.sessionId || s.sessionId !== a.sessionId)) {
+        await remove(env, "sessions", s.token);
+      }
+    }
+    await recordAuditLog(env, actor, "SESSION_REVOKE_OTHERS", "user", actor.id, `Revoked ${revokedCount} other sessions`, traceId);
+    return json({ ok: true, revokedCount });
+  }
+  const sessionDelMatch = path.match(/^\/api\/sessions\/([A-Za-z0-9_-]{8,64})$/);
+  if (sessionDelMatch && method === "DELETE") {
+    const targetSessionId = sessionDelMatch[1];
+    const targetRow = await getUserSessionRow(env, targetSessionId);
+    if (!targetRow || String(targetRow.user_id) !== String(actor.id) || targetRow.revoked_at) {
+      return err("የመግቢያ ክፍለ-ጊዜው አልተገኘም።", 404);
+    }
+    await revokeUserSessionRow(env, targetSessionId, actor.id);
+    const currentRevoked = Boolean(a.sessionId && String(targetSessionId) === String(a.sessionId));
+    await recordAuditLog(env, actor, "SESSION_REVOKE", "user_session", targetSessionId, currentRevoked ? "Revoked current session" : "Revoked other device session", traceId);
+    return json({ ok: true, revokedId: targetSessionId, currentRevoked });
+  }
+
   if (path === "/api/auth/me" && method === "GET") {
     const [settings, presenceMap] = await Promise.all([
       getSystemSettings(env),

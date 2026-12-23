@@ -35,6 +35,7 @@ import type { SystemSettings, UserRecord } from '../types';
 interface PublicPortalProps {
   lastConnectionAt?: string | null;
   loggedInUser?: UserRecord | null;
+  sessionNotice?: string;
   onExitRegistration?: () => void;
   onAuthenticated: (user: UserRecord, settings?: SystemSettings, options?: { isFreshLogin?: boolean }) => void;
 }
@@ -44,14 +45,15 @@ type AuthMode = 'login' | 'register' | 'forgot';
 export function PublicPortal({
   lastConnectionAt,
   loggedInUser,
+  sessionNotice,
   onExitRegistration,
   onAuthenticated,
 }: PublicPortalProps) {
   const shouldReduceMotion = useReducedMotion();
   const [saveData] = useState(() => isSaveDataMode());
-  const [showAuthModal, setShowAuthModal] = useState(() => isStudentRegistrationUrl());
+  const [showAuthModal, setShowAuthModal] = useState(() => Boolean(sessionNotice) || isStudentRegistrationUrl());
   const [authTab, setAuthTab] = useState<AuthMode>(() =>
-    isStudentRegistrationUrl() ? 'register' : 'login'
+    sessionNotice ? 'login' : isStudentRegistrationUrl() ? 'register' : 'login'
   );
   const [morphPhase, setMorphPhase] = useState<'idle' | 'closing' | 'opening'>('idle');
   const [spinStep, setSpinStep] = useState(0);
@@ -122,6 +124,13 @@ export function PublicPortal({
       onExitRegistration();
     }
   }
+
+  useEffect(() => {
+    if (sessionNotice) {
+      setAuthTab('login');
+      setShowAuthModal(true);
+    }
+  }, [sessionNotice]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -598,6 +607,15 @@ export function PublicPortal({
                         ወደ ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ መድረክ ይግቡ
                       </p>
                     </div>
+
+                    {sessionNotice && (
+                      <div
+                        role="alert"
+                        className="mb-4 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3.5 py-2.5 text-xs font-medium text-amber-100"
+                      >
+                        {sessionNotice}
+                      </div>
+                    )}
 
                     <form onSubmit={handleLoginSubmit} className="space-y-4">
                       <div>

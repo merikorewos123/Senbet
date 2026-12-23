@@ -75,8 +75,21 @@ export interface UserRecord {
   phone: string | null;
   delegatedPermissions?: DelegatedPermission[];
   profileImage?: string | null;
+  sessionExpireDays?: number;
   lastSeenAt?: string | null;
   createdAt: string;
+}
+
+export interface ActiveSessionRecord {
+  id: string;
+  device_name: string;
+  device_type: 'mobile' | 'tablet' | 'desktop';
+  browser_name: string;
+  ip_address: string;
+  location: string;
+  created_at: string;
+  last_active_at: string;
+  is_current: boolean;
 }
 
 export type PermanentStorageProvider = 'TELEGRAM' | 'TELECLOUD' | 'TELEDRIVE' | 'BOTH_REDUNDANT';

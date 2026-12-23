@@ -18,7 +18,20 @@ import type {
   TeleDriveDiagnostics,
   TeleDriveEdition,
   TeleDrivePublicStatus,
+  ActiveSessionRecord,
+  UserRecord,
 } from '../types';
+
+export const SESSION_EXPIRED_EVENT = 'senbet:session-expired';
+
+const AUTH_CREDENTIAL_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/register-student',
+  '/api/auth/forgot-password',
+  '/api/auth/reset-password',
+  '/api/auth/change-password',
+  '/api/auth/logout',
+]);
 
 const TOKEN_KEY = 'senbet_auth_token';
 
@@ -211,6 +224,20 @@ export async function apiFetch<T = any>(
           data?.code === 'MTPROTO_AUTH_UNREGISTERED' ||
           MTPROTO_AUTH_ERR_RE.test(String(data?.error || ''))
       );
+      const reqPath = url.split('?')[0];
+      if (
+        res.status === 401 &&
+        Boolean(token) &&
+        !AUTH_CREDENTIAL_PATHS.has(reqPath) &&
+        !isAuthExpired &&
+        typeof window !== 'undefined'
+      ) {
+        const noticeMsg =
+          data && typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : 'የመግቢያ ክፍለ-ጊዜዎ ተዘግቷል ወይም ጊዜው አብቅቷል። እባክዎ እንደገና ይግቡ።';
+        window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT, { detail: { message: noticeMsg } }));
+      }
       if (data && typeof data.error === 'string' && data.error.trim()) {
         const traceSuffix = data.traceId ? ` [Trace: ${data.traceId}]` : '';
         const computedRetryable = isAuthExpired
@@ -1665,5 +1692,44 @@ export async function softDeleteMessage(
 ): Promise<{ ok: boolean; softDeleted: boolean }> {
   return apiFetch(`/api/messages/${encodeURIComponent(String(id))}`, {
     method: 'DELETE',
+  });
+}
+
+// Multi-Device Active Sessions API
+export async function fetchActiveSessions(): Promise<{
+  sessions: ActiveSessionRecord[];
+  expireDays: number;
+  currentSessionId: string | null;
+}> {
+  return apiFetch('/api/sessions');
+}
+
+export async function revokeUserSession(sessionId: string): Promise<{
+  ok: boolean;
+  revokedId: string;
+  currentRevoked: boolean;
+}> {
+  return apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function revokeOtherSessions(): Promise<{
+  ok: boolean;
+  revokedCount: number;
+}> {
+  return apiFetch('/api/sessions/others', {
+    method: 'DELETE',
+  });
+}
+
+export async function updateSessionExpireDays(expireDays: 30 | 90 | 180): Promise<{
+  ok: boolean;
+  expireDays: number;
+  user: UserRecord;
+}> {
+  return apiFetch('/api/sessions/settings', {
+    method: 'PATCH',
+    body: JSON.stringify({ expireDays }),
   });
 }
