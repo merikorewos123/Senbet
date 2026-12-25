@@ -453,9 +453,7 @@ export function PublicPortal({
             <span>ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ</span>
           </h1>
           <p className="mt-5 max-w-2xl text-base leading-relaxed text-zinc-100">
-            አዲስ ተማሪዎች በእድሜያቸው መሰረት ወደ ወጣኒ፣ ማእከላዊ እና ወጣት ክፍሎች ተመርምረው የሚመደቡበት፣
-            የተመዘገቡ ተማሪዎች PDF፣ Word፣ ኦዲዮ እና ቪዲዮ ትምህርቶችን የሚያገኙበት፣ መምህራን ውጤትና አቴንዳንስ
-            መዝግበው በPDF/Word/Excel የሚያወርዱበት ዘመናዊ መድረክ።
+            የደ/ሰ/ቅ/መርቆሬዎስ እና መ/መ/ቅ/ዮሐንስ ቤተክርስቲያን ደቂቀ መዊዕ ሰ/ት/ቤት ሐምሌ 26 ቀን 2007 ዓ.ም ተመሠረተ።
           </p>
           <section aria-labelledby="school-search-identity" className="mt-6 border-t border-white/15 pt-5">
             <h2 id="school-search-identity" className="text-sm font-semibold text-amber-100">

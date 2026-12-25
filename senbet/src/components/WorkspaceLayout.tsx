@@ -22,6 +22,8 @@ import { apiFetch, fetchMessageInbox } from '../utils/api';
 import { compressProfileImage } from '../utils/imageCompress';
 import { isSaveDataMode } from '../utils/network';
 import { UserAvatar } from './UserAvatar';
+import { BackgroundUploadProvider } from '../contexts/BackgroundUploadContext';
+import { BackgroundUploadTray } from './BackgroundUploadTray';
 import {
   formatEthiopianDate,
   formatEthiopianDateTime,
@@ -325,7 +327,8 @@ export function WorkspaceLayout({
   const workspaceNav = filteredNav.filter((i) => i.group === 'workspace');
 
   return (
-    <div className="relative flex min-h-screen flex-col bg-slate-950 text-white">
+    <BackgroundUploadProvider>
+      <div className="relative flex min-h-screen flex-col bg-slate-950 text-white">
       {!saveData && (
         <img
           src="/assets/aistudio/94617647-c7f7-4bad-85d9-1b8f191cc73a_e7156adf.webp"
@@ -956,6 +959,9 @@ export function WorkspaceLayout({
           </main>
         </div>
       </div>
+
+      <BackgroundUploadTray onNavigateTab={setActiveTab} />
     </div>
+    </BackgroundUploadProvider>
   );
 }

@@ -244,6 +244,7 @@ export type UploadQueueItemStatus =
   | 'ready'
   | 'hashing'
   | 'uploading'
+  | 'retrying'
   | 'throttled'
   | 'paused'
   | 'done'
@@ -264,10 +265,48 @@ export interface UploadQueueItem {
   percent: number;
   status: UploadQueueItemStatus;
   statusText: string;
+  speedBytesPerSec?: number;
+  etaSeconds?: number | null;
+  activeStreams?: number;
+  networkHint?: string;
   errorText?: string;
   sha256Hash?: string;
   result?: RemoteUploadRef;
   canRetry?: boolean;
+}
+
+export type BackgroundUploadKind = 'report' | 'resource' | 'material';
+export type BackgroundUploadJobStatus =
+  | 'queued'
+  | 'preparing'
+  | 'uploading'
+  | 'retrying'
+  | 'throttled'
+  | 'paused'
+  | 'committing'
+  | 'done'
+  | 'error';
+
+export interface BackgroundUploadJob {
+  id: string;
+  kind: BackgroundUploadKind;
+  title: string;
+  fileCount: number;
+  completedFiles: number;
+  totalBytes: number;
+  uploadedBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  activeStreams: number;
+  status: BackgroundUploadJobStatus;
+  statusDetail: string;
+  networkHint?: string;
+  retryCount: number;
+  canPauseResume: boolean;
+  errorMessage?: string;
+  createdAt: number;
+  completedAt?: number;
 }
 
 export interface EducationalResource extends FileBackupMetadata {

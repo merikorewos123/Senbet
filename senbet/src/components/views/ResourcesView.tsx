@@ -18,6 +18,10 @@ import {
   getEntityDownloadUrl,
 } from '../../utils/api';
 import {
+  BACKGROUND_UPLOAD_COMMITTED_EVENT,
+  type BackgroundUploadCommittedDetail,
+} from '../../contexts/BackgroundUploadContext';
+import {
   getDivisionLabel,
   getGradeLabel,
   hasDelegatedPermission,
@@ -107,6 +111,28 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
 
   useEffect(() => {
     loadResources();
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onBgCommitted = (event: Event) => {
+      const detail = (event as CustomEvent<BackgroundUploadCommittedDetail>).detail;
+      if (detail?.kind !== 'resource') return;
+      const created = Array.isArray(detail.items)
+        ? detail.items.filter((r): r is EducationalResource => Boolean(r && typeof r.id === 'number'))
+        : [];
+      if (created.length > 0) {
+        const createdIds = new Set(created.map((c) => c.id));
+        setResources((prev) => [
+          ...created,
+          ...prev.filter((r) => r && typeof r.id === 'number' && !createdIds.has(r.id)),
+        ]);
+      } else {
+        void loadResources();
+      }
+    };
+    window.addEventListener(BACKGROUND_UPLOAD_COMMITTED_EVENT, onBgCommitted);
+    return () => window.removeEventListener(BACKGROUND_UPLOAD_COMMITTED_EVENT, onBgCommitted);
   }, []);
 
   function handleBatchCommitted(items: Array<EducationalResource | DepartmentMaterial>) {

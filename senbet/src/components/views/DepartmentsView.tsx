@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -17,7 +17,24 @@ import {
   Video,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
-import { apiFetch, getEntityDownloadUrl, getUploadConfig, registerDirectTeleDriveUpload, uploadOriginalAndTelegramSegments, validateUploadFile, type FileEntityKind, type UploadServerConfig } from '../../utils/api';
+import {
+  apiFetch,
+  formatEta,
+  formatSpeed,
+  getEntityDownloadUrl,
+  getUploadConfig,
+  registerDirectTeleDriveUpload,
+  shouldAutoFallbackToPortal,
+  uploadOriginalAndTelegramSegments,
+  validateUploadFile,
+  type FileEntityKind,
+  type UploadServerConfig,
+} from '../../utils/api';
+import {
+  BACKGROUND_UPLOAD_COMMITTED_EVENT,
+  useBackgroundUploads,
+  type BackgroundUploadCommittedDetail,
+} from '../../contexts/BackgroundUploadContext';
 import {
   DEFAULT_DEPARTMENTS,
   DELEGATED_PERMISSIONS,
@@ -103,11 +120,16 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [dirBody, setDirBody] = useState('');
 
   // Report submit
+  const { enqueueReportUpload, registerForegroundActivity } = useBackgroundUploads();
+  const repFileInputRef = useRef<HTMLInputElement | null>(null);
   const [repTitle, setRepTitle] = useState('');
   const [repContent, setRepContent] = useState('');
   const [repPdf, setRepPdf] = useState<File | null>(null);
+  const [repUploadInBackground, setRepUploadInBackground] = useState(false);
   const [submittingRep, setSubmittingRep] = useState(false);
   const [repUploadProgress, setRepUploadProgress] = useState<number | null>(null);
+  const [repUploadRate, setRepUploadRate] = useState('');
+  const [repUploadStatusText, setRepUploadStatusText] = useState('');
   const [uploadCfg, setUploadCfg] = useState<UploadServerConfig | null>(null);
 
   const isTeleDriveActive = true;
@@ -201,6 +223,32 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
     getUploadConfig().then(setUploadCfg).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onBgCommitted = (event: Event) => {
+      const detail = (event as CustomEvent<BackgroundUploadCommittedDetail>).detail;
+      if (detail?.kind === 'report') {
+        if (detail.report && typeof detail.report.id === 'number') {
+          setReports((prev) => [detail.report!, ...prev.filter((r) => r && r.id !== detail.report!.id)]);
+        } else {
+          void loadAll();
+        }
+      } else if (detail?.kind === 'material') {
+        const created = Array.isArray(detail.items)
+          ? detail.items.filter((m): m is DepartmentMaterial => Boolean(m && typeof m.id === 'number'))
+          : [];
+        if (created.length > 0) {
+          const ids = new Set(created.map((c) => c.id));
+          setMaterials((prev) => [...created, ...prev.filter((m) => m && !ids.has(m.id))]);
+        } else {
+          void loadAll();
+        }
+      }
+    };
+    window.addEventListener(BACKGROUND_UPLOAD_COMMITTED_EVENT, onBgCommitted);
+    return () => window.removeEventListener(BACKGROUND_UPLOAD_COMMITTED_EVENT, onBgCommitted);
+  }, []);
+
   async function handleSendDirective(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg('');
@@ -280,59 +328,115 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       setErrorMsg(repValidationErr);
       return;
     }
+
+    if (repUploadInBackground) {
+      enqueueReportUpload({
+        title: repTitle,
+        content: repContent,
+        file: repPdf,
+        department: currentUser.department,
+        userId: currentUser.id,
+      });
+      setRepTitle('');
+      setRepContent('');
+      setRepPdf(null);
+      if (repFileInputRef.current) repFileInputRef.current.value = '';
+      setStatusMsg('ሪፖርቱ በጀርባ መጫን ጀምሯል። ከታች በስተቀኝ ካለው ሳጥን መከታተል ይችላሉ።');
+      return;
+    }
+
     setSubmittingRep(true);
     setRepUploadProgress(null);
+    setRepUploadRate('');
+    setRepUploadStatusText('');
+    registerForegroundActivity(true);
+
+    const sampleWin: Array<{ ts: number; loaded: number }> = [];
+    const updateRelayStats = (pct: number, loaded = 0, total = repPdf?.size || 0, statusTxt?: string) => {
+      setRepUploadProgress(pct);
+      if (statusTxt) setRepUploadStatusText(statusTxt);
+      const now = Date.now();
+      sampleWin.push({ ts: now, loaded });
+      while (sampleWin.length > 0 && now - sampleWin[0].ts > 4000) sampleWin.shift();
+      if (sampleWin.length >= 2) {
+        const span = Math.max(0.5, (now - sampleWin[0].ts) / 1000);
+        const speed = Math.max(0, Math.round((loaded - sampleWin[0].loaded) / span));
+        const rem = Math.max(0, total - loaded);
+        const eta = speed > 1024 ? Math.ceil(rem / speed) : null;
+        const speedStr = formatSpeed(speed);
+        const etaStr = formatEta(eta);
+        setRepUploadRate([speedStr, etaStr].filter(Boolean).join(' · '));
+      }
+    };
+
     try {
       const TELEGRAM_BOT_MAX_BYTES = 20 * 1024 * 1024;
       let reportUpload: Record<string, any> | null = null;
       if (repPdf) {
-        if (repPdf.size > TELEGRAM_BOT_MAX_BYTES) {
-          const tdClient = await import('../../utils/teledriveClient');
-          const tdState: { connected: boolean; error?: string; authExpired?: boolean } = await tdClient
+        const tdClient = await import('../../utils/teledriveClient').catch(() => null);
+        let tdState: { connected: boolean; error?: string; authExpired?: boolean } = tdClient
+          ? tdClient.getBrowserTeleDriveState()
+          : { connected: false };
+        if (!tdState.connected && tdClient) {
+          tdState = await tdClient
             .reconnectBrowserTeleDriveSilent(currentUser.id)
-            .catch((e: any) => ({
+            .catch((err: any) => ({
               connected: false,
-              error: String(e?.message || ''),
+              error: String(err?.message || ''),
             }));
-          if (!tdState.connected) {
-            throw new Error(
-              tdState.error
-                ? `ከBrowser-Direct Telegram Vault ጋር መገናኘት አልተቻለም: ${tdState.error}`
-                : tdState.authExpired
-                ? 'የTelegram Vault (OTP) ክፍለ-ጊዜ ጊዜው አልፏል። እባክዎ በAdmin Settings → Telegram Vault በOTP እንደገና ይግቡ።'
-                : 'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
-            );
-          }
-          setRepUploadProgress(2);
-          const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
-            file: repPdf,
-            onProgress: (info) => setRepUploadProgress(Math.min(96, info.percent)),
-          });
-          reportUpload = await registerDirectTeleDriveUpload({
-            ...remoteRef,
-            deptId: currentUser.department || undefined,
-          });
-        } else {
+        }
+
+        if (repPdf.size > TELEGRAM_BOT_MAX_BYTES && !tdState.connected) {
+          throw new Error(
+            tdState.error
+              ? `ከBrowser-Direct Telegram Vault ጋር መገናኘት አልተቻለም: ${tdState.error}`
+              : tdState.authExpired
+              ? 'የTelegram Vault (OTP) ክፍለ-ጊዜ ጊዜው አልፏል። እባክዎ በAdmin Settings → Telegram Vault በOTP እንደገና ይግቡ።'
+              : 'ከ20 MB በላይ የሆኑ ፋይሎች (እስከ 2 GB) በBrowser-Direct Telegram Vault (OTP) መጫን አለባቸው። እባክዎ በAdmin Settings → Telegram Vault በOTP ይግቡ።'
+          );
+        }
+
+        // Direct-first fast path when Browser-Direct Telegram Vault is connected (skips Worker relay hop for all sizes)
+        if (tdState.connected && tdClient) {
           try {
-            reportUpload = await uploadOriginalAndTelegramSegments(repPdf, setRepUploadProgress, {
-              deptId: currentUser.department || undefined,
-              storageMode: 'teledrive',
-              allowLargeTeledrive: true,
-            });
-          } catch (relayErr) {
-            const tdClient = await import('../../utils/teledriveClient');
-            const tdState = await tdClient.reconnectBrowserTeleDriveSilent(currentUser.id).catch(() => ({ connected: false }));
-            if (!tdState.connected) throw relayErr;
             setRepUploadProgress(2);
             const remoteRef = await tdClient.uploadFileDirectBrowserMtproto({
               file: repPdf,
-              onProgress: (info) => setRepUploadProgress(Math.min(96, info.percent)),
+              onProgress: (info) => {
+                setRepUploadProgress(Math.min(96, info.percent));
+                const speedStr = info.speedBytesPerSec ? formatSpeed(info.speedBytesPerSec) : '';
+                const etaStr = formatEta(info.etaSeconds);
+                setRepUploadRate([speedStr, etaStr].filter(Boolean).join(' · '));
+                setRepUploadStatusText(info.networkHint ? `${info.networkHint} · ${info.statusText}` : info.statusText);
+              },
             });
             reportUpload = await registerDirectTeleDriveUpload({
               ...remoteRef,
               deptId: currentUser.department || undefined,
             });
+          } catch (mtErr: any) {
+            const mtMsg = String(mtErr?.message || '');
+            const isMtAuthExpired = Boolean(
+              mtErr?.authExpired ||
+                mtErr?.code === 'MTPROTO_AUTH_UNREGISTERED' ||
+                /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|SESSION_REVOKED/i.test(mtMsg)
+            );
+            if (
+              repPdf.size > TELEGRAM_BOT_MAX_BYTES ||
+              (!isMtAuthExpired && mtErr && !shouldAutoFallbackToPortal(mtErr) && mtErr?.status != null)
+            ) {
+              throw mtErr;
+            }
+            sampleWin.length = 0;
           }
+        }
+
+        if (!reportUpload) {
+          reportUpload = await uploadOriginalAndTelegramSegments(repPdf, updateRelayStats, {
+            deptId: currentUser.department || undefined,
+            storageMode: 'teledrive',
+            allowLargeTeledrive: true,
+          });
         }
       }
       const splitWarning = reportUpload?.splitWarning;
@@ -357,12 +461,16 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
       setRepTitle('');
       setRepContent('');
       setRepPdf(null);
+      if (repFileInputRef.current) repFileInputRef.current.value = '';
       setStatusMsg(splitWarning || 'ሪፖርቱ ለሰንበት ትምህርት ቤቱ አስተዳደር ተልኳል።');
     } catch (err: any) {
       setErrorMsg(err.message);
     } finally {
+      registerForegroundActivity(false);
       setSubmittingRep(false);
       setRepUploadProgress(null);
+      setRepUploadRate('');
+      setRepUploadStatusText('');
     }
   }
 
@@ -550,6 +658,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     {isTeleDriveActive ? 'የፋይል ማያያዣ — ሁሉም ዓይነቶች እስከ 2 GB (አማራጭ)' : 'የPDF ወይም ፋይል ማያያዣ (አማራጭ)'}
                   </label>
                   <input
+                    ref={repFileInputRef}
                     type="file"
                     onChange={(e) => {
                       const selected = e.target.files?.[0] || null;
@@ -581,9 +690,12 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
 
               {submittingRep && repUploadProgress !== null && (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-white/85">
-                    <span>ፋይሉን በመጫን ላይ...</span>
-                    <span className="font-mono font-semibold tabular-nums">{repUploadProgress}%</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/85">
+                    <span className="truncate">{repUploadStatusText || 'ፋይሉን በመጫን ላይ...'}</span>
+                    <span className="font-mono font-semibold tabular-nums">
+                      {repUploadRate ? `${repUploadRate} · ` : ''}
+                      {repUploadProgress}%
+                    </span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
                     <div className="h-full rounded-full bg-amber-300 transition-all duration-200" style={{ width: `${repUploadProgress}%` }} />
@@ -591,10 +703,25 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                 </div>
               )}
 
-              <div className="flex justify-end">
-                <button type="submit" disabled={submittingRep} className="glass-btn-primary">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-white/85">
+                  <input
+                    type="checkbox"
+                    checked={repUploadInBackground}
+                    onChange={(e) => setRepUploadInBackground(e.target.checked)}
+                    className="h-4 w-4 accent-amber-300"
+                  />
+                  <span>በጀርባ ጫን · Upload in background (አማራጭ)</span>
+                </label>
+                <button type="submit" disabled={submittingRep} className="glass-btn-primary whitespace-nowrap shrink-0">
                   <Send className="h-3.5 w-3.5" />
-                  <span>{submittingRep ? 'በመላክ ላይ...' : 'ሪፖርት ለሀላፊው ላክ'}</span>
+                  <span>
+                    {submittingRep
+                      ? 'በመላክ ላይ...'
+                      : repUploadInBackground
+                        ? 'በጀርባ ላክ'
+                        : 'ሪፖርት ለሀላፊው ላክ'}
+                  </span>
                 </button>
               </div>
             </form>

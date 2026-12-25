@@ -24,6 +24,8 @@ import {
   commitMaterialsBatch,
   commitResourcesBatch,
   formatBytes,
+  formatEta,
+  formatSpeed,
   getTeleDrivePublicStatus,
   getUploadConfig,
   MAX_BUNDLE_BYTES,
@@ -33,6 +35,7 @@ import {
   uploadOriginalAndTelegramSegments,
   type UploadServerConfig,
 } from '../utils/api';
+import { useBackgroundUploads } from '../contexts/BackgroundUploadContext';
 import {
   TELEDRIVE_TG_PART_BYTES,
   type BrowserTeleDriveState,
@@ -191,6 +194,8 @@ export function UploadStudio({
   );
 
   // Run State
+  const { enqueueBatchUpload, registerForegroundActivity } = useBackgroundUploads();
+  const [uploadInBackground, setUploadInBackground] = useState(false);
   const [uploadingBatch, setUploadingBatch] = useState(false);
   const [batchError, setBatchError] = useState('');
   const [batchNotice, setBatchNotice] = useState('');
@@ -495,14 +500,23 @@ export function UploadStudio({
               signal: controller.signal,
               onProgress: (info) => {
                 updateQueueItem(item.id, {
-                  status: info.status === 'throttled' ? 'throttled' : 'uploading',
-                  statusText:
+                  status:
                     info.status === 'throttled'
+                      ? 'throttled'
+                      : info.status === 'retrying'
+                        ? 'retrying'
+                        : 'uploading',
+                  statusText:
+                    info.status === 'throttled' || info.status === 'retrying'
                       ? info.statusText
-                      : `Single file · ${info.percent}%`,
+                      : `${info.percent}%`,
                   percent: info.percent,
                   uploadedBytes: info.loadedBytes,
                   completedParts: info.completedParts,
+                  speedBytesPerSec: info.speedBytesPerSec || 0,
+                  etaSeconds: info.etaSeconds ?? null,
+                  activeStreams: info.activeStreams,
+                  networkHint: info.networkHint,
                 });
               },
             });
@@ -631,7 +645,40 @@ export function UploadStudio({
     if (uploadingBatch || activeQueue.length === 0 || activeOver2Gb || activeHasInvalid) return;
     setBatchError('');
     setBatchNotice('');
+
+    const validSnapshot = activeQueue.filter((it) => it.status !== 'over_limit' && it.status !== 'blocked');
+    if (validSnapshot.length === 0) {
+      setBatchError('እባክዎ መጀመሪያ ቢያንስ አንድ ትክክለኛ ፋይል ያስገቡ።');
+      return;
+    }
+
+    if (uploadInBackground) {
+      enqueueBatchUpload({
+        mode,
+        currentUser,
+        items: validSnapshot,
+        batchTitle,
+        batchDescription,
+        targetDivision,
+        targetGrade,
+        targetDept,
+      });
+      const movedIds = new Set(validSnapshot.map((s) => s.id));
+      const remaining = queueRef.current.filter((q) => !movedIds.has(q.id));
+      setQueue(remaining);
+      if (remaining.length === 0) {
+        setBatchTitle('');
+        setBatchDescription('');
+        setHadExceededLimit(false);
+      }
+      setBatchNotice(
+        `${validSnapshot.length} ፋይል በጀርባ መጫን ጀምሯል። ከታች በስተቀኝ ካለው ሳጥን መከታተል እና ሌሎች ገጾችን መጠቀም ይችላሉ።`
+      );
+      return;
+    }
+
     setUploadingBatch(true);
+    registerForegroundActivity(true);
 
     try {
       const tdClient = await loadTeleDriveClient().catch(() => null);
@@ -769,6 +816,7 @@ export function UploadStudio({
     } catch (err: any) {
       setBatchError(err?.message || 'Batch ማስመዝገብ አልተሳካም።');
     } finally {
+      registerForegroundActivity(false);
       setUploadingBatch(false);
     }
   };
@@ -784,10 +832,10 @@ export function UploadStudio({
   };
 
   const handleTogglePauseResume = async (item: UploadQueueItem) => {
-    if (item.status === 'uploading' || item.status === 'hashing' || item.status === 'throttled') {
+    if (item.status === 'uploading' || item.status === 'hashing' || item.status === 'throttled' || item.status === 'retrying') {
       pausedIdsRef.current.add(item.id);
       abortControllersRef.current.get(item.id)?.abort();
-      updateQueueItem(item.id, { status: 'paused', statusText: 'Paused' });
+      updateQueueItem(item.id, { status: 'paused', statusText: 'Paused', speedBytesPerSec: 0, etaSeconds: null });
       return;
     }
     if (item.status === 'paused' || item.status === 'error') {
@@ -983,17 +1031,30 @@ export function UploadStudio({
                       </p>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-white/65 tabular-nums">
                         <span>{formatBytes(item.size)}</span>
-                        <span>•</span>
+                        <span>·</span>
                         <span>{item.category.toUpperCase()}</span>
-                        <span>•</span>
-                        <span>1 ሙሉ ፋይል</span>
+                        {item.speedBytesPerSec && item.speedBytesPerSec > 0 ? (
+                          <>
+                            <span>·</span>
+                            <span className="font-mono text-amber-200">{formatSpeed(item.speedBytesPerSec)}</span>
+                            {item.etaSeconds ? (
+                              <>
+                                <span>·</span>
+                                <span className="font-mono">{formatEta(item.etaSeconds)}</span>
+                              </>
+                            ) : null}
+                          </>
+                        ) : null}
+                        <span>·</span>
                         <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                          className={`font-medium ${
                             item.status === 'over_limit' || item.status === 'blocked' || item.status === 'error'
-                              ? 'border-rose-400/50 text-rose-200'
+                              ? 'text-rose-300'
                               : item.status === 'done'
-                                ? 'border-emerald-400/50 text-emerald-200'
-                                : 'border-white/25 text-white/85'
+                                ? 'text-emerald-300'
+                                : item.status === 'throttled' || item.status === 'retrying'
+                                  ? 'text-amber-200'
+                                  : 'text-white/85'
                           }`}
                         >
                           {item.statusText}
@@ -1022,6 +1083,7 @@ export function UploadStudio({
                       {(item.status === 'uploading' ||
                         item.status === 'hashing' ||
                         item.status === 'throttled' ||
+                        item.status === 'retrying' ||
                         item.status === 'paused' ||
                         item.status === 'error') && (
                         <button
@@ -1163,6 +1225,24 @@ export function UploadStudio({
               </div>
             )}
 
+            {/* Optional Background Upload Toggle */}
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/15 bg-white/[0.04] px-3 py-2 text-xs text-white/85 hover:bg-white/[0.07]">
+              <span className="min-w-0">
+                <span className="font-semibold text-white">በጀርባ ጫን · Upload in background</span>
+                <span className="block text-[11px] text-white/60">
+                  {uploadInBackground
+                    ? 'ሲጀምር ገጹን መልቀቅ እና ከታች በስተቀኝ መከታተል ይችላሉ'
+                    : 'አማራጭ፡ ፋይሉ በሚጫንበት ጊዜ ሌሎች ገጾችን ለመጠቀም ይህንን ይክፈቱ'}
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                checked={uploadInBackground}
+                onChange={(e) => setUploadInBackground(e.target.checked)}
+                className="h-4 w-4 shrink-0 accent-amber-300"
+              />
+            </label>
+
             {/* Desktop Footer Actions */}
             <div className="hidden md:flex flex-wrap items-center justify-between gap-2 pt-1">
               <span className="text-[11px] text-white/65">
@@ -1182,10 +1262,16 @@ export function UploadStudio({
                   type="button"
                   disabled={!isCanUpload}
                   onClick={() => void handleUploadBatch()}
-                  className="glass-btn-primary rounded-full"
+                  className="glass-btn-primary rounded-full whitespace-nowrap shrink-0"
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  <span>{uploadingBatch ? 'Uploading Batch...' : 'Upload Batch'}</span>
+                  <span>
+                    {uploadingBatch
+                      ? 'Uploading Batch...'
+                      : uploadInBackground
+                        ? 'Upload in Background'
+                        : 'Upload Batch'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -1196,7 +1282,7 @@ export function UploadStudio({
       {/* Mobile Sticky Bottom Thumb Dock (< 768px) */}
       <div className="border-t border-white/15 glass-dock px-4 py-3 space-y-2 md:hidden">
         <div className="flex items-center justify-between text-[11px] text-white/80 tabular-nums">
-          <span>Permanent until deleted by uploader</span>
+          <span>{uploadInBackground ? 'በጀርባ መጫን ተመርጧል' : 'Permanent until deleted by uploader'}</span>
           <span>
             {formatBytes(totalBytes)} / 2.00 GB
           </span>
@@ -1221,7 +1307,9 @@ export function UploadStudio({
             <span>
               {uploadingBatch
                 ? `Uploading (${formatBytes(uploadedBytesSum)})...`
-                : `Upload ${queue.length} ${queue.length === 1 ? 'File' : 'Files'}`}
+                : uploadInBackground
+                  ? `በጀርባ ጫን (${queue.length})`
+                  : `Upload ${queue.length} ${queue.length === 1 ? 'File' : 'Files'}`}
             </span>
           </button>
         </div>

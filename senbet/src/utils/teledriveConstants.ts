@@ -1,7 +1,9 @@
 export const TELEDRIVE_TG_PART_BYTES = 512 * 1024; // 512 KiB (valid up to 2 GiB on Telegram MTProto)
 export const TELEDRIVE_BIG_FILE_THRESHOLD = 10 * 1024 * 1024; // > 10 MiB uses upload.SaveBigFilePart
 export const MAX_PENDING_WRITE_BYTES = 4 * 1024 * 1024; // 4 MiB WebSocket write buffer cap
-export const GLOBAL_MTPROTO_WORKERS = 3; // Max concurrent MTProto part workers in browser
+export const MIN_MTPROTO_WORKERS = 2; // Floor for slow/congested mobile networks
+export const GLOBAL_MTPROTO_WORKERS = 4; // Initial seed concurrency (backwards-compatible export)
+export const MAX_MTPROTO_WORKERS = 8; // Adaptive ceiling on fast broadband connections
 export const TELEDRIVE_CATALOG_MARKER = '#SENBET_TELEDRIVE_CATALOG_V3';
 export const TELEDRIVE_CHANNEL_TITLE = 'Senbet TeleDrive Vault';
 

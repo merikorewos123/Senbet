@@ -8,7 +8,9 @@ import {
   TELEDRIVE_TG_PART_BYTES,
   TELEDRIVE_BIG_FILE_THRESHOLD,
   MAX_PENDING_WRITE_BYTES,
+  MIN_MTPROTO_WORKERS,
   GLOBAL_MTPROTO_WORKERS,
+  MAX_MTPROTO_WORKERS,
   TELEDRIVE_CATALOG_MARKER,
   TELEDRIVE_CHANNEL_TITLE,
   type BrowserTeleDriveState,
@@ -20,7 +22,9 @@ export {
   TELEDRIVE_TG_PART_BYTES,
   TELEDRIVE_BIG_FILE_THRESHOLD,
   MAX_PENDING_WRITE_BYTES,
+  MIN_MTPROTO_WORKERS,
   GLOBAL_MTPROTO_WORKERS,
+  MAX_MTPROTO_WORKERS,
   TELEDRIVE_CATALOG_MARKER,
   TELEDRIVE_CHANNEL_TITLE,
   type BrowserTeleDriveState,
@@ -1157,11 +1161,62 @@ export function getBrowserTeleDriveState(): BrowserTeleDriveState {
   return activeState;
 }
 
-// ---------------- Global 3-Worker MTProto Scheduler & Adaptive FloodWait ----------------
+// ---------------- Adaptive AIMD Multi-Stream MTProto Scheduler & FloodWait ----------------
+function getInitialWorkerProfile(): { initial: number; maxCap: number; isSlowLink: boolean } {
+  if (typeof navigator !== 'undefined') {
+    const conn = (navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string; downlink?: number };
+    }).connection;
+    if (conn?.saveData || conn?.effectiveType === 'slow-2g' || conn?.effectiveType === '2g' || (typeof conn?.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.5)) {
+      return { initial: MIN_MTPROTO_WORKERS, maxCap: 4, isSlowLink: true };
+    }
+    if (conn?.effectiveType === '4g' && typeof conn?.downlink === 'number' && conn.downlink >= 8) {
+      return { initial: 5, maxCap: MAX_MTPROTO_WORKERS, isSlowLink: false };
+    }
+  }
+  return { initial: GLOBAL_MTPROTO_WORKERS, maxCap: MAX_MTPROTO_WORKERS, isSlowLink: false };
+}
+
+const initialProfile = getInitialWorkerProfile();
 let activeWorkers = 0;
+let adaptiveWorkerLimit = initialProfile.initial;
+let adaptiveMaxCap = initialProfile.maxCap;
+let cleanChunkStreak = 0;
 let globalFloodUntilMs = 0;
 const workerWaiters: Array<() => void> = [];
 const floodListeners = new Set<(remainingSec: number) => void>();
+
+function wakeEligibleWaiters() {
+  while (activeWorkers < adaptiveWorkerLimit && workerWaiters.length > 0 && Date.now() >= globalFloodUntilMs) {
+    const next = workerWaiters.shift();
+    if (next) next();
+    else break;
+  }
+}
+
+export function getAdaptiveWorkerCeiling(): number {
+  return adaptiveWorkerLimit;
+}
+
+function recordAdaptiveChunkSuccess(elapsedMs: number) {
+  cleanChunkStreak += 1;
+  // Refresh ceiling bounds in case user switched Wi-Fi/mobile network dynamically
+  const liveProfile = getInitialWorkerProfile();
+  adaptiveMaxCap = liveProfile.maxCap;
+  if (adaptiveWorkerLimit > adaptiveMaxCap) {
+    adaptiveWorkerLimit = adaptiveMaxCap;
+  }
+  if (cleanChunkStreak >= 6 && elapsedMs <= 4500 && adaptiveWorkerLimit < adaptiveMaxCap) {
+    adaptiveWorkerLimit = Math.min(adaptiveMaxCap, adaptiveWorkerLimit + 1);
+    cleanChunkStreak = 0;
+    wakeEligibleWaiters();
+  }
+}
+
+function recordAdaptiveBackoff() {
+  cleanChunkStreak = 0;
+  adaptiveWorkerLimit = Math.max(MIN_MTPROTO_WORKERS, Math.floor(adaptiveWorkerLimit * 0.65));
+}
 
 export function subscribeGlobalFloodWait(fn: (remainingSec: number) => void): () => void {
   floodListeners.add(fn);
@@ -1191,23 +1246,31 @@ async function waitForGlobalWorkerSlot(signal?: AbortSignal): Promise<void> {
       continue;
     }
     notifyFloodListeners(0);
-    if (activeWorkers < GLOBAL_MTPROTO_WORKERS) {
+    if (activeWorkers < adaptiveWorkerLimit) {
       activeWorkers += 1;
       return;
     }
     await new Promise<void>((resolve) => {
       workerWaiters.push(resolve);
+      if (signal) {
+        const onAbort = () => {
+          const idx = workerWaiters.indexOf(resolve);
+          if (idx >= 0) workerWaiters.splice(idx, 1);
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
   }
 }
 
 function releaseGlobalWorkerSlot(): void {
   activeWorkers = Math.max(0, activeWorkers - 1);
-  const next = workerWaiters.shift();
-  if (next) next();
+  wakeEligibleWaiters();
 }
 
 function triggerGlobalFloodPause(seconds: number): void {
+  recordAdaptiveBackoff();
   const nextUntil = Date.now() + (Math.max(1, seconds) + 1) * 1000;
   if (nextUntil > globalFloodUntilMs) {
     globalFloodUntilMs = nextUntil;
@@ -1315,6 +1378,19 @@ export async function uploadCompanionBufferDirect(params: {
   return extractMsgIdFromUpdates(updates);
 }
 
+async function waitForOnlineOrDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
+  const deadline = Date.now() + delayMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('Paused');
+    if (typeof navigator !== 'undefined' && navigator.onLine) {
+      await new Promise((r) => setTimeout(r, Math.min(500, Math.max(50, deadline - Date.now()))));
+      if (Date.now() >= deadline) break;
+    } else {
+      await new Promise((r) => setTimeout(r, 750));
+    }
+  }
+}
+
 export async function uploadFileDirectBrowserMtproto(params: {
   file: File;
   sha256Hash?: string;
@@ -1327,8 +1403,13 @@ export async function uploadFileDirectBrowserMtproto(params: {
     percent: number;
     completedParts: number;
     totalParts: number;
-    status: 'uploading' | 'throttled';
+    status: 'uploading' | 'throttled' | 'retrying';
     statusText: string;
+    speedBytesPerSec?: number;
+    etaSeconds?: number | null;
+    activeStreams?: number;
+    networkHint?: string;
+    retryCount?: number;
   }) => void;
 }): Promise<RemoteUploadRef> {
   if (!activeClient || !activeVaultPayload) {
@@ -1364,9 +1445,56 @@ export async function uploadFileDirectBrowserMtproto(params: {
   let cursor = 0;
   let completedParts = doneSet.size;
   let uploadedBytes = Math.min(file.size, completedParts * TELEDRIVE_TG_PART_BYTES);
+  let totalRetries = 0;
 
-  const emit = (status: 'uploading' | 'throttled', statusText: string) => {
+  // Rolling 4s speed window
+  const speedSamples: Array<{ ts: number; bytes: number }> = [];
+  const computeSpeedAndEta = () => {
+    const now = Date.now();
+    while (speedSamples.length > 0 && now - speedSamples[0].ts > 4500) {
+      speedSamples.shift();
+    }
+    if (speedSamples.length === 0) {
+      return { speedBytesPerSec: 0, etaSeconds: null as number | null };
+    }
+    const windowBytes = speedSamples.reduce((acc, s) => acc + s.bytes, 0);
+    const spanSec = Math.max(0.6, (now - speedSamples[0].ts) / 1000);
+    const speed = Math.round(windowBytes / spanSec);
+    const remainingBytes = Math.max(0, file.size - uploadedBytes);
+    const eta = speed > 1024 ? Math.ceil(remainingBytes / speed) : null;
+    return { speedBytesPerSec: speed, etaSeconds: eta };
+  };
+
+  // Non-blocking coalesced IndexedDB checkpoint writer
+  let pendingCheckpointWrite: Promise<void> = Promise.resolve();
+  const scheduleCheckpointSave = (immediate = false) => {
+    const snapshot: UploadCheckpoint = {
+      ...checkpoint!,
+      completedParts: Array.from(doneSet),
+      updatedAt: Date.now(),
+    };
+    const writePromise = saveUploadCheckpoint(snapshot).catch(() => {});
+    pendingCheckpointWrite = writePromise;
+    return immediate ? writePromise : undefined;
+  };
+
+  const emit = (
+    status: 'uploading' | 'throttled' | 'retrying',
+    statusText: string,
+    extraHint?: string
+  ) => {
     const pct = Math.min(97, Math.round((completedParts / totalParts) * 97));
+    const { speedBytesPerSec, etaSeconds } = computeSpeedAndEta();
+    const streams = Math.max(1, Math.min(adaptiveWorkerLimit, totalParts));
+    const hint =
+      extraHint ||
+      (status === 'throttled'
+        ? 'Telegram FloodWait'
+        : status === 'retrying'
+          ? 'Network drop — auto-retrying'
+          : speedBytesPerSec > 0 && speedBytesPerSec < 180 * 1024
+            ? `Slow link · ${streams}x streams`
+            : `${streams}x adaptive streams`);
     params.onProgress({
       loadedBytes: Math.min(file.size, uploadedBytes),
       totalBytes: file.size,
@@ -1375,31 +1503,60 @@ export async function uploadFileDirectBrowserMtproto(params: {
       totalParts,
       status,
       statusText,
+      speedBytesPerSec,
+      etaSeconds,
+      activeStreams: streams,
+      networkHint: hint,
+      retryCount: totalRetries,
     });
   };
 
-  emit('uploading', `Uploading single file (${Math.round((completedParts / totalParts) * 100)}%)`);
+  emit('uploading', `Uploading (${Math.round((completedParts / totalParts) * 100)}%)`);
+
+  // Shared lightweight next-part prefetch slot (only 1 buffer of <=512 KiB ahead)
+  const claimNextPartIndex = (): number | null => {
+    if (cursor >= pendingParts.length) return null;
+    return pendingParts[cursor++];
+  };
 
   const runPartWorker = async () => {
-    while (cursor < pendingParts.length) {
+    let prefetched: { partNumber: number; promise: Promise<ArrayBuffer> } | null = null;
+
+    while (true) {
       if (params.signal?.aborted) {
-        await saveUploadCheckpoint({
-          ...checkpoint!,
-          completedParts: Array.from(doneSet),
-          updatedAt: Date.now(),
-        });
+        await scheduleCheckpointSave(true);
         throw new Error('Paused');
       }
-      const myIdx = cursor++;
-      const partNumber = pendingParts[myIdx];
+
+      const partNumber = prefetched ? prefetched.partNumber : claimNextPartIndex();
+      if (partNumber === null) break;
+
       const start = partNumber * TELEDRIVE_TG_PART_BYTES;
       const end = Math.min(start + TELEDRIVE_TG_PART_BYTES, file.size);
+      const bufferPromise = prefetched ? prefetched.promise : file.slice(start, end).arrayBuffer();
+      prefetched = null;
+
+      // Read-ahead prefetch for the very next pending chunk while waiting/uploading this chunk
+      const lookAheadPart = cursor < pendingParts.length ? claimNextPartIndex() : null;
+      if (lookAheadPart !== null) {
+        const nextStart = lookAheadPart * TELEDRIVE_TG_PART_BYTES;
+        const nextEnd = Math.min(nextStart + TELEDRIVE_TG_PART_BYTES, file.size);
+        const prefetchPromise = file.slice(nextStart, nextEnd).arrayBuffer();
+        prefetchPromise.catch(() => {});
+        prefetched = {
+          partNumber: lookAheadPart,
+          promise: prefetchPromise,
+        };
+      }
+
+      let attempt = 0;
+      const maxTransientRetries = 5;
 
       while (true) {
         await waitForGlobalWorkerSlot(params.signal);
+        const startedAt = Date.now();
         try {
-          // Zero-RAM File.slice() per part iteration -> released right after send
-          const ab = await file.slice(start, end).arrayBuffer();
+          const ab = await bufferPromise;
           const sliceBuf = Buffer.from(ab);
           await (isBig
             ? client.invoke(
@@ -1419,17 +1576,20 @@ export async function uploadFileDirectBrowserMtproto(params: {
               ));
           doneSet.add(partNumber);
           completedParts += 1;
-          uploadedBytes = Math.min(file.size, uploadedBytes + (end - start));
+          const chunkLen = end - start;
+          uploadedBytes = Math.min(file.size, uploadedBytes + chunkLen);
+          speedSamples.push({ ts: Date.now(), bytes: chunkLen });
+          recordAdaptiveChunkSuccess(Date.now() - startedAt);
           if (completedParts % 8 === 0 || completedParts === totalParts) {
-            await saveUploadCheckpoint({
-              ...checkpoint!,
-              completedParts: Array.from(doneSet),
-              updatedAt: Date.now(),
-            });
+            scheduleCheckpointSave(false);
           }
-          emit('uploading', `Single file · ${Math.min(97, Math.round((completedParts / totalParts) * 97))}%`);
+          emit('uploading', `${Math.min(97, Math.round((completedParts / totalParts) * 97))}%`);
           break;
-        } catch (err) {
+        } catch (err: any) {
+          if (params.signal?.aborted || /Paused|Cancelled|abort/i.test(String(err?.message || ''))) {
+            await scheduleCheckpointSave(true);
+            throw new Error('Paused');
+          }
           if (isBrowserMtprotoAuthError(err)) {
             await clearUploadCheckpoint(fingerprint);
             await purgeDeadBrowserSession(true);
@@ -1447,11 +1607,24 @@ export async function uploadFileDirectBrowserMtproto(params: {
             emit('throttled', `Throttled — Auto-Resuming (${floodSec + 1}s)`);
             continue;
           }
-          await saveUploadCheckpoint({
-            ...checkpoint!,
-            completedParts: Array.from(doneSet),
-            updatedAt: Date.now(),
-          });
+          attempt += 1;
+          totalRetries += 1;
+          recordAdaptiveBackoff();
+          scheduleCheckpointSave(false);
+          if (attempt <= maxTransientRetries) {
+            const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+            const waitMs = Math.min(10_000, 600 * Math.pow(2, attempt - 1) + Math.round(Math.random() * 400));
+            emit(
+              'retrying',
+              isOffline
+                ? `Offline — waiting for network...`
+                : `Retrying part ${partNumber + 1} (${attempt}/${maxTransientRetries})...`,
+              isOffline ? 'No internet connection' : `Network drop · retry ${attempt}/${maxTransientRetries}`
+            );
+            await waitForOnlineOrDelay(isOffline ? 5000 : waitMs, params.signal);
+            continue;
+          }
+          await scheduleCheckpointSave(true);
           throw err;
         } finally {
           releaseGlobalWorkerSlot();
@@ -1460,11 +1633,11 @@ export async function uploadFileDirectBrowserMtproto(params: {
     }
   };
 
-  // Funnel file parts through global 3-worker semaphore (up to 3 workers per active file share)
-  const localPool = Array.from({ length: Math.min(GLOBAL_MTPROTO_WORKERS, Math.max(1, pendingParts.length)) }, () =>
-    runPartWorker()
-  );
+  // Spawn adaptive pool up to MAX_MTPROTO_WORKERS; gated cleanly by waitForGlobalWorkerSlot
+  const poolSize = Math.min(MAX_MTPROTO_WORKERS, Math.max(1, pendingParts.length));
+  const localPool = Array.from({ length: poolSize }, () => runPartWorker());
   await Promise.all(localPool);
+  await pendingCheckpointWrite;
 
   let updates: any;
   try {

@@ -463,6 +463,22 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+  if (bytesPerSec < 1024 * 1024) return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return '';
+  if (seconds < 60) return `~${Math.ceil(seconds)}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.ceil(seconds % 60);
+  if (mins < 60) return secs > 0 ? `~${mins}m ${secs}s` : `~${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  return `~${hrs}h ${mins % 60}m`;
+}
+
 export function classifyUploadKind(file: File): 'pdf' | 'audio' | 'video' | 'doc' {
   const extension = file.name.toLowerCase().split('.').pop() || '';
   const mime = (file.type || '').toLowerCase();
@@ -878,24 +894,60 @@ export async function uploadFileToTeleDrive(
   const mimeType = file.type || 'application/octet-stream';
   onProgress?.(2, 0, file.size, 'ፋይሉን በTelegram ቋሚ ማከማቻ ለመጫን በማዘጋጀት ላይ...');
 
-  const form = new FormData();
-  form.append('uploadId', uploadId);
-  form.append('originalFileName', file.name);
-  form.append('mimeType', mimeType);
-  if (options?.deptId) form.append('deptId', String(options.deptId));
-  if (options?.grade != null) form.append('grade', String(options.grade));
-  if (options?.forMessage) form.append('forMessage', '1');
-  form.append('file', file, file.name);
+  const maxRelayAttempts = 3;
+  let res: any = null;
+  let lastErr: any = null;
+  for (let attempt = 1; attempt <= maxRelayAttempts; attempt++) {
+    if (options?.signal?.aborted) {
+      throw new Error('Paused');
+    }
+    const form = new FormData();
+    form.append('uploadId', uploadId);
+    form.append('originalFileName', file.name);
+    form.append('mimeType', mimeType);
+    if (options?.deptId) form.append('deptId', String(options.deptId));
+    if (options?.grade != null) form.append('grade', String(options.grade));
+    if (options?.forMessage) form.append('forMessage', '1');
+    form.append('file', file, file.name);
 
-  const res = await uploadFormDataWithProgress(
-    '/api/files/teledrive/upload',
-    form,
-    (loaded, total) => {
-      const pct = Math.min(95, Math.max(5, Math.round((loaded / Math.max(1, total)) * 95)));
-      onProgress?.(pct, loaded, total, 'ፋይሉን ወደ Telegram በመጫን ላይ...');
-    },
-    options?.signal
-  );
+    try {
+      res = await uploadFormDataWithProgress(
+        '/api/files/teledrive/upload',
+        form,
+        (loaded, total) => {
+          const pct = Math.min(95, Math.max(5, Math.round((loaded / Math.max(1, total)) * 95)));
+          onProgress?.(
+            pct,
+            loaded,
+            total,
+            attempt > 1 ? `እንደገና በመሞከር ላይ (${attempt}/${maxRelayAttempts})...` : 'ፋይሉን ወደ Telegram በመጫን ላይ...'
+          );
+        },
+        options?.signal
+      );
+      lastErr = null;
+      break;
+    } catch (err: any) {
+      lastErr = err;
+      if (options?.signal?.aborted || /Paused|Cancelled|abort/i.test(String(err?.message || ''))) {
+        throw err;
+      }
+      if (attempt < maxRelayAttempts && isRetryableUploadError(err)) {
+        const delayMs = 900 * attempt;
+        onProgress?.(
+          3,
+          0,
+          file.size,
+          `ኔትወርክ ተቋርጧል — በ${Math.ceil(delayMs / 1000)} ሰከንድ ውስጥ እንደገና ይሞክራል (${attempt}/${maxRelayAttempts})...`
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+
   onProgress?.(100, file.size, file.size, 'ፋይሉ በTelegram በቋሚነት ተቀምጧል (የጫነው ተጠቃሚ እስኪሰርዘው ድረስ ይቆያል)።');
   return {
     uploadId: String(res?.uploadId || uploadId),
