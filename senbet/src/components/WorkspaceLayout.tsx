@@ -31,8 +31,11 @@ import {
   formatEthiopianTime,
   getDepartmentLabel,
   getGradeLabel,
+  getRbacDepartmentLabel,
   hasDelegatedPermission,
   isAdminStaff,
+  isTeacherRole,
+  normalizeRbacDepartment,
   ROLE_LABELS,
   syncDepartmentsRegistry,
 } from '../utils/school';
@@ -107,7 +110,7 @@ function getNavItems(user: UserRecord): NavItem[] {
     ];
   }
 
-  if (user.role === 'teacher') {
+  if (isTeacherRole(user.role)) {
     return [
       { id: 'exams', label: 'ውጤትና አቴንዳንስ', shortLabel: 'ውጤት', group: 'main', icon: ClipboardCheck },
       { id: 'resources', label: 'የትምህርት ግብአቶች', shortLabel: 'ግብአቶች', group: 'main', icon: BookOpen },
@@ -308,9 +311,10 @@ export function WorkspaceLayout({
   const activeNav = navItems.find((n) => n.id === activeTab) || navItems[0];
   const hasMessagesTab = navItems.some((n) => n.id === 'messages');
 
-  const roleScopeText =
-    currentUser.role === 'teacher'
-      ? `${getGradeLabel(currentUser.assignedGrade)}${currentUser.subject ? ` · ${currentUser.subject}` : ''}`
+  const roleScopeText = isTeacherRole(currentUser.role)
+    ? `${getGradeLabel(currentUser.assignedGrade)} · ${getRbacDepartmentLabel(
+        normalizeRbacDepartment(currentUser.department, currentUser.role)
+      )}${currentUser.subject ? ` · ${currentUser.subject}` : ''}`
       : currentUser.role === 'student'
       ? getGradeLabel(currentUser.assignedGrade)
       : currentUser.department
@@ -922,12 +926,12 @@ export function WorkspaceLayout({
                       onSettingsUpdated={onSettingsUpdated}
                     />
                   )}
-                  {activeTab === 'finance' && (['head', 'deputy', 'accountant'].includes(currentUser.role) || hasDelegatedPermission(currentUser, 'finance')) && (
+                  {activeTab === 'finance' && (['admin', 'head', 'deputy', 'accountant'].includes(currentUser.role) || hasDelegatedPermission(currentUser, 'finance')) && (
                     <FinanceView currentUser={currentUser} systemSettings={systemSettings} />
                   )}
                   {activeTab === 'resources' &&
                     (isAdminStaff(currentUser.role) ||
-                      currentUser.role === 'teacher' ||
+                      isTeacherRole(currentUser.role) ||
                       currentUser.role === 'student' ||
                       hasDelegatedPermission(currentUser, 'resources')) && (
                       <ResourcesView currentUser={currentUser} />

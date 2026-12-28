@@ -45,7 +45,7 @@ import {
   isHighRamDesktop,
   remuxCompanionMp4IfNeeded,
 } from '../utils/companionRendition';
-import { DIVISIONS, getDepartmentLabel, getGradeLabel, GRADES } from '../utils/school';
+import { DIVISIONS, getDepartmentLabel, getGradeLabel, GRADES, isTeacherRole } from '../utils/school';
 const MediaPreviewModal = React.lazy(() =>
   import('./MediaPreviewModal').then((m) => ({ default: m.MediaPreviewModal }))
 );
@@ -187,7 +187,7 @@ export function UploadStudio({
   const [batchDescription, setBatchDescription] = useState('');
   const [targetDivision, setTargetDivision] = useState<'all' | DivisionId>('all');
   const [targetGrade, setTargetGrade] = useState<string>(
-    currentUser.role === 'teacher' && currentUser.assignedGrade ? String(currentUser.assignedGrade) : ''
+    isTeacherRole(currentUser.role) && currentUser.assignedGrade ? String(currentUser.assignedGrade) : ''
   );
   const [targetDept, setTargetDept] = useState<DepartmentId>(
     currentUser.department || departments[0]?.id || 'education'

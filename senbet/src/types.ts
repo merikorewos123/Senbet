@@ -1,12 +1,18 @@
 export type UserRole =
+  | 'admin'
   | 'head'
   | 'deputy'
   | 'secretary'
   | 'dept_head'
   | 'dept_member'
   | 'teacher'
+  | 'timihirt_teacher'
+  | 'mezmur_teacher'
   | 'accountant'
   | 'student';
+
+export type RbacDepartment = 'timihirt' | 'mezmur' | 'all';
+export type RecordDepartment = 'timihirt' | 'mezmur';
 
 export type DelegatedPermission =
   | 'stats'
@@ -64,11 +70,13 @@ export interface UserRecord {
   fullName: string;
   role: UserRole;
   status?: UserStatus;
+  is_active?: boolean;
   mustChangePassword?: boolean;
   tokenVersion?: number;
   age: number | null;
   educationLevel: string | null;
   assignedGrade: number | null;
+  assigned_class_id?: string | null;
   department: DepartmentId | null;
   subDeptId?: string | null;
   subject: string | null;
@@ -334,6 +342,8 @@ export interface ExamResult {
   studentId: number;
   studentName?: string;
   grade: number;
+  class_id?: string | null;
+  department?: RecordDepartment | null;
   subject: string;
   examTitle: string;
   score: number;
@@ -341,6 +351,7 @@ export interface ExamResult {
   term: string;
   remarks: string;
   recordedBy: number;
+  created_by?: number;
   recordedByName?: string;
   updatedAt: string;
 }
@@ -350,10 +361,13 @@ export interface AttendanceRecord {
   studentId: number;
   studentName?: string;
   grade: number;
+  class_id?: string | null;
+  department?: RecordDepartment | null;
   date: string;
   status: AttendanceStatus;
   note: string;
   recordedBy: number;
+  created_by?: number;
   recordedByName?: string;
   createdAt: string;
 }

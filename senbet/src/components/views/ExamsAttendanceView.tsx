@@ -23,13 +23,17 @@ import {
   ATTENDANCE_LABELS,
   formatEthiopianNumeric,
   formatEthiopianReadable,
+  getEffectiveClassId,
   getGradeLabel,
+  getRbacDepartmentLabel,
   getRecentSundays,
   getTodayIsoEat,
   GRADES,
   hasDelegatedPermission,
   isAdminStaff,
   isLeadershipRole,
+  isTeacherRole,
+  normalizeRbacDepartment,
   toEthiopianDate,
 } from '../../utils/school';
 import { EthiopianDateInput } from '../EthiopianDateInput';
@@ -38,6 +42,7 @@ import type {
   AttendanceRecord,
   AttendanceStatus,
   ExamResult,
+  RecordDepartment,
   SystemSettings,
   UserRecord,
 } from '../../types';
@@ -64,22 +69,40 @@ function cellBadgeClasses(status?: AttendanceStatus): string {
   return 'border-white/15 bg-white/5 text-white/60';
 }
 
+function shortDeptBadge(dept?: string | null): { label: string; cls: string } {
+  const v = String(dept || '').trim().toLowerCase();
+  if (v === 'mezmur' || v === 'choir') {
+    return {
+      label: 'መዝሙር',
+      cls: 'border-purple-300/35 bg-purple-400/15 text-purple-100',
+    };
+  }
+  return {
+    label: 'ትምህርት',
+    cls: 'border-sky-300/35 bg-sky-400/15 text-sky-100',
+  };
+}
+
 export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttendanceViewProps) {
   const shouldReduceMotion = useReducedMotion();
+  const isTeacher = isTeacherRole(currentUser.role);
+  const teacherDept: RecordDepartment =
+    normalizeRbacDepartment(currentUser.department, currentUser.role) === 'mezmur' ? 'mezmur' : 'timihirt';
+  const teacherGrade = Number(currentUser.assignedGrade || getEffectiveClassId(currentUser) || 0);
   const [activeSubTab, setActiveSubTab] = useState<'exams' | 'attendance'>('exams');
   const [exams, setExams] = useState<ExamResult[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [absenceAlerts, setAbsenceAlerts] = useState<AbsenceAlert[]>([]);
   const [students, setStudents] = useState<UserRecord[]>([]);
-  const [selectedGrade, setSelectedGrade] = useState<number>(
-    currentUser.role === 'teacher' && currentUser.assignedGrade ? currentUser.assignedGrade : 0
-  );
+  const [selectedGrade, setSelectedGrade] = useState<number>(isTeacher && teacherGrade ? teacherGrade : 0);
+  const [deptFilter, setDeptFilter] = useState<'all' | RecordDepartment>(isTeacher ? teacherDept : 'all');
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
   // New exam form
   const [examStudentId, setExamStudentId] = useState('');
+  const [examDept, setExamDept] = useState<RecordDepartment>(isTeacher ? teacherDept : 'timihirt');
   const [subject, setSubject] = useState(currentUser.subject || '');
   const [examTitle, setExamTitle] = useState('');
   const [score, setScore] = useState('');
@@ -107,9 +130,17 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const isAdmin = isAdminStaff(currentUser.role);
   const hasExamsPerm = hasDelegatedPermission(currentUser, 'exams');
   const canSeeAllGrades = isAdmin || hasExamsPerm;
-  const isTeacherEditor = currentUser.role === 'teacher' && Number(currentUser.assignedGrade || 0) > 0;
-  const canManageAttendance = isAdmin || currentUser.role === 'teacher' || hasExamsPerm;
-  const canManageExams = isLeadershipRole(currentUser.role) || currentUser.role === 'teacher' || hasExamsPerm;
+  const activeWriteDept: RecordDepartment | null = isTeacher
+    ? teacherDept
+    : deptFilter === 'timihirt' || deptFilter === 'mezmur'
+    ? deptFilter
+    : null;
+  const activeWriteGrade = isTeacher ? teacherGrade : selectedGrade;
+  const isTeacherEditor = isTeacher && teacherGrade > 0;
+  const isGridEditor =
+    isTeacherEditor || (isAdmin && activeWriteDept !== null && activeWriteGrade > 0);
+  const canManageAttendance = isAdmin || isTeacher || hasExamsPerm;
+  const canManageExams = isLeadershipRole(currentUser.role) || isTeacher || hasExamsPerm;
   const showAbsenceAlerts = systemSettings?.absence_alerts !== false;
   const allowUniversalExport = systemSettings?.universal_exports !== false;
 
@@ -142,28 +173,46 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
 
   const baseSundayCols = useMemo(() => getRecentSundays(6, attDate), [attDate]);
 
+  const matchesDept = (recDept?: string | null) => {
+    const norm = String(recDept || 'timihirt').trim().toLowerCase() === 'mezmur' || String(recDept || '').trim().toLowerCase() === 'choir'
+      ? 'mezmur'
+      : 'timihirt';
+    if (isTeacher) return norm === teacherDept;
+    if (deptFilter !== 'all') return norm === deptFilter;
+    return true;
+  };
+
   const visibleStudents = students.filter((s) => {
-    if (currentUser.role === 'teacher') return s.assignedGrade === currentUser.assignedGrade;
-    if (selectedGrade > 0) return s.assignedGrade === selectedGrade;
+    if (isTeacher) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === teacherGrade;
+    if (selectedGrade > 0) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade;
     return true;
   });
 
   const savedLookup = useMemo(() => {
     const map = new Map<string, AttendanceRecord>();
     for (const rec of attendance) {
+      if (activeWriteDept) {
+        const recDeptNorm = String(rec.department || 'timihirt').trim().toLowerCase() === 'mezmur' ? 'mezmur' : 'timihirt';
+        if (recDeptNorm !== activeWriteDept) continue;
+      }
+      if (activeWriteGrade > 0 && Number(rec.grade) !== activeWriteGrade) continue;
       map.set(`${rec.studentId}|${rec.date}`, rec);
     }
     return map;
-  }, [attendance]);
+  }, [attendance, activeWriteDept, activeWriteGrade]);
 
   const takenDateStats = useMemo(() => {
     const counts = new Map<string, number>();
     for (const rec of attendance) {
-      if (isTeacherEditor && Number(rec.grade) !== Number(currentUser.assignedGrade)) continue;
+      if (activeWriteDept) {
+        const recDeptNorm = String(rec.department || 'timihirt').trim().toLowerCase() === 'mezmur' ? 'mezmur' : 'timihirt';
+        if (recDeptNorm !== activeWriteDept) continue;
+      }
+      if (activeWriteGrade > 0 && Number(rec.grade) !== activeWriteGrade) continue;
       if (rec.date) counts.set(rec.date, (counts.get(rec.date) || 0) + 1);
     }
     return counts;
-  }, [attendance, isTeacherEditor, currentUser.assignedGrade]);
+  }, [attendance, activeWriteDept, activeWriteGrade]);
 
   const takenDatesDesc = useMemo(
     () => Array.from(takenDateStats.keys()).sort((a, b) => b.localeCompare(a)),
@@ -209,7 +258,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function setCellStatus(studentId: number, dateIso: string, nextStatus: AttendanceStatus) {
-    if (!isTeacherEditor) return;
+    if (!isGridEditor) return;
     const key = `${studentId}|${dateIso}`;
     const existing = getCellState(studentId, dateIso);
     setActiveEditDate(dateIso);
@@ -220,7 +269,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function cycleCellStatus(studentId: number, dateIso: string) {
-    if (!isTeacherEditor) return;
+    if (!isGridEditor) return;
     const cur = getCellState(studentId, dateIso).status;
     const idx = cur ? STATUS_CYCLE.indexOf(cur) : -1;
     const next = STATUS_CYCLE[(idx + 1) % STATUS_CYCLE.length];
@@ -228,7 +277,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function handleCellKeyDown(e: React.KeyboardEvent, studentId: number, dateIso: string) {
-    if (!isTeacherEditor) return;
+    if (!isGridEditor) return;
     const k = e.key.toLowerCase();
     if (k === 'p') {
       e.preventDefault();
@@ -246,7 +295,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function handleSelectDateToEdit(isoDate: string) {
-    if (!isTeacherEditor || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return;
+    if (!isGridEditor || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return;
     setErrorMsg('');
     setActiveEditDate(isoDate);
     setCustomSessionDates((prev) => (prev.includes(isoDate) ? prev : [...prev, isoDate]));
@@ -255,7 +304,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function openAddDateModal() {
-    if (!isTeacherEditor) return;
+    if (!isGridEditor) return;
     setErrorMsg('');
     setStatusMsg('');
     setNewSessionDate(attDate || getTodayIsoEat());
@@ -264,7 +313,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   function markLatestSundayAllPresent() {
-    if (!isTeacherEditor) return;
+    if (!isGridEditor) return;
     const targetIso = targetSessionIso;
     setDirtyCells((prev) => {
       const next = { ...prev };
@@ -279,16 +328,19 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   const visibleExams = exams.filter((e) => {
+    if (!matchesDept(e.department)) return false;
     if (canSeeAllGrades && selectedGrade > 0) return e.grade === selectedGrade;
     return true;
   });
 
   const visibleAttendanceHistory = attendance.filter((a) => {
+    if (!matchesDept(a.department)) return false;
     if (canSeeAllGrades && selectedGrade > 0) return a.grade === selectedGrade;
     return true;
   });
 
   const filteredAlerts = absenceAlerts.filter((al) => {
+    if (!matchesDept((al as any).department)) return false;
     if (canSeeAllGrades && selectedGrade > 0) return al.grade === selectedGrade;
     return true;
   });
@@ -316,7 +368,9 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           {
             title: 'የክፍሉ ተማሪዎች',
             value: visibleStudents.length,
-            sub: currentUser.role === 'teacher' ? getGradeLabel(currentUser.assignedGrade) : 'በተመረጠው ክፍል',
+            sub: isTeacher
+              ? `${getGradeLabel(teacherGrade)} · ${shortDeptBadge(teacherDept).label}`
+              : 'በተመረጠው ክፍል',
             icon: Users,
             gradient: 'from-amber-400 to-orange-500',
             trendColor: 'text-amber-200',
@@ -364,6 +418,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           maxScore: Number(maxScore),
           term,
           remarks,
+          department: isTeacher ? teacherDept : examDept,
         }),
       });
       setExams((prev) => [res.exam, ...prev]);
@@ -410,7 +465,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
 
   async function handleConfirmAddDate(e: React.FormEvent) {
     e.preventDefault();
-    if (!isTeacherEditor) return;
+    if (!isGridEditor || !activeWriteDept || activeWriteGrade <= 0) return;
     setErrorMsg('');
     setStatusMsg('');
     const chosenDate = (newSessionDate || attDate || getTodayIsoEat()).trim();
@@ -429,7 +484,8 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
         body: JSON.stringify({
           date: chosenDate,
           defaultStatus: newSessionDefaultStatus,
-          grade: currentUser.assignedGrade,
+          grade: activeWriteGrade,
+          department: activeWriteDept,
         }),
       });
       setCustomSessionDates((prev) => (prev.includes(chosenDate) ? prev : [...prev, chosenDate]));
@@ -447,14 +503,18 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   async function handleConfirmDeleteDate() {
-    if (!isTeacherEditor || !deleteDateTarget) return;
+    if (!isGridEditor || !deleteDateTarget || !activeWriteDept || activeWriteGrade <= 0) return;
     const targetIso = deleteDateTarget;
     setErrorMsg('');
     setStatusMsg('');
     setDeletingDate(true);
     try {
+      const qs = new URLSearchParams({
+        grade: String(activeWriteGrade),
+        department: activeWriteDept,
+      });
       const res = await apiFetch<{ ok: boolean; deletedCount: number }>(
-        `/api/attendance/date/${encodeURIComponent(targetIso)}?grade=${encodeURIComponent(String(currentUser.assignedGrade || ''))}`,
+        `/api/attendance/date/${encodeURIComponent(targetIso)}?${qs.toString()}`,
         { method: 'DELETE' }
       );
       setDirtyCells((prev) => {
@@ -481,7 +541,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   }
 
   async function handleBatchSaveAttendance() {
-    if (!isTeacherEditor) return;
+    if (!isGridEditor || !activeWriteDept || activeWriteGrade <= 0) return;
     setErrorMsg('');
     setStatusMsg('');
     const dirtyEntries = Object.entries(dirtyCells).map(([key, val]) => {
@@ -521,13 +581,13 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
         const d = uniqueDates[0];
         const res = await apiFetch<{ ok: boolean; saved: number }>(`/api/attendance/date/${encodeURIComponent(d)}`, {
           method: 'PUT',
-          body: JSON.stringify({ grade: currentUser.assignedGrade, entries: byDate.get(d)! }),
+          body: JSON.stringify({ grade: activeWriteGrade, department: activeWriteDept, entries: byDate.get(d)! }),
         });
         totalSaved = res.saved ?? entries.length;
       } else {
         const res = await apiFetch<{ ok: boolean; saved: number }>('/api/attendance/bulk', {
           method: 'POST',
-          body: JSON.stringify({ grade: currentUser.assignedGrade, entries }),
+          body: JSON.stringify({ grade: activeWriteGrade, department: activeWriteDept, entries }),
         });
         totalSaved = res.saved ?? entries.length;
       }
@@ -611,12 +671,13 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     }
   }
 
-  const gradeScopeLabel =
-    currentUser.role === 'teacher'
-      ? `${getGradeLabel(currentUser.assignedGrade)}${currentUser.subject ? ` - ${currentUser.subject}` : ''}`
-      : selectedGrade > 0
-      ? getGradeLabel(selectedGrade)
-      : 'ሁሉም ክፍሎች (1ኛ - 12ኛ)';
+  const gradeScopeLabel = isTeacher
+    ? `${getGradeLabel(teacherGrade)} · ${getRbacDepartmentLabel(teacherDept)}${
+        currentUser.subject ? ` - ${currentUser.subject}` : ''
+      }`
+    : `${selectedGrade > 0 ? getGradeLabel(selectedGrade) : 'ሁሉም ክፍሎች (1ኛ - 12ኛ)'}${
+        deptFilter !== 'all' ? ` · ${getRbacDepartmentLabel(deptFilter)}` : ''
+      }`;
 
   const dirtyCount = Object.keys(dirtyCells).length;
 
@@ -629,17 +690,49 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           <p className="mt-0.5 text-xs text-white/70">
             {currentUser.role === 'student'
               ? `${getGradeLabel(currentUser.assignedGrade)} — የራስዎ የፈተና ውጤቶችና የአቴንዳንስ መዝገብ`
-              : currentUser.role === 'teacher'
-              ? `የተመደቡበት ክፍል፡ ${getGradeLabel(currentUser.assignedGrade)}`
-              : 'የሁሉም ክፍሎች (1ኛ - 12ኛ) የተማሪዎች ውጤትና አቴንዳንስ መቆጣጠሪያ'}
+              : isTeacher
+              ? `የተመደቡበት ክፍል፡ ${getGradeLabel(teacherGrade)} · ${getRbacDepartmentLabel(teacherDept)}`
+              : 'የሁሉም ክፍሎች (ትምህርት እና መዝሙር) የተማሪዎች ውጤትና አቴንዳንስ መቆጣጠሪያ'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {isAdmin && (
+            <div className="flex items-center gap-1 rounded-full border border-white/15 bg-white/10 p-0.5 backdrop-blur-md">
+              {(
+                [
+                  ['all', 'ሁሉም (All)'],
+                  ['timihirt', 'ትምህርት'],
+                  ['mezmur', 'መዝሙር'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setDeptFilter(key);
+                    setDirtyCells({});
+                    if (key === 'timihirt' || key === 'mezmur') setExamDept(key);
+                  }}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    deptFilter === key
+                      ? 'bg-amber-300 text-zinc-950'
+                      : 'text-white/80 hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
           {canSeeAllGrades && (
             <select
               value={selectedGrade}
-              onChange={(e) => setSelectedGrade(Number(e.target.value))}
+              onChange={(e) => {
+                setSelectedGrade(Number(e.target.value));
+                setDirtyCells({});
+              }}
               className="glass-input px-3 py-2 text-xs font-medium"
             >
               <option value={0} className="bg-slate-900 text-white">
@@ -724,6 +817,23 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
             <form onSubmit={handleAddExam} className="glass-card rounded-2xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 pb-3">
                 <h3 className="text-sm font-bold text-white">አዲስ የፈተና ውጤት መመዝገቢያ</h3>
+                {isTeacher ? (
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${shortDeptBadge(teacherDept).cls}`}
+                  >
+                    {getRbacDepartmentLabel(teacherDept)}
+                  </span>
+                ) : isAdmin ? (
+                  <select
+                    value={examDept}
+                    onChange={(e) => setExamDept(e.target.value as RecordDepartment)}
+                    className="glass-input px-3 py-1 text-[11px] font-semibold"
+                    aria-label="ክፍል ይምረጡ"
+                  >
+                    <option value="timihirt" className="bg-slate-900 text-white">ትምህርት ክፍል (Timihirt)</option>
+                    <option value="mezmur" className="bg-slate-900 text-white">መዝሙር ክፍል (Mezmur)</option>
+                  </select>
+                ) : null}
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -875,6 +985,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                     <tr>
                       <th className="px-4 py-3 font-semibold">ተማሪ</th>
                       <th className="px-4 py-3 font-semibold">ክፍል</th>
+                      <th className="px-4 py-3 font-semibold">ዘርፍ</th>
                       <th className="px-4 py-3 font-semibold">የትምህርት አይነት</th>
                       <th className="px-4 py-3 font-semibold">ፈተና</th>
                       <th className="px-4 py-3 font-semibold text-right">ውጤት</th>
@@ -883,10 +994,17 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
-                    {visibleExams.map((ex) => (
+                    {visibleExams.map((ex) => {
+                      const deptBadge = shortDeptBadge(ex.department);
+                      return (
                       <tr key={ex.id} className="hover:bg-white/[0.04]">
                         <td className="px-4 py-3 font-semibold text-white">{ex.studentName}</td>
                         <td className="px-4 py-3 text-white/75">{getGradeLabel(ex.grade)}</td>
+                        <td className="px-4 py-3">
+                          <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${deptBadge.cls}`}>
+                            {deptBadge.label}
+                          </span>
+                        </td>
                         <td className="px-4 py-3 text-white/90">{ex.subject}</td>
                         <td className="px-4 py-3 text-white/75">{ex.examTitle}</td>
                         <td className="px-4 py-3 text-right font-mono font-bold text-amber-200 tabular-nums">
@@ -916,7 +1034,8 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                           </td>
                         )}
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -937,32 +1056,41 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                 </h3>
               </div>
               <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {filteredAlerts.map((al) => (
+                {filteredAlerts.map((al) => {
+                  const badge = shortDeptBadge((al as any).department);
+                  return (
                   <div
-                    key={al.studentId}
+                    key={`${al.studentId}-${(al as any).department || 'timihirt'}`}
                     className="rounded-xl border border-rose-300/20 bg-white/5 px-3 py-2 text-xs"
                   >
-                    <p className="font-semibold text-white">
-                      {al.studentName} · <span className="text-amber-200">{getGradeLabel(al.grade)}</span>
+                    <p className="flex flex-wrap items-center gap-1.5 font-semibold text-white">
+                      <span>{al.studentName}</span>
+                      <span className="text-amber-200">{getGradeLabel(al.grade)}</span>
+                      <span className={`inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
+                        {badge.label}
+                      </span>
                     </p>
                     <p className="mt-0.5 text-[11px] text-rose-200 font-mono tabular-nums">
                       {al.consecutiveAbsences} ተከታታይ ቀናት ቀርቷል
                     </p>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
 
-          {/* Read-only notice for non-teachers (admins/students) */}
-          {!isTeacherEditor && (
+          {/* Notice when grid editor is unavailable */}
+          {!isGridEditor && (
             <div className="rounded-2xl border border-sky-400/30 bg-sky-950/35 px-4 py-3 text-xs text-sky-100 backdrop-blur-md">
-              የአቴንዳንስ ቀን መጨመር፣ ማስተካከል እና መሰረዝ የሚቻለው ለክፍሉ በተመደበው መምህር ብቻ ነው (Read-Only እይታ)።
+              {isAdmin
+                ? 'አቴንዳንስ ለመውሰድ ወይም ለማስተካከል ከላይ ዘርፍ (ትምህርት ወይም መዝሙር) እና አንድ ክፍል (1ኛ - 12ኛ) ይምረጡ።'
+                : 'የአቴንዳንስ ቀን መጨመር፣ ማስተካከል እና መሰረዝ የሚቻለው ለክፍሉ በተመደበው መምህር ወይም አስተዳዳሪ ብቻ ነው (Read-Only እይታ)።'}
             </div>
           )}
 
-          {/* Excel-Style Multi-Sunday Spreadsheet Grid (Teacher Only) */}
-          {isTeacherEditor && (
+          {/* Excel-Style Multi-Sunday Spreadsheet Grid */}
+          {isGridEditor && (
             <div className="glass-card rounded-2xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
                 <div>
@@ -1215,19 +1343,22 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                       <th className="px-4 py-3 font-semibold">ቀን</th>
                       <th className="px-4 py-3 font-semibold">ተማሪ</th>
                       <th className="px-4 py-3 font-semibold">ክፍል</th>
+                      <th className="px-4 py-3 font-semibold">ዘርፍ</th>
                       <th className="px-4 py-3 font-semibold">ሁኔታ</th>
                       <th className="px-4 py-3 font-semibold">ማስታወሻ</th>
-                      {isTeacherEditor && <th className="px-4 py-3 font-semibold text-right">ድርጊት</th>}
+                      {isGridEditor && <th className="px-4 py-3 font-semibold text-right">ድርጊት</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/10">
-                    {visibleAttendanceHistory.map((rec) => (
+                    {visibleAttendanceHistory.map((rec) => {
+                      const deptBadge = shortDeptBadge(rec.department);
+                      return (
                       <tr key={rec.id} className="hover:bg-white/[0.04]">
                         <td
                           className="px-4 py-3 font-mono text-white/80 tabular-nums"
                           title={formatEthiopianReadable(rec.date)}
                         >
-                          {isTeacherEditor ? (
+                          {isGridEditor ? (
                             <button
                               type="button"
                               onClick={() => handleSelectDateToEdit(rec.date)}
@@ -1241,6 +1372,11 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                         </td>
                         <td className="px-4 py-3 font-semibold text-white">{rec.studentName}</td>
                         <td className="px-4 py-3 text-white/75">{getGradeLabel(rec.grade)}</td>
+                        <td className="px-4 py-3">
+                          <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${deptBadge.cls}`}>
+                            {deptBadge.label}
+                          </span>
+                        </td>
                         <td className="px-4 py-3 font-semibold">
                           <span
                             className={
@@ -1257,7 +1393,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                           </span>
                         </td>
                         <td className="px-4 py-3 text-white/70">{rec.note || '—'}</td>
-                        {isTeacherEditor && (
+                        {isGridEditor && (
                           <td className="px-4 py-3 text-right">
                             <div className="inline-flex items-center gap-1.5">
                               <button
@@ -1282,7 +1418,8 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                           </td>
                         )}
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1380,8 +1517,8 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           </form>
         </div>
       )}
-      {/* Add New Attendance Date Modal (Teacher Only) */}
-      {isTeacherEditor && showAddDateModal && (
+      {/* Add New Attendance Date Modal */}
+      {isGridEditor && showAddDateModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
           role="dialog"
@@ -1391,7 +1528,9 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
             <div className="flex items-center justify-between border-b border-white/15 pb-3">
               <div>
                 <h3 className="text-base font-bold text-white">አዲስ የአቴንዳንስ ቀን ጨምር</h3>
-                <p className="text-xs text-white/70">{getGradeLabel(currentUser.assignedGrade)}</p>
+                <p className="text-xs text-white/70">
+                  {getGradeLabel(activeWriteGrade)} · {activeWriteDept ? getRbacDepartmentLabel(activeWriteDept) : ''}
+                </p>
               </div>
               <button
                 type="button"
@@ -1453,8 +1592,8 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
         </div>
       )}
 
-      {/* Delete Taken Date Confirmation Modal (Teacher Only) */}
-      {isTeacherEditor && deleteDateTarget && (
+      {/* Delete Taken Date Confirmation Modal */}
+      {isGridEditor && deleteDateTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
           role="dialog"
@@ -1483,7 +1622,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                 </strong>
               </p>
               <p>
-                ክፍል፡ <strong className="text-white">{getGradeLabel(currentUser.assignedGrade)}</strong>
+                ክፍል፡ <strong className="text-white">{getGradeLabel(activeWriteGrade)} · {activeWriteDept ? getRbacDepartmentLabel(activeWriteDept) : ''}</strong>
               </p>
               <p className="text-rose-200">
                 የዚህ ቀን {takenDateStats.get(deleteDateTarget) || 0} የተማሪ አቴንዳንስ መዝገቦች በቋሚነት ይሰረዛሉ። እርግጠኛ ነዎት?

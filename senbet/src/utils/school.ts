@@ -10,8 +10,9 @@ import type {
 
 export const GRADES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 
-export const ADMIN_STAFF_ROLES: UserRole[] = ['head', 'deputy', 'secretary'];
-export const LEADERSHIP_ROLES: UserRole[] = ['head', 'deputy'];
+export const ADMIN_STAFF_ROLES: UserRole[] = ['admin', 'head', 'deputy', 'secretary'];
+export const LEADERSHIP_ROLES: UserRole[] = ['admin', 'head', 'deputy'];
+export const TEACHER_ROLES: UserRole[] = ['teacher', 'timihirt_teacher', 'mezmur_teacher'];
 
 export const DELEGATED_PERMISSIONS: ReadonlyArray<{
   key: DelegatedPermission;
@@ -90,6 +91,45 @@ export function isLeadershipRole(role?: UserRole | string | null): boolean {
   return Boolean(role && LEADERSHIP_ROLES.includes(role as UserRole));
 }
 
+export function isTeacherRole(role?: UserRole | string | null): boolean {
+  return Boolean(role && TEACHER_ROLES.includes(role as UserRole));
+}
+
+export function normalizeRbacDepartment(
+  dept?: string | null,
+  role?: UserRole | string | null
+): 'timihirt' | 'mezmur' | 'all' | null {
+  if (role && ADMIN_STAFF_ROLES.includes(role as UserRole)) return 'all';
+  if (role === 'timihirt_teacher') return 'timihirt';
+  if (role === 'mezmur_teacher') return 'mezmur';
+  const v = String(dept || '').trim().toLowerCase();
+  if (v === 'timihirt' || v === 'education') return 'timihirt';
+  if (v === 'mezmur' || v === 'choir') return 'mezmur';
+  if (v === 'all' && role && ADMIN_STAFF_ROLES.includes(role as UserRole)) return 'all';
+  if (role === 'teacher') return 'timihirt';
+  return null;
+}
+
+export function getRbacDepartmentLabel(dept?: string | null): string {
+  const v = String(dept || '').trim().toLowerCase();
+  if (v === 'timihirt' || v === 'education') return 'ትምህርት ክፍል (Timihirt)';
+  if (v === 'mezmur' || v === 'choir') return 'መዝሙር ክፍል (Mezmur)';
+  if (v === 'all') return 'ሁሉም ክፍሎች (All)';
+  return '—';
+}
+
+export function getEffectiveClassId(
+  user?: Pick<UserRecord, 'assigned_class_id' | 'assignedGrade'> | null
+): string | null {
+  if (!user) return null;
+  const raw = user.assigned_class_id != null && String(user.assigned_class_id).trim() !== ''
+    ? String(user.assigned_class_id).trim()
+    : user.assignedGrade != null && Number(user.assignedGrade) > 0
+    ? String(user.assignedGrade)
+    : '';
+  return raw || null;
+}
+
 export const DIVISIONS: { id: DivisionId; label: string; rangeLabel: string; grades: number[] }[] = [
   { id: 'wetani', label: 'ወጣኒ', rangeLabel: '1ኛ - 4ኛ ክፍል', grades: [1, 2, 3, 4] },
   { id: 'maekelawi', label: 'ማእከላዊ', rangeLabel: '5ኛ - 6ኛ ክፍል', grades: [5, 6] },
@@ -152,10 +192,13 @@ export function doesDepartmentAllowMedia(dept: DepartmentId | null | undefined):
 }
 
 export const ROLE_LABELS: Record<UserRole, string> = {
+  admin: 'አስተዳዳሪ (Admin)',
   head: 'የሰንበት ትምህርት ቤት ዋና ሀላፊ',
   deputy: 'ምክትል ሀላፊ',
   secretary: 'ጸሐፊ',
   teacher: 'መምህር',
+  timihirt_teacher: 'የትምህርት ክፍል መምህር',
+  mezmur_teacher: 'የመዝሙር ክፍል መምህር',
   student: 'ተማሪ',
   dept_head: 'የክፍል ሀላፊ (ተመዳቢ)',
   dept_member: 'የክፍል አባል',

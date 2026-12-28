@@ -52,6 +52,7 @@ import {
   getTodayIsoEat,
   GRADES,
   isAdminStaff,
+  isTeacherRole,
   ROLE_LABELS,
   syncDepartmentsRegistry,
 } from '../../utils/school';
@@ -81,7 +82,7 @@ type MsgSubTab = 'inbox' | 'sent' | 'compose';
 function getAllowedTargetModes(role: UserRole): MessageTargetMode[] {
   if (role === 'student') return ['DIRECT_USERS'];
   if (role === 'dept_member' || role === 'accountant') return ['DIRECT_USERS', 'DEPARTMENT'];
-  if (role === 'teacher') return ['DIRECT_USERS', 'GRADE', 'DIVISION'];
+  if (isTeacherRole(role)) return ['DIRECT_USERS', 'GRADE', 'DIVISION'];
   if (role === 'dept_head') return ['DIRECT_USERS', 'DEPARTMENT', 'GRADE', 'DIVISION'];
   return ['DIRECT_USERS', 'DIVISION', 'GRADE', 'DEPARTMENT', 'TEACHERS', 'ALL'];
 }

@@ -27,6 +27,7 @@ import {
   hasDelegatedPermission,
   isAdminStaff,
   isLeadershipRole,
+  isTeacherRole,
   ROLE_LABELS,
 } from '../../utils/school';
 import type { DepartmentMaterial, EducationalResource, ResourceType, UserRecord } from '../../types';
@@ -91,7 +92,7 @@ export function ResourcesView({ currentUser }: ResourcesViewProps) {
   const isReceiver = currentUser.role === 'student';
   const canUpload =
     isAdminStaff(currentUser.role) ||
-    currentUser.role === 'teacher' ||
+    isTeacherRole(currentUser.role) ||
     hasDelegatedPermission(currentUser, 'resources');
 
   async function loadResources() {

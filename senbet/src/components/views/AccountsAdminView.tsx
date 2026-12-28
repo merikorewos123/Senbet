@@ -33,13 +33,17 @@ import {
   getDelegatedPermissionShortLabel,
   getDepartmentLabel,
   getDivisionLabel,
+  getEffectiveClassId,
   getGradeLabel,
+  getRbacDepartmentLabel,
   getStudentRegistrationUrl,
   getTodayIsoEat,
   GRADES,
   hasDelegatedPermission,
   isAdminStaff,
   isLeadershipRole,
+  isTeacherRole,
+  normalizeRbacDepartment,
   ROLE_LABELS,
   sanitizeDelegatedPermissions,
   syncDepartmentsRegistry,
@@ -50,6 +54,7 @@ import type {
   DelegatedPermission,
   DepartmentId,
   DepartmentRecord,
+  RbacDepartment,
   RegistrationRequest,
   StudentTransfer,
   SubDepartment,
@@ -86,6 +91,7 @@ export function AccountsAdminView({
   const [transfers, setTransfers] = useState<StudentTransfer[]>([]);
   const [loading, setLoading] = useState(true);
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
+  const [deptFilter, setDeptFilter] = useState<'all' | 'timihirt' | 'mezmur'>('all');
   const [search, setSearch] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -100,8 +106,10 @@ export function AccountsAdminView({
   const [newEmail, setNewEmail] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>(
-    currentUser.role === 'dept_head' ? 'dept_member' : 'teacher'
+    currentUser.role === 'dept_head' ? 'dept_member' : 'timihirt_teacher'
   );
+  const [newRbacDept, setNewRbacDept] = useState<RbacDepartment>('timihirt');
+  const [newIsActive, setNewIsActive] = useState(true);
   const [newGrade, setNewGrade] = useState<string>('1');
   const [newSubject, setNewSubject] = useState('');
   const [newDept, setNewDept] = useState<DepartmentId>(currentUser.department || 'education');
@@ -131,6 +139,14 @@ export function AccountsAdminView({
   const [permTarget, setPermTarget] = useState<UserRecord | null>(null);
   const [permDraft, setPermDraft] = useState<DelegatedPermission[]>([]);
   const [savingPerms, setSavingPerms] = useState(false);
+
+  // Quick Data Access (RBAC) modal
+  const [accessTarget, setAccessTarget] = useState<UserRecord | null>(null);
+  const [accessRole, setAccessRole] = useState<UserRole>('timihirt_teacher');
+  const [accessDept, setAccessDept] = useState<RbacDepartment>('timihirt');
+  const [accessClassId, setAccessClassId] = useState<string>('1');
+  const [accessIsActive, setAccessIsActive] = useState<boolean>(true);
+  const [savingAccess, setSavingAccess] = useState(false);
 
   // Registration review modal
   const [reviewingReg, setReviewingReg] = useState<RegistrationRequest | null>(null);
@@ -167,7 +183,14 @@ export function AccountsAdminView({
   };
   const canEditUserRow = (u: UserRecord) => {
     if (isAdmin) return true;
-    if (hasAccountsPerm) return ['student', 'teacher', 'dept_member', 'accountant'].includes(u.role);
+    if (hasAccountsPerm) {
+      return (
+        u.role === 'student' ||
+        isTeacherRole(u.role) ||
+        u.role === 'dept_member' ||
+        u.role === 'accountant'
+      );
+    }
     return false;
   };
   const showActionsCol = canManageAccounts || isDeptHead;
@@ -283,11 +306,25 @@ export function AccountsAdminView({
       };
 
       if (canManageAccounts) {
-        if (targetRole === 'teacher' || targetRole === 'student') {
-          payload.assignedGrade = newGrade ? Number(newGrade) : 1;
+        payload.is_active = newIsActive;
+        payload.status = newIsActive ? 'ACTIVE' : 'DISABLED';
+        if (isTeacherRole(targetRole) || targetRole === 'student') {
+          const gradeNum = newGrade ? Number(newGrade) : 1;
+          payload.assignedGrade = gradeNum;
+          payload.assigned_class_id = String(gradeNum);
         }
-        if (targetRole === 'teacher') {
+        if (isTeacherRole(targetRole)) {
           payload.subject = newSubject.trim() || null;
+          payload.department =
+            targetRole === 'timihirt_teacher'
+              ? 'timihirt'
+              : targetRole === 'mezmur_teacher'
+              ? 'mezmur'
+              : newRbacDept === 'mezmur'
+              ? 'mezmur'
+              : 'timihirt';
+        } else if (isAdminStaff(targetRole)) {
+          payload.department = 'all';
         }
         if (targetRole === 'dept_head' || targetRole === 'dept_member') {
           payload.department = newDept;
@@ -328,6 +365,8 @@ export function AccountsAdminView({
       setNewEduLevel('');
       setNewPhone('');
       setNewMustChangePwd(false);
+      setNewIsActive(true);
+      setNewRbacDept('timihirt');
       setNewDelegatedPerms([]);
       setNewProfileImage(null);
       setShowCreate(false);
@@ -350,18 +389,30 @@ export function AccountsAdminView({
         email: editingUser.email || null,
         role: editingUser.role,
         status: editingUser.status || 'ACTIVE',
+        is_active: (editingUser.status || 'ACTIVE') !== 'DISABLED',
         mustChangePassword: Boolean(editingUser.mustChangePassword),
         age: editingUser.age,
         educationLevel: editingUser.educationLevel,
         assignedGrade:
-          editingUser.role === 'student' || editingUser.role === 'teacher'
-            ? editingUser.assignedGrade
+          editingUser.role === 'student' || isTeacherRole(editingUser.role)
+            ? editingUser.assignedGrade || 1
             : null,
-        subject: editingUser.role === 'teacher' ? editingUser.subject || null : null,
-        department:
-          editingUser.role === 'dept_head' || editingUser.role === 'dept_member'
-            ? editingUser.department
+        assigned_class_id:
+          editingUser.role === 'student' || isTeacherRole(editingUser.role)
+            ? String(editingUser.assignedGrade || getEffectiveClassId(editingUser) || 1)
             : null,
+        subject: isTeacherRole(editingUser.role) ? editingUser.subject || null : null,
+        department: isAdminStaff(editingUser.role)
+          ? 'all'
+          : editingUser.role === 'timihirt_teacher'
+          ? 'timihirt'
+          : editingUser.role === 'mezmur_teacher'
+          ? 'mezmur'
+          : editingUser.role === 'teacher'
+          ? normalizeRbacDepartment(editingUser.department, 'teacher') || 'timihirt'
+          : editingUser.role === 'dept_head' || editingUser.role === 'dept_member'
+          ? editingUser.department
+          : null,
         subDeptId:
           editingUser.role === 'dept_head' || editingUser.role === 'dept_member'
             ? editingUser.subDeptId || null
@@ -443,6 +494,72 @@ export function AccountsAdminView({
       setErrorMsg(err.message);
     } finally {
       setSavingPerms(false);
+    }
+  }
+
+  function openAccessModal(target: UserRecord) {
+    setErrorMsg('');
+    setStatusMsg('');
+    setAccessTarget(target);
+    setAccessRole(target.role);
+    const normDept = normalizeRbacDepartment(target.department, target.role);
+    setAccessDept(
+      isAdminStaff(target.role)
+        ? 'all'
+        : normDept === 'mezmur'
+        ? 'mezmur'
+        : 'timihirt'
+    );
+    setAccessClassId(getEffectiveClassId(target) || '1');
+    setAccessIsActive(target.is_active !== false && target.status !== 'DISABLED');
+  }
+
+  async function handleSaveAccess(e: React.FormEvent) {
+    e.preventDefault();
+    if (!accessTarget) return;
+    setSavingAccess(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const resolvedDept: string | null = isAdminStaff(accessRole)
+        ? 'all'
+        : accessRole === 'timihirt_teacher'
+        ? 'timihirt'
+        : accessRole === 'mezmur_teacher'
+        ? 'mezmur'
+        : accessRole === 'teacher'
+        ? accessDept === 'mezmur'
+          ? 'mezmur'
+          : 'timihirt'
+        : accessTarget.department || null;
+      const numericGrade = Number(accessClassId) > 0 ? Number(accessClassId) : null;
+      const payload: Record<string, unknown> = {
+        role: accessRole,
+        department: resolvedDept,
+        is_active: accessIsActive,
+        status: accessIsActive ? (accessTarget.status === 'PENDING' ? 'ACTIVE' : accessTarget.status || 'ACTIVE') : 'DISABLED',
+      };
+      if (isTeacherRole(accessRole) || accessRole === 'student') {
+        payload.assigned_class_id = String(numericGrade || 1);
+        payload.assignedGrade = numericGrade || 1;
+      } else {
+        payload.assigned_class_id = null;
+        payload.assignedGrade = null;
+      }
+      const res = await apiFetch<{ user: UserRecord }>(`/api/users/${accessTarget.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setUsers((prev) => prev.map((u) => (u.id === res.user.id ? res.user : u)));
+      if (res.user.id === currentUser.id && onProfileUpdated) {
+        onProfileUpdated(res.user);
+      }
+      setStatusMsg(`የ${res.user.fullName} የመዳረሻ ፈቃድ ተዘምኗል።`);
+      setAccessTarget(null);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'ፈቃዱን ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingAccess(false);
     }
   }
 
@@ -556,6 +673,10 @@ export function AccountsAdminView({
 
   const filteredUsers = users.filter((u) => {
     if (canManageAccounts && roleFilter !== 'all' && u.role !== roleFilter) return false;
+    if (canManageAccounts && deptFilter !== 'all') {
+      const uDept = normalizeRbacDepartment(u.department, u.role);
+      if (uDept !== deptFilter) return false;
+    }
     if (search.trim()) {
       const q = search.toLowerCase();
       return (
@@ -584,7 +705,7 @@ export function AccountsAdminView({
           idx + 1,
           u.fullName,
           ROLE_LABELS[u.role] || u.role,
-          u.role === 'student' || u.role === 'teacher'
+          u.role === 'student' || isTeacherRole(u.role)
             ? getGradeLabel(u.assignedGrade)
             : u.department
             ? getDepartmentLabel(u.department, departments)
@@ -605,9 +726,9 @@ export function AccountsAdminView({
 
   const pendingRegistrations = registrations.filter((r) => r.status === 'PENDING');
   const registrarCandidates = users.filter((u) =>
-    ['head', 'deputy', 'secretary', 'dept_head', 'teacher'].includes(u.role) && u.status !== 'PENDING'
+    (isAdminStaff(u.role) || u.role === 'dept_head' || isTeacherRole(u.role)) && u.status !== 'PENDING'
   );
-  const teacherList = users.filter((u) => u.role === 'teacher' && u.status !== 'PENDING');
+  const teacherList = users.filter((u) => isTeacherRole(u.role) && u.status !== 'PENDING');
   const studentList = users.filter((u) => u.role === 'student' && u.status !== 'PENDING');
   const showTabs = canManageAccounts || isMemberAdminHead || registrations.length > 0;
 
@@ -824,10 +945,18 @@ export function AccountsAdminView({
                     <label className="block text-xs font-semibold text-white/80">የስራ ድርሻ (Role)</label>
                     <select
                       value={newRole}
-                      onChange={(e) => setNewRole(e.target.value as UserRole)}
+                      onChange={(e) => {
+                        const r = e.target.value as UserRole;
+                        setNewRole(r);
+                        if (r === 'timihirt_teacher') setNewRbacDept('timihirt');
+                        else if (r === 'mezmur_teacher') setNewRbacDept('mezmur');
+                        else if (isAdminStaff(r)) setNewRbacDept('all');
+                      }}
                       className="glass-input mt-1 w-full px-3 py-2 text-xs"
                     >
-                      <option value="teacher" className="bg-slate-900 text-white">መምህር</option>
+                      <option value="timihirt_teacher" className="bg-slate-900 text-white">የትምህርት ክፍል መምህር (Timihirt)</option>
+                      <option value="mezmur_teacher" className="bg-slate-900 text-white">የመዝሙር ክፍል መምህር (Mezmur)</option>
+                      <option value="teacher" className="bg-slate-900 text-white">መምህር (Legacy)</option>
                       <option value="accountant" className="bg-slate-900 text-white">ሂሳብ ሹም (Accountant)</option>
                       {isAdmin && (
                         <option value="dept_head" className="bg-slate-900 text-white">የክፍል ሀላፊ (ተመዳቢ)</option>
@@ -836,6 +965,7 @@ export function AccountsAdminView({
                       <option value="student" className="bg-slate-900 text-white">ተማሪ</option>
                       {isAdmin && (
                         <>
+                          <option value="admin" className="bg-slate-900 text-white">አስተዳዳሪ (Admin)</option>
                           <option value="secretary" className="bg-slate-900 text-white">ጸሐፊ (Secretary)</option>
                           <option value="deputy" className="bg-slate-900 text-white">ምክትል ሀላፊ (Deputy)</option>
                         </>
@@ -847,7 +977,21 @@ export function AccountsAdminView({
                   </div>
                 )}
 
-                {canManageAccounts && (newRole === 'teacher' || newRole === 'student') && (
+                {canManageAccounts && newRole === 'teacher' && (
+                  <div>
+                    <label className="block text-xs font-semibold text-white/80">የመምህር ክፍል (Department)</label>
+                    <select
+                      value={newRbacDept === 'mezmur' ? 'mezmur' : 'timihirt'}
+                      onChange={(e) => setNewRbacDept(e.target.value as RbacDepartment)}
+                      className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                    >
+                      <option value="timihirt" className="bg-slate-900 text-white">ትምህርት ክፍል (Timihirt)</option>
+                      <option value="mezmur" className="bg-slate-900 text-white">መዝሙር ክፍል (Mezmur)</option>
+                    </select>
+                  </div>
+                )}
+
+                {canManageAccounts && (isTeacherRole(newRole) || newRole === 'student') && (
                   <div>
                     <label className="block text-xs font-semibold text-white/80">የሚመደብበት ክፍል (1ኛ - 12ኛ)</label>
                     <select
@@ -864,15 +1008,15 @@ export function AccountsAdminView({
                   </div>
                 )}
 
-                {canManageAccounts && newRole === 'teacher' && (
+                {canManageAccounts && isTeacherRole(newRole) && (
                   <div>
                     <label className="block text-xs font-semibold text-white/80">የሚያስተምሩት ትምህርት (Subject)</label>
                     <input
                       type="text"
-                      required
+                      required={newRole === 'teacher'}
                       value={newSubject}
                       onChange={(e) => setNewSubject(e.target.value)}
-                      placeholder="ለምሳሌ፡ የግዕዝ ንባብ / ነገረ ሃይማኖት"
+                      placeholder="ለምሳሌ፡ የግዕዝ ንባብ / ነገረ ሃይማኖት / መዝሙር"
                       className="glass-input mt-1 w-full px-3 py-2 text-xs"
                     />
                   </div>
@@ -1044,15 +1188,28 @@ export function AccountsAdminView({
                 </div>
               )}
 
-              <label className="inline-flex items-center gap-2 text-xs text-white/80 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={newMustChangePwd}
-                  onChange={(e) => setNewMustChangePwd(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded accent-amber-400"
-                />
-                <span>ተጠቃሚው ሲገባ የይለፍ ቃሉን እንዲቀይር አስገድድ (mustChangePassword)</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-5">
+                {canManageAccounts && (
+                  <label className="inline-flex items-center gap-2 text-xs text-white/85 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newIsActive}
+                      onChange={(e) => setNewIsActive(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-emerald-400"
+                    />
+                    <span>መዳረሻ ክፍት ይሁን (Access Enabled)</span>
+                  </label>
+                )}
+                <label className="inline-flex items-center gap-2 text-xs text-white/80 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newMustChangePwd}
+                    onChange={(e) => setNewMustChangePwd(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-amber-400"
+                  />
+                  <span>ተጠቃሚው ሲገባ የይለፍ ቃሉን እንዲቀይር አስገድድ</span>
+                </label>
+              </div>
 
               <div className="flex justify-end gap-2">
                 <button type="button" onClick={() => setShowCreate(false)} className="glass-btn-secondary">
@@ -1067,46 +1224,79 @@ export function AccountsAdminView({
           )}
 
           {/* Filter & Search Bar */}
-          <div className="glass-card flex flex-wrap items-center justify-between gap-4 rounded-2xl p-4">
-            {canManageAccounts ? (
-              <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/10 p-1">
-                {(
-                  [
-                    ['all', 'ሁሉም'],
-                    ['student', 'ተማሪዎች'],
-                    ['teacher', 'መምህራን'],
-                    ['dept_head', 'የክፍል ሀላፊዎች'],
-                    ['dept_member', 'የክፍል አባላት'],
-                    ['accountant', 'ሂሳብ ሹሞች'],
-                    ['deputy', 'ምክትል'],
-                    ['secretary', 'ጸሐፊ'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setRoleFilter(key)}
-                    className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                      roleFilter === key ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/75 hover:text-white'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="text-xs font-semibold text-white/85">
-                ጠቅላላ መዝገብ፡ <span className="font-mono text-amber-200 tabular-nums">{filteredUsers.length}</span>
+          <div className="glass-card flex flex-col gap-3 rounded-2xl p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {canManageAccounts ? (
+                <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/10 p-1">
+                  {(
+                    [
+                      ['all', 'ሁሉም'],
+                      ['admin', 'አስተዳዳሪ'],
+                      ['timihirt_teacher', 'ትምህርት መምህር'],
+                      ['mezmur_teacher', 'መዝሙር መምህር'],
+                      ['teacher', 'መምህር'],
+                      ['student', 'ተማሪዎች'],
+                      ['dept_head', 'የክፍል ሀላፊዎች'],
+                      ['dept_member', 'የክፍል አባላት'],
+                      ['accountant', 'ሂሳብ ሹሞች'],
+                      ['deputy', 'ምክትል'],
+                      ['secretary', 'ጸሐፊ'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setRoleFilter(key)}
+                      className={`rounded-full px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        roleFilter === key ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs font-semibold text-white/85">
+                  ጠቅላላ መዝገብ፡ <span className="font-mono text-amber-200 tabular-nums">{filteredUsers.length}</span>
+                </div>
+              )}
+
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="በስም፣ ኢሜይል፣ ትምህርት ወይም Username ፈልግ..."
+                className="glass-input w-full max-w-xs px-3.5 py-2 text-xs"
+              />
+            </div>
+
+            {canManageAccounts && (
+              <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-2.5">
+                <span className="text-[11px] font-semibold text-white/65">ክፍል (Department):</span>
+                <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/5 p-0.5">
+                  {(
+                    [
+                      ['all', 'ሁሉም (All)'],
+                      ['timihirt', 'ትምህርት ክፍል (Timihirt)'],
+                      ['mezmur', 'መዝሙር ክፍል (Mezmur)'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setDeptFilter(key)}
+                      className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        deptFilter === key
+                          ? 'bg-amber-300 text-zinc-950'
+                          : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
-
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="በስም፣ ኢሜይል፣ ትምህርት ወይም Username ፈልግ..."
-              className="glass-input w-full max-w-xs px-3.5 py-2 text-xs"
-            />
           </div>
 
           {/* Users Table */}
@@ -1161,13 +1351,20 @@ export function AccountsAdminView({
                           </td>
                           <td className="px-4 py-3">
                             <span className="text-amber-200">
-                              {u.role === 'student' || u.role === 'teacher'
-                                ? getGradeLabel(u.assignedGrade)
+                              {u.role === 'student' || isTeacherRole(u.role)
+                                ? getGradeLabel(u.assignedGrade || (getEffectiveClassId(u) ? Number(getEffectiveClassId(u)) : null))
+                                : isAdminStaff(u.role)
+                                ? 'ሁሉም ክፍሎች (All)'
                                 : u.department
                                 ? getDepartmentLabel(u.department, departments)
                                 : 'ዋና አስተዳደር'}
                             </span>
-                            {u.role === 'teacher' && u.subject && (
+                            {isTeacherRole(u.role) && (
+                              <p className="mt-0.5 text-[11px] text-sky-200">
+                                {getRbacDepartmentLabel(normalizeRbacDepartment(u.department, u.role))}
+                              </p>
+                            )}
+                            {isTeacherRole(u.role) && u.subject && (
                               <p className="mt-0.5 text-[11px] text-emerald-200">ትምህርት፡ {u.subject}</p>
                             )}
                           </td>
@@ -1207,6 +1404,16 @@ export function AccountsAdminView({
                           {showActionsCol && (
                             <td className="px-4 py-3 text-right">
                               <div className="inline-flex items-center justify-end gap-1.5">
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openAccessModal(u)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-sky-300/35 bg-sky-400/15 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-400/25 whitespace-nowrap shrink-0"
+                                  >
+                                    <Shield className="h-3 w-3" />
+                                    <span>መዳረሻ</span>
+                                  </button>
+                                )}
                                 {canManagePermsFor(u) && (
                                   <button
                                     type="button"
@@ -1667,11 +1874,23 @@ export function AccountsAdminView({
                 <label className="block text-xs font-semibold text-white/80">የስራ ድርሻ (Role)</label>
                 <select
                   value={editingUser.role}
-                  onChange={(e) => setEditingUser({ ...editingUser, role: e.target.value as UserRole })}
+                  onChange={(e) => {
+                    const nextRole = e.target.value as UserRole;
+                    const nextDept = isAdminStaff(nextRole)
+                      ? 'all'
+                      : nextRole === 'timihirt_teacher'
+                      ? 'timihirt'
+                      : nextRole === 'mezmur_teacher'
+                      ? 'mezmur'
+                      : editingUser.department;
+                    setEditingUser({ ...editingUser, role: nextRole, department: nextDept as any });
+                  }}
                   className="glass-input mt-1 w-full px-3 py-2 text-xs"
                 >
                   <option value="student" className="bg-slate-900 text-white">ተማሪ</option>
-                  <option value="teacher" className="bg-slate-900 text-white">መምህር</option>
+                  <option value="timihirt_teacher" className="bg-slate-900 text-white">የትምህርት ክፍል መምህር (Timihirt)</option>
+                  <option value="mezmur_teacher" className="bg-slate-900 text-white">የመዝሙር ክፍል መምህር (Mezmur)</option>
+                  <option value="teacher" className="bg-slate-900 text-white">መምህር (Legacy)</option>
                   <option value="accountant" className="bg-slate-900 text-white">ሂሳብ ሹም (Accountant)</option>
                   {isAdmin && (
                     <option value="dept_head" className="bg-slate-900 text-white">የክፍል ሀላፊ (ተመዳቢ)</option>
@@ -1679,6 +1898,7 @@ export function AccountsAdminView({
                   <option value="dept_member" className="bg-slate-900 text-white">የክፍል አባል</option>
                   {isAdmin && (
                     <>
+                      <option value="admin" className="bg-slate-900 text-white">አስተዳዳሪ (Admin)</option>
                       <option value="secretary" className="bg-slate-900 text-white">ጸሐፊ (Secretary)</option>
                       <option value="deputy" className="bg-slate-900 text-white">ምክትል ሀላፊ (Deputy)</option>
                     </>
@@ -1689,13 +1909,31 @@ export function AccountsAdminView({
                 </select>
               </div>
 
-              {(editingUser.role === 'student' || editingUser.role === 'teacher') && (
+              {editingUser.role === 'teacher' && (
+                <div>
+                  <label className="block text-xs font-semibold text-white/80">የመምህር ክፍል (Department)</label>
+                  <select
+                    value={normalizeRbacDepartment(editingUser.department, 'teacher') === 'mezmur' ? 'mezmur' : 'timihirt'}
+                    onChange={(e) => setEditingUser({ ...editingUser, department: e.target.value as any })}
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  >
+                    <option value="timihirt" className="bg-slate-900 text-white">ትምህርት ክፍል (Timihirt)</option>
+                    <option value="mezmur" className="bg-slate-900 text-white">መዝሙር ክፍል (Mezmur)</option>
+                  </select>
+                </div>
+              )}
+
+              {(editingUser.role === 'student' || isTeacherRole(editingUser.role)) && (
                 <div>
                   <label className="block text-xs font-semibold text-white/80">የተመደበበት ክፍል (1ኛ - 12ኛ)</label>
                   <select
-                    value={editingUser.assignedGrade || 1}
+                    value={editingUser.assignedGrade || Number(getEffectiveClassId(editingUser)) || 1}
                     onChange={(e) =>
-                      setEditingUser({ ...editingUser, assignedGrade: Number(e.target.value) })
+                      setEditingUser({
+                        ...editingUser,
+                        assignedGrade: Number(e.target.value),
+                        assigned_class_id: String(e.target.value),
+                      })
                     }
                     className="glass-input mt-1 w-full px-3 py-2 text-xs"
                   >
@@ -1708,7 +1946,7 @@ export function AccountsAdminView({
                 </div>
               )}
 
-              {editingUser.role === 'teacher' && (
+              {isTeacherRole(editingUser.role) && (
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-white/80">የሚያስተምሩት ትምህርት (Subject)</label>
                   <input
@@ -2026,6 +2264,146 @@ export function AccountsAdminView({
               <button type="submit" disabled={savingPerms} className="glass-btn-primary">
                 <Check className="h-3.5 w-3.5" />
                 <span>{savingPerms ? 'በማስቀመጥ ላይ...' : 'ፈቃዶችን አስቀምጥ'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Quick Data Access (RBAC) Modal */}
+      {accessTarget && isAdmin && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-md"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleSaveAccess}
+            className="glass-window w-full max-w-md rounded-2xl p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-white/15 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-400/20 text-sky-200">
+                  <Shield className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">የመረጃ መዳረሻ ፈቃድ (RBAC)</h3>
+                  <p className="text-xs text-white/70">{accessTarget.fullName}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAccessTarget(null)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/20 bg-white/10 text-white hover:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-white/80">የስራ ድርሻ (Role)</label>
+                <select
+                  value={accessRole}
+                  onChange={(e) => {
+                    const r = e.target.value as UserRole;
+                    setAccessRole(r);
+                    if (isAdminStaff(r)) setAccessDept('all');
+                    else if (r === 'timihirt_teacher') setAccessDept('timihirt');
+                    else if (r === 'mezmur_teacher') setAccessDept('mezmur');
+                  }}
+                  className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                >
+                  <option value="timihirt_teacher" className="bg-slate-900 text-white">የትምህርት ክፍል መምህር (timihirt_teacher)</option>
+                  <option value="mezmur_teacher" className="bg-slate-900 text-white">የመዝሙር ክፍል መምህር (mezmur_teacher)</option>
+                  <option value="teacher" className="bg-slate-900 text-white">መምህር (teacher)</option>
+                  <option value="admin" className="bg-slate-900 text-white">አስተዳዳሪ (admin)</option>
+                  <option value="student" className="bg-slate-900 text-white">ተማሪ (student)</option>
+                  <option value="accountant" className="bg-slate-900 text-white">ሂሳብ ሹም (accountant)</option>
+                  <option value="dept_head" className="bg-slate-900 text-white">የክፍል ሀላፊ (dept_head)</option>
+                  <option value="dept_member" className="bg-slate-900 text-white">የክፍል አባል (dept_member)</option>
+                  <option value="secretary" className="bg-slate-900 text-white">ጸሐፊ (secretary)</option>
+                  <option value="deputy" className="bg-slate-900 text-white">ምክትል ሀላፊ (deputy)</option>
+                  {isHead && <option value="head" className="bg-slate-900 text-white">ዋና ሀላፊ (head)</option>}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-white/80">የመረጃ ክፍል (Department)</label>
+                {isAdminStaff(accessRole) ? (
+                  <div className="mt-1 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-emerald-100">
+                    ሁሉም ክፍሎች (All — ሙሉ መዳረሻ)
+                  </div>
+                ) : accessRole === 'timihirt_teacher' ? (
+                  <div className="mt-1 rounded-xl border border-sky-400/30 bg-sky-500/10 px-3 py-2 text-sky-100">
+                    ትምህርት ክፍል (Timihirt — በራስ ክፍል ብቻ)
+                  </div>
+                ) : accessRole === 'mezmur_teacher' ? (
+                  <div className="mt-1 rounded-xl border border-purple-400/30 bg-purple-500/10 px-3 py-2 text-purple-100">
+                    መዝሙር ክፍል (Mezmur — በራስ ክፍል ብቻ)
+                  </div>
+                ) : accessRole === 'teacher' ? (
+                  <select
+                    value={accessDept === 'mezmur' ? 'mezmur' : 'timihirt'}
+                    onChange={(e) => setAccessDept(e.target.value as RbacDepartment)}
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  >
+                    <option value="timihirt" className="bg-slate-900 text-white">ትምህርት ክፍል (Timihirt)</option>
+                    <option value="mezmur" className="bg-slate-900 text-white">መዝሙር ክፍል (Mezmur)</option>
+                  </select>
+                ) : (
+                  <div className="mt-1 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-white/70">
+                    {accessTarget.department ? getDepartmentLabel(accessTarget.department, departments) : '—'}
+                  </div>
+                )}
+              </div>
+
+              {(isTeacherRole(accessRole) || accessRole === 'student') && (
+                <div>
+                  <label className="block font-semibold text-white/80">የተመደበ ክፍል (Class)</label>
+                  <select
+                    value={accessClassId}
+                    onChange={(e) => setAccessClassId(e.target.value)}
+                    className="glass-input mt-1 w-full px-3 py-2 text-xs"
+                  >
+                    {GRADES.map((g) => (
+                      <option key={g} value={String(g)} className="bg-slate-900 text-white">
+                        {getGradeLabel(g)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <label className="flex items-center justify-between gap-3 rounded-xl border border-white/15 bg-white/5 px-3.5 py-3 cursor-pointer">
+                <div>
+                  <p className="font-semibold text-white">መዳረሻ ክፍት ይሁን (Active Access)</p>
+                  <p className="mt-0.5 text-[11px] text-white/60">
+                    ሲጠፋ ተጠቃሚው ወዲያውኑ ከሁሉም መሳሪያዎች ይወጣል
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={accessIsActive}
+                  disabled={accessTarget.id === currentUser.id}
+                  onChange={(e) => setAccessIsActive(e.target.checked)}
+                  className="h-4 w-4 rounded accent-emerald-400"
+                />
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-white/15 pt-3">
+              <button
+                type="button"
+                disabled={savingAccess}
+                onClick={() => setAccessTarget(null)}
+                className="glass-btn-secondary"
+              >
+                ተወው
+              </button>
+              <button type="submit" disabled={savingAccess} className="glass-btn-primary">
+                <Check className="h-3.5 w-3.5" />
+                <span>{savingAccess ? 'በማስቀመጥ ላይ...' : 'ፈቃድ አስቀምጥ'}</span>
               </button>
             </div>
           </form>

@@ -2,7 +2,15 @@ import React, { useRef, useState } from 'react';
 import { Camera, Check, KeyRound, Trash2 } from 'lucide-react';
 import { apiFetch, setStoredToken } from '../../utils/api';
 import { compressProfileImage } from '../../utils/imageCompress';
-import { formatEthiopianDate, getDepartmentLabel, getGradeLabel, ROLE_LABELS } from '../../utils/school';
+import {
+  formatEthiopianDate,
+  getDepartmentLabel,
+  getGradeLabel,
+  getRbacDepartmentLabel,
+  isTeacherRole,
+  normalizeRbacDepartment,
+  ROLE_LABELS,
+} from '../../utils/school';
 import { UserAvatar } from '../UserAvatar';
 import { ActiveSessionsSection } from '../ActiveSessionsSection';
 import type { SystemSettings, UserRecord } from '../../types';
@@ -208,7 +216,7 @@ export function ProfileView({ currentUser, systemSettings, onProfileUpdated }: P
               {currentUser.status || 'ACTIVE'} · {formatEthiopianDate(currentUser.createdAt, useEt)}
             </p>
           </div>
-          {(currentUser.role === 'student' || currentUser.role === 'teacher') && (
+          {(currentUser.role === 'student' || isTeacherRole(currentUser.role)) && (
             <div>
               <span className="text-white/60">የተመደቡበት ክፍል</span>
               <p className="mt-0.5 font-semibold text-amber-200">
@@ -216,7 +224,7 @@ export function ProfileView({ currentUser, systemSettings, onProfileUpdated }: P
               </p>
             </div>
           )}
-          {currentUser.role === 'teacher' && currentUser.subject && (
+          {isTeacherRole(currentUser.role) && currentUser.subject && (
             <div>
               <span className="text-white/60">የሚያስተምሩት ትምህርት</span>
               <p className="mt-0.5 font-semibold text-emerald-200">
@@ -224,11 +232,15 @@ export function ProfileView({ currentUser, systemSettings, onProfileUpdated }: P
               </p>
             </div>
           )}
-          {currentUser.department && (
+          {(currentUser.department || isTeacherRole(currentUser.role)) && (
             <div>
               <span className="text-white/60">የስራ ክፍል</span>
               <p className="mt-0.5 font-semibold text-amber-200">
-                {getDepartmentLabel(currentUser.department)}
+                {isTeacherRole(currentUser.role)
+                  ? getRbacDepartmentLabel(normalizeRbacDepartment(currentUser.department, currentUser.role))
+                  : currentUser.department === 'all'
+                  ? 'ሁሉም ክፍሎች (All)'
+                  : getDepartmentLabel(currentUser.department)}
               </p>
             </div>
           )}

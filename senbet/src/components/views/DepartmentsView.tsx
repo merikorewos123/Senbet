@@ -42,6 +42,7 @@ import {
   getDepartmentLabel,
   isAdminStaff,
   isLeadershipRole,
+  normalizeRbacDepartment,
   sanitizeDelegatedPermissions,
   syncDepartmentsRegistry,
 } from '../../utils/school';
@@ -105,6 +106,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [directives, setDirectives] = useState<Directive[]>([]);
   const [materials, setMaterials] = useState<DepartmentMaterial[]>([]);
   const [reports, setReports] = useState<DepartmentReport[]>([]);
+  const [reportDeptFilter, setReportDeptFilter] = useState<'all' | 'timihirt' | 'mezmur'>('all');
   const [departments, setDepartments] = useState<DepartmentRecord[]>(DEFAULT_DEPARTMENTS);
   const [permissionsMap, setPermissionsMap] = useState<Record<string, DeptPermission>>({});
   const [subDepartments, setSubDepartments] = useState<SubDepartment[]>([]);
@@ -727,13 +729,46 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
             </form>
           )}
 
+          {isAdmin && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold text-white/65">ክፍል (Department):</span>
+              <div className="flex items-center gap-1 rounded-full border border-white/15 bg-white/10 p-0.5 backdrop-blur-md">
+                {(
+                  [
+                    ['all', 'ሁሉም (All)'],
+                    ['timihirt', 'ትምህርት'],
+                    ['mezmur', 'መዝሙር'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setReportDeptFilter(key)}
+                    className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      reportDeptFilter === key
+                        ? 'bg-amber-300 text-zinc-950'
+                        : 'text-white/80 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="space-y-3">
-            {loading ? (
-              <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">በመጫን ላይ...</div>
-            ) : reports.length === 0 ? (
-              <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">ምንም የቀረበ ሪፖርት የለም።</div>
-            ) : (
-              reports.map((rep) => (
+            {(() => {
+              const filteredReports = isAdmin && reportDeptFilter !== 'all'
+                ? reports.filter((r) => normalizeRbacDepartment(r.department, null) === reportDeptFilter)
+                : reports;
+              if (loading) {
+                return <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">በመጫን ላይ...</div>;
+              }
+              if (filteredReports.length === 0) {
+                return <div className="glass-card rounded-2xl p-8 text-center text-xs text-white/65">ምንም የቀረበ ሪፖርት የለም።</div>;
+              }
+              return filteredReports.map((rep) => (
                 <div key={rep.id} className="glass-card rounded-2xl p-5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
@@ -813,8 +848,8 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                   </div>
                   <p className="mt-3 text-sm leading-relaxed text-white/85 whitespace-pre-line">{rep.content}</p>
                 </div>
-              ))
-            )}
+              ));
+            })()}
           </div>
         </div>
       )}
