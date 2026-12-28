@@ -38,6 +38,7 @@ const TEACHER_ROLES = ["teacher", "timihirt_teacher", "mezmur_teacher"];
 const isTeacherRole = (role) => TEACHER_ROLES.includes(String(role || ""));
 const isAdminRole = (role) => ADMIN_STAFF_ROLES.includes(String(role || ""));
 const isUserActive = (u) => Boolean(u && u.is_active !== false && u.status !== "DISABLED");
+const hasMemberAdminAttendanceAccess = (u) => Boolean(u && isUserActive(u) && (isAdminRole(u.role) || u.member_admin_attendance_access === true));
 const normalizeRbacDepartment = (raw, role) => {
   if (isAdminRole(role)) return "all";
   if (role === "timihirt_teacher") return "timihirt";
@@ -45,6 +46,7 @@ const normalizeRbacDepartment = (raw, role) => {
   const v = String(raw || "").trim().toLowerCase();
   if (v === "timihirt" || v === "education") return "timihirt";
   if (v === "mezmur" || v === "choir") return "mezmur";
+  if (v === "member_admin") return "member_admin";
   if (v === "all" && isAdminRole(role)) return "all";
   if (role === "teacher") return "timihirt";
   return null;
@@ -53,6 +55,7 @@ const parseRecordDepartment = (raw) => {
   const v = String(raw || "").trim().toLowerCase();
   if (v === "timihirt" || v === "education") return "timihirt";
   if (v === "mezmur" || v === "choir") return "mezmur";
+  if (v === "member_admin") return "member_admin";
   return null;
 };
 const getUserClassId = (u) => {
@@ -82,6 +85,7 @@ const getRecordDepartment = (r, usersList = null) => {
     const owner = usersList.find((u) => Number(u.id) === ownerId);
     const ownerDept = owner ? normalizeRbacDepartment(owner.department, owner.role) : null;
     if (ownerDept === "mezmur") return "mezmur";
+    if (ownerDept === "member_admin") return "member_admin";
   }
   return "timihirt";
 };
@@ -1676,6 +1680,7 @@ const safeUser = (u, presenceMap = null, usersList = null) => {
     is_active: active,
     department: normalizedDept,
     assigned_class_id: classId,
+    member_admin_attendance_access: Boolean(rest.member_admin_attendance_access),
     mustChangePassword: Boolean(rest.mustChangePassword),
     tokenVersion: Number(rest.tokenVersion || 1),
     subDeptId: rest.subDeptId || null,
@@ -8675,19 +8680,26 @@ async function handler(request, env, ctx) {
     }
     if (isTeacherRole(actor.role)) {
       const teacherClassId = getUserClassId(actor);
-      return json({ users: teacherClassId ? users.filter((u) => u.role === "student" && isUserActive(u) && u.status !== "PENDING" && getUserClassId(u) === teacherClassId).sort(sortName).map(mapSafe) : [] });
+      const allowAllForMemberAdmin = hasMemberAdminAttendanceAccess(actor);
+      const list = allowAllForMemberAdmin
+        ? users.filter((u) => u.role === "student" && isUserActive(u) && u.status !== "PENDING")
+        : teacherClassId
+        ? users.filter((u) => u.role === "student" && isUserActive(u) && u.status !== "PENDING" && getUserClassId(u) === teacherClassId)
+        : [];
+      return json({ users: list.sort(sortName).map(mapSafe) });
     }
     if (actor.role === "dept_head") {
       if (actor.department === "member_admin") return json({ users: users.sort(sortName).map(mapSafe) });
+      const allowMemberAdminStudents = hasMemberAdminAttendanceAccess(actor);
       const filtered = users.filter((u) => {
         if (actor.department && u.department === actor.department && ["dept_head", "dept_member"].includes(u.role)) return true;
-        if (actorPerms.includes("exams") && u.role === "student" && u.status !== "PENDING") return true;
+        if ((actorPerms.includes("exams") || allowMemberAdminStudents) && u.role === "student" && isUserActive(u) && u.status !== "PENDING") return true;
         return false;
       });
       return json({ users: filtered.sort(sortName).map(mapSafe) });
     }
-    if (actorPerms.includes("exams")) {
-      return json({ users: users.filter((u) => u.role === "student" && u.status !== "PENDING").sort(sortName).map(mapSafe) });
+    if (actorPerms.includes("exams") || hasMemberAdminAttendanceAccess(actor)) {
+      return json({ users: users.filter((u) => u.role === "student" && isUserActive(u) && u.status !== "PENDING").sort(sortName).map(mapSafe) });
     }
     return err("ይህን መረጃ ለማየት ፈቃድ የለዎትም።", 403);
   }
@@ -8752,6 +8764,7 @@ async function handler(request, env, ctx) {
       subject: isTeacherRole(role) && body.subject ? String(body.subject).trim() : null,
       phone: body.phone ? String(body.phone).trim() : null,
       delegatedPermissions,
+      member_admin_attendance_access: ADMIN_STAFF_ROLES.includes(actor.role) ? Boolean(body.member_admin_attendance_access) : false,
       profileImage: newProfileImage,
       createdAt: now()
     };
@@ -8792,6 +8805,7 @@ async function handler(request, env, ctx) {
         u.is_active = body.status !== "DISABLED";
       }
       if (body.mustChangePassword !== undefined) u.mustChangePassword = Boolean(body.mustChangePassword);
+      if (body.member_admin_attendance_access !== undefined) u.member_admin_attendance_access = Boolean(body.member_admin_attendance_access);
       if (isTeacherRole(u.role) && body.subject !== undefined) u.subject = body.subject ? String(body.subject).trim() : null;
       else if (!isTeacherRole(u.role)) u.subject = null;
       if (u.role !== "dept_head" && u.role !== "dept_member") {
@@ -9159,13 +9173,13 @@ async function handler(request, env, ctx) {
     if (actorIsTeacher && !actorCanExams) {
       const teacherDept = normalizeRbacDepartment(actor.department, actor.role);
       const teacherClassId = getUserClassId(actor);
-      if (!teacherDept || teacherDept === "all" || !teacherClassId) return err("የተመደቡበት ክፍል ወይም የስራ ክፍል አልተወቀም።", 403);
+      if (!teacherDept || (teacherDept !== "timihirt" && teacherDept !== "mezmur") || !teacherClassId) return err("የተመደቡበት ክፍል ወይም የስራ ክፍል አልተወቀም።", 403);
       if (teacherClassId !== studentClassId) return err("ከተመደቡበት ክፍል ውጪ ውጤት ማስገባት አይችሉም።", 403);
       recordDept = teacherDept;
     } else {
       if (body.department !== undefined && body.department !== null && String(body.department).trim() !== "") {
         const parsed = parseRecordDepartment(body.department);
-        if (!parsed) return err("ትክክለኛ የክፍል አይነት (timihirt ወይም mezmur) ይምረጡ።", 400);
+        if (parsed !== "timihirt" && parsed !== "mezmur") return err("ትክክለኛ የክፍል አይነት (timihirt ወይም mezmur) ይምረጡ።", 400);
         recordDept = parsed;
       } else recordDept = "timihirt";
     }
@@ -9189,7 +9203,7 @@ async function handler(request, env, ctx) {
     for (const k of ["subject", "examTitle", "term", "remarks"]) if (body[k] !== undefined) e[k] = String(body[k]).trim();
     if (actorCanExams && body.department !== undefined) {
       const parsed = parseRecordDepartment(body.department);
-      if (!parsed) return err("ትክክለኛ የክፍል አይነት (timihirt ወይም mezmur) ይምረጡ።", 400);
+      if (parsed !== "timihirt" && parsed !== "mezmur") return err("ትክክለኛ የክፍል አይነት (timihirt ወይም mezmur) ይምረጡ።", 400);
       e.department = parsed;
     }
     e.department = getRecordDepartment(e); e.class_id = getRecordClassId(e); e.created_by = getRecordOwnerId(e); e.recordedBy = e.created_by;
@@ -9215,15 +9229,23 @@ async function handler(request, env, ctx) {
     const users = await all(env, "users");
     const allAtt = await all(env, "attendance");
     let scopedAtt = [];
+    const canMemberAdminAtt = hasMemberAdminAttendanceAccess(actor);
     if (hasPerm("exams")) {
       scopedAtt = allAtt.slice();
       if (deptFilter) scopedAtt = scopedAtt.filter((x) => getRecordDepartment(x, users) === deptFilter);
       if (classIdFilter) scopedAtt = scopedAtt.filter((x) => getRecordClassId(x) === String(classIdFilter).trim());
       else if (grade) scopedAtt = scopedAtt.filter((x) => Number(x.grade) === Number(grade));
-    } else if (isTeacherRole(actor.role)) {
-      scopedAtt = allAtt.filter((x) => canTeacherAccessRecord(actor, x, users));
-    } else if (actor.role === "student") {
-      scopedAtt = allAtt.filter((x) => x.studentId === actor.id);
+    } else {
+      scopedAtt = allAtt.filter((x) => {
+        const recDept = getRecordDepartment(x, users);
+        if (canMemberAdminAtt && recDept === "member_admin" && getRecordOwnerId(x) === Number(actor.id)) return true;
+        if (isTeacherRole(actor.role) && canTeacherAccessRecord(actor, x, users)) return true;
+        if (actor.role === "student" && x.studentId === actor.id && recDept !== "member_admin") return true;
+        return false;
+      });
+      if (deptFilter) scopedAtt = scopedAtt.filter((x) => getRecordDepartment(x, users) === deptFilter);
+      if (classIdFilter) scopedAtt = scopedAtt.filter((x) => getRecordClassId(x) === String(classIdFilter).trim());
+      else if (grade) scopedAtt = scopedAtt.filter((x) => Number(x.grade) === Number(grade));
     }
     let rows = date ? scopedAtt.filter((x) => x.date === date) : scopedAtt.slice();
     rows = rows.map((x) => {
@@ -9240,7 +9262,7 @@ async function handler(request, env, ctx) {
     });
     rows.sort((x, y) => String(y.date).localeCompare(String(x.date)) || (x.grade - y.grade) || String(x.studentName).localeCompare(String(y.studentName)));
     const settings = await getSystemSettings(env);
-    const absenceAlerts = settings.absence_alerts && (ADMIN_STAFF_ROLES.includes(actor.role) || isTeacherRole(actor.role) || actorPerms.includes("exams"))
+    const absenceAlerts = settings.absence_alerts && (ADMIN_STAFF_ROLES.includes(actor.role) || isTeacherRole(actor.role) || actorPerms.includes("exams") || canMemberAdminAtt)
       ? computeAbsenceAlerts(scopedAtt, users)
       : [];
     return json({ attendance: rows, absenceAlerts });
@@ -9255,17 +9277,29 @@ async function handler(request, env, ctx) {
     return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === mo && dt.getUTCDate() === d;
   };
   const resolveAttScope = (payload) => {
+    const rawDept = payload?.department;
+    const hasExplicitDept = rawDept !== undefined && rawDept !== null && String(rawDept).trim() !== "";
+    const requestedDept = hasExplicitDept ? parseRecordDepartment(rawDept) : null;
     if (isAdminRole(actor.role)) {
-      const rawDept = payload?.department;
-      const dept = rawDept !== undefined && rawDept !== null && String(rawDept).trim() !== "" ? parseRecordDepartment(rawDept) : "timihirt";
-      if (!dept) return { error: "ትክክለኛ የክፍል አይነት (timihirt ወይም mezmur) ይምረጡ።", status: 400 };
+      const dept = hasExplicitDept ? requestedDept : "timihirt";
+      if (!dept) return { error: "ትክክለኛ የክፍል አይነት (timihirt፣ mezmur ወይም member_admin) ይምረጡ።", status: 400 };
       const rawCls = payload?.class_id ?? payload?.grade;
       const g = Number(rawCls || 0);
       if (!rawCls || !Number.isInteger(g) || g <= 0) return { error: "እባክዎ ትክክለኛ ክፍል ይምረጡ።", status: 400 };
       return { isAdmin: true, department: dept, classId: String(g), grade: g };
     }
+    const canMemberAdmin = hasMemberAdminAttendanceAccess(actor);
+    if (requestedDept === "member_admin" || (!isTeacherRole(actor.role) && canMemberAdmin && !hasExplicitDept)) {
+      if (!canMemberAdmin) {
+        return { error: "የአባላት አስተዳደር ክፍል አቴንዳንስ ለመመዝገብ የአስተዳዳሪ ፈቃድ ያስፈልጋል።", status: 403 };
+      }
+      const rawCls = payload?.class_id ?? payload?.grade;
+      const g = Number(rawCls || 0);
+      if (!rawCls || !Number.isInteger(g) || g <= 0) return { error: "እባክዎ ትክክለኛ ክፍል ይምረጡ።", status: 400 };
+      return { isAdmin: false, department: "member_admin", classId: String(g), grade: g };
+    }
     if (!isTeacherRole(actor.role)) {
-      return { error: "አቴንዳንስ መጨመር፣ ማስተካከል እና መሰረዝ የሚችለው የክፍሉ መምህር ወይም አስተዳዳሪ ብቻ ነው።", status: 403 };
+      return { error: "አቴንዳንስ መጨመር፣ ማስተካከል እና መሰረዝ የሚችለው የክፍሉ መምህር፣ አስተዳዳሪ ወይም በአስተዳዳሪ የተመረጠ ተጠቃሚ ብቻ ነው።", status: 403 };
     }
     const teacherDept = normalizeRbacDepartment(actor.department, actor.role);
     const teacherClassId = getUserClassId(actor);
@@ -9276,10 +9310,8 @@ async function handler(request, env, ctx) {
     if (reqCls !== undefined && reqCls !== null && String(reqCls).trim() !== "" && String(reqCls).trim() !== teacherClassId) {
       return { error: "ከተመደቡበት ክፍል ውጪ አቴንዳንስ መቀየር አይችሉም።", status: 403 };
     }
-    if (payload?.department !== undefined && payload?.department !== null && String(payload.department).trim() !== "") {
-      if (parseRecordDepartment(payload.department) !== teacherDept) {
-        return { error: "ከተመደቡበት የስራ ክፍል ውጪ አቴንዳንስ መቀየር አይችሉም።", status: 403 };
-      }
+    if (hasExplicitDept && requestedDept !== teacherDept) {
+      return { error: "ከተመደቡበት የስራ ክፍል ውጪ አቴንዳንስ መቀየር አይችሉም።", status: 403 };
     }
     return { isAdmin: false, department: teacherDept, classId: teacherClassId, grade: Number(actor.assignedGrade || teacherClassId) || 1 };
   };

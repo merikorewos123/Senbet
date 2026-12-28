@@ -95,16 +95,25 @@ export function isTeacherRole(role?: UserRole | string | null): boolean {
   return Boolean(role && TEACHER_ROLES.includes(role as UserRole));
 }
 
+export function hasMemberAdminAttendanceAccess(
+  user?: Pick<UserRecord, 'role' | 'member_admin_attendance_access'> | null
+): boolean {
+  if (!user) return false;
+  if (isAdminStaff(user.role)) return true;
+  return Boolean(user.member_admin_attendance_access);
+}
+
 export function normalizeRbacDepartment(
   dept?: string | null,
   role?: UserRole | string | null
-): 'timihirt' | 'mezmur' | 'all' | null {
+): 'timihirt' | 'mezmur' | 'member_admin' | 'all' | null {
   if (role && ADMIN_STAFF_ROLES.includes(role as UserRole)) return 'all';
   if (role === 'timihirt_teacher') return 'timihirt';
   if (role === 'mezmur_teacher') return 'mezmur';
   const v = String(dept || '').trim().toLowerCase();
   if (v === 'timihirt' || v === 'education') return 'timihirt';
   if (v === 'mezmur' || v === 'choir') return 'mezmur';
+  if (v === 'member_admin') return 'member_admin';
   if (v === 'all' && role && ADMIN_STAFF_ROLES.includes(role as UserRole)) return 'all';
   if (role === 'teacher') return 'timihirt';
   return null;
@@ -114,6 +123,7 @@ export function getRbacDepartmentLabel(dept?: string | null): string {
   const v = String(dept || '').trim().toLowerCase();
   if (v === 'timihirt' || v === 'education') return 'ትምህርት ክፍል (Timihirt)';
   if (v === 'mezmur' || v === 'choir') return 'መዝሙር ክፍል (Mezmur)';
+  if (v === 'member_admin') return 'አባላት አስተዳደር ክፍል';
   if (v === 'all') return 'ሁሉም ክፍሎች (All)';
   return '—';
 }

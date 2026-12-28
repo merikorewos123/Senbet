@@ -30,6 +30,7 @@ import {
   getTodayIsoEat,
   GRADES,
   hasDelegatedPermission,
+  hasMemberAdminAttendanceAccess,
   isAdminStaff,
   isLeadershipRole,
   isTeacherRole,
@@ -69,12 +70,25 @@ function cellBadgeClasses(status?: AttendanceStatus): string {
   return 'border-white/15 bg-white/5 text-white/60';
 }
 
+function normalizeAttendanceDept(dept?: string | null): RecordDepartment {
+  const v = String(dept || '').trim().toLowerCase();
+  if (v === 'mezmur' || v === 'choir') return 'mezmur';
+  if (v === 'member_admin') return 'member_admin';
+  return 'timihirt';
+}
+
 function shortDeptBadge(dept?: string | null): { label: string; cls: string } {
   const v = String(dept || '').trim().toLowerCase();
   if (v === 'mezmur' || v === 'choir') {
     return {
       label: 'መዝሙር',
       cls: 'border-purple-300/35 bg-purple-400/15 text-purple-100',
+    };
+  }
+  if (v === 'member_admin') {
+    return {
+      label: 'አባላት አስተዳደር',
+      cls: 'border-amber-300/35 bg-amber-400/15 text-amber-100',
     };
   }
   return {
@@ -85,17 +99,26 @@ function shortDeptBadge(dept?: string | null): { label: string; cls: string } {
 
 export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttendanceViewProps) {
   const shouldReduceMotion = useReducedMotion();
+  const isAdmin = isAdminStaff(currentUser.role);
   const isTeacher = isTeacherRole(currentUser.role);
+  const hasExamsPerm = hasDelegatedPermission(currentUser, 'exams');
+  const canMemberAdminAtt = hasMemberAdminAttendanceAccess(currentUser);
+  const isMemberAdminOnly = !isAdmin && !isTeacher && canMemberAdminAtt;
+  const showExamTab = !isMemberAdminOnly || hasExamsPerm;
   const teacherDept: RecordDepartment =
     normalizeRbacDepartment(currentUser.department, currentUser.role) === 'mezmur' ? 'mezmur' : 'timihirt';
   const teacherGrade = Number(currentUser.assignedGrade || getEffectiveClassId(currentUser) || 0);
-  const [activeSubTab, setActiveSubTab] = useState<'exams' | 'attendance'>('exams');
+  const [activeSubTab, setActiveSubTab] = useState<'exams' | 'attendance'>(
+    showExamTab ? 'exams' : 'attendance'
+  );
   const [exams, setExams] = useState<ExamResult[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [absenceAlerts, setAbsenceAlerts] = useState<AbsenceAlert[]>([]);
   const [students, setStudents] = useState<UserRecord[]>([]);
   const [selectedGrade, setSelectedGrade] = useState<number>(isTeacher && teacherGrade ? teacherGrade : 0);
-  const [deptFilter, setDeptFilter] = useState<'all' | RecordDepartment>(isTeacher ? teacherDept : 'all');
+  const [deptFilter, setDeptFilter] = useState<'all' | RecordDepartment>(
+    isMemberAdminOnly ? 'member_admin' : isTeacher ? teacherDept : 'all'
+  );
   const [loading, setLoading] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -127,19 +150,22 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const [deletingDate, setDeletingDate] = useState(false);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
 
-  const isAdmin = isAdminStaff(currentUser.role);
-  const hasExamsPerm = hasDelegatedPermission(currentUser, 'exams');
-  const canSeeAllGrades = isAdmin || hasExamsPerm;
-  const activeWriteDept: RecordDepartment | null = isTeacher
+  const editingMemberAdmin = deptFilter === 'member_admin' && canMemberAdminAtt;
+  const canSeeAllGrades = isAdmin || hasExamsPerm || editingMemberAdmin;
+  const activeWriteDept: RecordDepartment | null = editingMemberAdmin
+    ? 'member_admin'
+    : isTeacher
     ? teacherDept
     : deptFilter === 'timihirt' || deptFilter === 'mezmur'
     ? deptFilter
     : null;
-  const activeWriteGrade = isTeacher ? teacherGrade : selectedGrade;
-  const isTeacherEditor = isTeacher && teacherGrade > 0;
+  const activeWriteGrade = editingMemberAdmin || isAdmin ? selectedGrade : isTeacher ? teacherGrade : selectedGrade;
+  const isTeacherEditor = isTeacher && !editingMemberAdmin && teacherGrade > 0;
   const isGridEditor =
-    isTeacherEditor || (isAdmin && activeWriteDept !== null && activeWriteGrade > 0);
-  const canManageAttendance = isAdmin || isTeacher || hasExamsPerm;
+    isTeacherEditor ||
+    (editingMemberAdmin && activeWriteGrade > 0) ||
+    (isAdmin && activeWriteDept !== null && activeWriteGrade > 0);
+  const canManageAttendance = isAdmin || isTeacher || hasExamsPerm || canMemberAdminAtt;
   const canManageExams = isLeadershipRole(currentUser.role) || isTeacher || hasExamsPerm;
   const showAbsenceAlerts = systemSettings?.absence_alerts !== false;
   const allowUniversalExport = systemSettings?.universal_exports !== false;
@@ -148,7 +174,9 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     setLoading(true);
     try {
       const [examRes, attRes] = await Promise.all([
-        apiFetch<{ exams: ExamResult[] }>('/api/exams'),
+        showExamTab
+          ? apiFetch<{ exams: ExamResult[] }>('/api/exams')
+          : Promise.resolve({ exams: [] as ExamResult[] }),
         apiFetch<{ attendance: AttendanceRecord[]; absenceAlerts?: AbsenceAlert[] }>('/api/attendance'),
       ]);
       setExams(examRes.exams);
@@ -174,15 +202,20 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const baseSundayCols = useMemo(() => getRecentSundays(6, attDate), [attDate]);
 
   const matchesDept = (recDept?: string | null) => {
-    const norm = String(recDept || 'timihirt').trim().toLowerCase() === 'mezmur' || String(recDept || '').trim().toLowerCase() === 'choir'
-      ? 'mezmur'
-      : 'timihirt';
-    if (isTeacher) return norm === teacherDept;
+    const norm = normalizeAttendanceDept(recDept);
+    if (isMemberAdminOnly) return norm === 'member_admin';
+    if (isTeacher) {
+      if (canMemberAdminAtt) return deptFilter === 'all' ? norm === teacherDept || norm === 'member_admin' : norm === deptFilter;
+      return norm === teacherDept;
+    }
     if (deptFilter !== 'all') return norm === deptFilter;
     return true;
   };
 
   const visibleStudents = students.filter((s) => {
+    if (editingMemberAdmin || isAdmin || hasExamsPerm) {
+      return selectedGrade > 0 ? Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade : true;
+    }
     if (isTeacher) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === teacherGrade;
     if (selectedGrade > 0) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade;
     return true;
@@ -192,7 +225,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     const map = new Map<string, AttendanceRecord>();
     for (const rec of attendance) {
       if (activeWriteDept) {
-        const recDeptNorm = String(rec.department || 'timihirt').trim().toLowerCase() === 'mezmur' ? 'mezmur' : 'timihirt';
+        const recDeptNorm = normalizeAttendanceDept(rec.department);
         if (recDeptNorm !== activeWriteDept) continue;
       }
       if (activeWriteGrade > 0 && Number(rec.grade) !== activeWriteGrade) continue;
@@ -205,7 +238,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     const counts = new Map<string, number>();
     for (const rec of attendance) {
       if (activeWriteDept) {
-        const recDeptNorm = String(rec.department || 'timihirt').trim().toLowerCase() === 'mezmur' ? 'mezmur' : 'timihirt';
+        const recDeptNorm = normalizeAttendanceDept(rec.department);
         if (recDeptNorm !== activeWriteDept) continue;
       }
       if (activeWriteGrade > 0 && Number(rec.grade) !== activeWriteGrade) continue;
@@ -368,7 +401,9 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           {
             title: 'የክፍሉ ተማሪዎች',
             value: visibleStudents.length,
-            sub: isTeacher
+            sub: editingMemberAdmin
+              ? `${selectedGrade > 0 ? getGradeLabel(selectedGrade) : 'ሁሉም ክፍሎች'} · አባላት አስተዳደር`
+              : isTeacher
               ? `${getGradeLabel(teacherGrade)} · ${shortDeptBadge(teacherDept).label}`
               : 'በተመረጠው ክፍል',
             icon: Users,
@@ -377,22 +412,26 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           },
         ]
       : []),
-    {
-      title: 'የተመዘገቡ ፈተናዎች',
-      value: visibleExams.length,
-      sub: 'የፈተና ውጤት መዝገብ',
-      icon: FileSpreadsheet,
-      gradient: 'from-sky-400 to-indigo-500',
-      trendColor: 'text-sky-200',
-    },
-    {
-      title: 'አማካይ የፈተና ውጤት',
-      value: `${avgScorePct}%`,
-      sub: 'አማካይ አፈጻጸም',
-      icon: Award,
-      gradient: 'from-emerald-400 to-teal-500',
-      trendColor: 'text-emerald-300',
-    },
+    ...(showExamTab
+      ? [
+          {
+            title: 'የተመዘገቡ ፈተናዎች',
+            value: visibleExams.length,
+            sub: 'የፈተና ውጤት መዝገብ',
+            icon: FileSpreadsheet,
+            gradient: 'from-sky-400 to-indigo-500',
+            trendColor: 'text-sky-200',
+          },
+          {
+            title: 'አማካይ የፈተና ውጤት',
+            value: `${avgScorePct}%`,
+            sub: 'አማካይ አፈጻጸም',
+            icon: Award,
+            gradient: 'from-emerald-400 to-teal-500',
+            trendColor: 'text-emerald-300',
+          },
+        ]
+      : []),
     {
       title: 'የአቴንዳንስ መገኘት',
       value: `${attendanceRatePct}%`,
@@ -671,7 +710,9 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     }
   }
 
-  const gradeScopeLabel = isTeacher
+  const gradeScopeLabel = editingMemberAdmin
+    ? `${selectedGrade > 0 ? getGradeLabel(selectedGrade) : 'ሁሉም ክፍሎች (1ኛ - 12ኛ)'} · ${getRbacDepartmentLabel('member_admin')}`
+    : isTeacher
     ? `${getGradeLabel(teacherGrade)} · ${getRbacDepartmentLabel(teacherDept)}${
         currentUser.subject ? ` - ${currentUser.subject}` : ''
       }`
@@ -686,25 +727,36 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
       {/* Header & Controls */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-lg font-bold text-white">የፈተና ውጤት እና Excel-መሰል አቴንዳንስ</h2>
+          <h2 className="text-lg font-bold text-white">
+            {showExamTab ? 'የፈተና ውጤት እና Excel-መሰል አቴንዳንስ' : 'የአባላት አስተዳደር ክፍል — Excel-መሰል አቴንዳንስ'}
+          </h2>
           <p className="mt-0.5 text-xs text-white/70">
             {currentUser.role === 'student'
               ? `${getGradeLabel(currentUser.assignedGrade)} — የራስዎ የፈተና ውጤቶችና የአቴንዳንስ መዝገብ`
+              : isMemberAdminOnly
+              ? 'በአስተዳዳሪ የተመረጠ መዳረሻ — የራስዎን የአባላት አስተዳደር ክፍል አቴንዳንስ ይመዝግቡና ይመልከቱ'
               : isTeacher
               ? `የተመደቡበት ክፍል፡ ${getGradeLabel(teacherGrade)} · ${getRbacDepartmentLabel(teacherDept)}`
-              : 'የሁሉም ክፍሎች (ትምህርት እና መዝሙር) የተማሪዎች ውጤትና አቴንዳንስ መቆጣጠሪያ'}
+              : 'የሁሉም ክፍሎች (ትምህርት፣ መዝሙር እና አባላት አስተዳደር) የተማሪዎች ውጤትና አቴንዳንስ መቆጣጠሪያ'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {isAdmin && (
-            <div className="flex items-center gap-1 rounded-full border border-white/15 bg-white/10 p-0.5 backdrop-blur-md">
+          {isAdmin ? (
+            <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/10 p-0.5 backdrop-blur-md">
               {(
-                [
-                  ['all', 'ሁሉም (All)'],
-                  ['timihirt', 'ትምህርት'],
-                  ['mezmur', 'መዝሙር'],
-                ] as const
+                activeSubTab === 'attendance'
+                  ? ([
+                      ['all', 'ሁሉም (All)'],
+                      ['timihirt', 'ትምህርት'],
+                      ['mezmur', 'መዝሙር'],
+                      ['member_admin', 'አባላት አስተዳደር'],
+                    ] as const)
+                  : ([
+                      ['all', 'ሁሉም (All)'],
+                      ['timihirt', 'ትምህርት'],
+                      ['mezmur', 'መዝሙር'],
+                    ] as const)
               ).map(([key, label]) => (
                 <button
                   key={key}
@@ -724,7 +776,42 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                 </button>
               ))}
             </div>
-          )}
+          ) : isTeacher && canMemberAdminAtt && activeSubTab === 'attendance' ? (
+            <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/10 p-0.5 backdrop-blur-md">
+              {(
+                [
+                  [teacherDept, teacherDept === 'mezmur' ? 'መዝሙር' : 'ትምህርት'],
+                  ['member_admin', 'አባላት አስተዳደር'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setDeptFilter(key);
+                    setDirtyCells({});
+                    if (key !== 'member_admin' && teacherGrade > 0) {
+                      setSelectedGrade(teacherGrade);
+                    }
+                    if (key === 'member_admin') {
+                      setActiveSubTab('attendance');
+                    }
+                  }}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    deptFilter === key
+                      ? 'bg-amber-300 text-zinc-950'
+                      : 'text-white/80 hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : isMemberAdminOnly ? (
+            <div className="flex items-center gap-1 rounded-full border border-amber-300/35 bg-amber-400/15 px-3 py-1 text-[11px] font-semibold text-amber-100 backdrop-blur-md whitespace-nowrap">
+              አባላት አስተዳደር ክፍል
+            </div>
+          ) : null}
 
           {canSeeAllGrades && (
             <select
@@ -747,15 +834,24 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           )}
 
           <div className="flex items-center gap-1 rounded-full border border-white/20 bg-white/10 p-1 backdrop-blur-md">
-            <button
-              type="button"
-              onClick={() => setActiveSubTab('exams')}
-              className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                activeSubTab === 'exams' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
-              }`}
-            >
-              የፈተና ውጤት
-            </button>
+            {showExamTab && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveSubTab('exams');
+                  if (deptFilter === 'member_admin') {
+                    setDeptFilter(isTeacher ? teacherDept : 'all');
+                    setDirtyCells({});
+                    if (isTeacher && teacherGrade > 0) setSelectedGrade(teacherGrade);
+                  }
+                }}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  activeSubTab === 'exams' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
+                }`}
+              >
+                የፈተና ውጤት
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setActiveSubTab('attendance')}
@@ -763,14 +859,14 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                 activeSubTab === 'attendance' ? 'bg-white text-zinc-950 shadow-xs' : 'text-white/80 hover:text-white'
               }`}
             >
-              Excel-መሰል አቴንዳንስ
+              አቴንዳንስ
             </button>
           </div>
         </div>
       </div>
 
       {/* Stat Strip */}
-      <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${kpiCards.length === 4 ? 'lg:grid-cols-4' : 'lg:grid-cols-3'}`}>
+      <div className={`grid grid-cols-1 gap-4 sm:grid-cols-2 ${kpiCards.length === 4 ? 'lg:grid-cols-4' : kpiCards.length === 3 ? 'lg:grid-cols-3' : 'lg:grid-cols-2'}`}>
         {kpiCards.map((card, idx) => {
           const Icon = card.icon;
           return (
@@ -811,7 +907,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
         </div>
       )}
 
-      {activeSubTab === 'exams' && (
+      {showExamTab && activeSubTab === 'exams' && (
         <div className="space-y-6">
           {canManageExams && (
             <form onSubmit={handleAddExam} className="glass-card rounded-2xl p-5 space-y-4">
@@ -1084,8 +1180,10 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           {!isGridEditor && (
             <div className="rounded-2xl border border-sky-400/30 bg-sky-950/35 px-4 py-3 text-xs text-sky-100 backdrop-blur-md">
               {isAdmin
-                ? 'አቴንዳንስ ለመውሰድ ወይም ለማስተካከል ከላይ ዘርፍ (ትምህርት ወይም መዝሙር) እና አንድ ክፍል (1ኛ - 12ኛ) ይምረጡ።'
-                : 'የአቴንዳንስ ቀን መጨመር፣ ማስተካከል እና መሰረዝ የሚቻለው ለክፍሉ በተመደበው መምህር ወይም አስተዳዳሪ ብቻ ነው (Read-Only እይታ)።'}
+                ? 'አቴንዳንስ ለመውሰድ ወይም ለማስተካከል ከላይ ዘርፍ (ትምህርት፣ መዝሙር ወይም አባላት አስተዳደር) እና አንድ ክፍል (1ኛ - 12ኛ) ይምረጡ።'
+                : editingMemberAdmin
+                ? 'የአባላት አስተዳደር ክፍል አቴንዳንስ ለመመዝገብ ወይም ለማስተካከል ከላይ አንድ ክፍል (1ኛ - 12ኛ) ይምረጡ።'
+                : 'የአቴንዳንስ ቀን መጨመር፣ ማስተካከል እና መሰረዝ የሚቻለው ለክፍሉ በተመደበው መምህር፣ በአስተዳዳሪ ወይም በተመረጠ የአባላት አስተዳደር ተጠቃሚ ብቻ ነው (Read-Only እይታ)።'}
             </div>
           )}
 

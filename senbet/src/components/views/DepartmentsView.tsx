@@ -106,7 +106,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
   const [directives, setDirectives] = useState<Directive[]>([]);
   const [materials, setMaterials] = useState<DepartmentMaterial[]>([]);
   const [reports, setReports] = useState<DepartmentReport[]>([]);
-  const [reportDeptFilter, setReportDeptFilter] = useState<'all' | 'timihirt' | 'mezmur'>('all');
+  const [reportDeptFilter, setReportDeptFilter] = useState<'all' | 'timihirt' | 'mezmur' | 'member_admin'>('all');
   const [departments, setDepartments] = useState<DepartmentRecord[]>(DEFAULT_DEPARTMENTS);
   const [permissionsMap, setPermissionsMap] = useState<Record<string, DeptPermission>>({});
   const [subDepartments, setSubDepartments] = useState<SubDepartment[]>([]);
@@ -738,6 +738,7 @@ export function DepartmentsView({ currentUser }: DepartmentsViewProps) {
                     ['all', 'ሁሉም (All)'],
                     ['timihirt', 'ትምህርት'],
                     ['mezmur', 'መዝሙር'],
+                    ['member_admin', 'አባላት አስተዳደር'],
                   ] as const
                 ).map(([key, label]) => (
                   <button

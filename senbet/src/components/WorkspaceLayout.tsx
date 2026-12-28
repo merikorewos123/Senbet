@@ -33,6 +33,7 @@ import {
   getGradeLabel,
   getRbacDepartmentLabel,
   hasDelegatedPermission,
+  hasMemberAdminAttendanceAccess,
   isAdminStaff,
   isTeacherRole,
   normalizeRbacDepartment,
@@ -103,11 +104,17 @@ function getNavItems(user: UserRecord): NavItem[] {
   }
 
   if (user.role === 'accountant') {
-    return [
+    const items: NavItem[] = [
       { id: 'finance', label: 'ሂሳብ (የገቢና ወጪ አስተዳደር)', shortLabel: 'ሂሳብ', group: 'main', icon: Banknote },
-      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
-      { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User },
     ];
+    if (hasMemberAdminAttendanceAccess(user)) {
+      items.push({ id: 'exams', label: 'አባላት አስተዳደር አቴንዳንስ', shortLabel: 'አቴንዳንስ', group: 'main', icon: ClipboardCheck });
+    }
+    items.push(
+      { id: 'messages', label: 'መልእክት እና ትእዛዝ', shortLabel: 'መልእክት', group: 'workspace', icon: MessageSquare },
+      { id: 'profile', label: 'የግል መገለጫ', shortLabel: 'መገለጫ', group: 'workspace', icon: User }
+    );
+    return items;
   }
 
   if (isTeacherRole(user.role)) {
@@ -143,6 +150,16 @@ function getNavItems(user: UserRecord): NavItem[] {
         items.push(candidate);
         existing.add(candidate.id);
       }
+    }
+    if (!existing.has('exams') && hasMemberAdminAttendanceAccess(user)) {
+      items.push({
+        id: 'exams',
+        label: 'አባላት አስተዳደር አቴንዳንስ',
+        shortLabel: 'አቴንዳንስ',
+        group: 'main',
+        icon: ClipboardCheck,
+      });
+      existing.add('exams');
     }
   };
 

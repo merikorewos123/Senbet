@@ -91,7 +91,6 @@ export function AccountsAdminView({
   const [transfers, setTransfers] = useState<StudentTransfer[]>([]);
   const [loading, setLoading] = useState(true);
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
-  const [deptFilter, setDeptFilter] = useState<'all' | 'timihirt' | 'mezmur'>('all');
   const [search, setSearch] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -119,6 +118,7 @@ export function AccountsAdminView({
   const [newPhone, setNewPhone] = useState('');
   const [newMustChangePwd, setNewMustChangePwd] = useState(false);
   const [newDelegatedPerms, setNewDelegatedPerms] = useState<DelegatedPermission[]>([]);
+  const [newMemberAdminAttAccess, setNewMemberAdminAttAccess] = useState(false);
   const [newProfileImage, setNewProfileImage] = useState<string | null>(null);
 
   // Inline Create New Department
@@ -146,6 +146,7 @@ export function AccountsAdminView({
   const [accessDept, setAccessDept] = useState<RbacDepartment>('timihirt');
   const [accessClassId, setAccessClassId] = useState<string>('1');
   const [accessIsActive, setAccessIsActive] = useState<boolean>(true);
+  const [accessMemberAdminAtt, setAccessMemberAdminAtt] = useState<boolean>(false);
   const [savingAccess, setSavingAccess] = useState(false);
 
   // Registration review modal
@@ -331,6 +332,9 @@ export function AccountsAdminView({
           payload.subDeptId = newSubDeptId || null;
         }
       }
+      if (isAdmin) {
+        payload.member_admin_attendance_access = isAdminStaff(targetRole) ? true : newMemberAdminAttAccess;
+      }
 
       const res = await apiFetch<{ user: UserRecord }>('/api/users', {
         method: 'POST',
@@ -368,6 +372,7 @@ export function AccountsAdminView({
       setNewIsActive(true);
       setNewRbacDept('timihirt');
       setNewDelegatedPerms([]);
+      setNewMemberAdminAttAccess(false);
       setNewProfileImage(null);
       setShowCreate(false);
       setStatusMsg(`መለያው (${createdUser.fullName}) በተሳካ ሁኔታ ተፈጥሯል።`);
@@ -418,6 +423,7 @@ export function AccountsAdminView({
             ? editingUser.subDeptId || null
             : null,
         phone: editingUser.phone,
+        ...(isAdmin ? { member_admin_attendance_access: Boolean(editingUser.member_admin_attendance_access) } : {}),
         ...(editingUser.profileImage !== undefined ? { profileImage: editingUser.profileImage } : {}),
       };
       if (editPassword.trim().length > 0) {
@@ -512,6 +518,7 @@ export function AccountsAdminView({
     );
     setAccessClassId(getEffectiveClassId(target) || '1');
     setAccessIsActive(target.is_active !== false && target.status !== 'DISABLED');
+    setAccessMemberAdminAtt(Boolean(target.member_admin_attendance_access) || isAdminStaff(target.role));
   }
 
   async function handleSaveAccess(e: React.FormEvent) {
@@ -537,6 +544,7 @@ export function AccountsAdminView({
         role: accessRole,
         department: resolvedDept,
         is_active: accessIsActive,
+        member_admin_attendance_access: isAdminStaff(accessRole) ? true : accessMemberAdminAtt,
         status: accessIsActive ? (accessTarget.status === 'PENDING' ? 'ACTIVE' : accessTarget.status || 'ACTIVE') : 'DISABLED',
       };
       if (isTeacherRole(accessRole) || accessRole === 'student') {
@@ -673,10 +681,6 @@ export function AccountsAdminView({
 
   const filteredUsers = users.filter((u) => {
     if (canManageAccounts && roleFilter !== 'all' && u.role !== roleFilter) return false;
-    if (canManageAccounts && deptFilter !== 'all') {
-      const uDept = normalizeRbacDepartment(u.department, u.role);
-      if (uDept !== deptFilter) return false;
-    }
     if (search.trim()) {
       const q = search.toLowerCase();
       return (
@@ -1200,6 +1204,18 @@ export function AccountsAdminView({
                     <span>መዳረሻ ክፍት ይሁን (Access Enabled)</span>
                   </label>
                 )}
+                {isAdmin && (
+                  <label className="inline-flex items-center gap-2 text-xs text-amber-100 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isAdminStaff(newRole) ? true : newMemberAdminAttAccess}
+                      disabled={isAdminStaff(newRole)}
+                      onChange={(e) => setNewMemberAdminAttAccess(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded accent-amber-400"
+                    />
+                    <span>የአባላት አስተዳደር ክፍል አቴንዳንስ መዳረሻ</span>
+                  </label>
+                )}
                 <label className="inline-flex items-center gap-2 text-xs text-white/80 cursor-pointer">
                   <input
                     type="checkbox"
@@ -1269,34 +1285,6 @@ export function AccountsAdminView({
                 className="glass-input w-full max-w-xs px-3.5 py-2 text-xs"
               />
             </div>
-
-            {canManageAccounts && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-2.5">
-                <span className="text-[11px] font-semibold text-white/65">ክፍል (Department):</span>
-                <div className="flex flex-wrap items-center gap-1 rounded-full border border-white/15 bg-white/5 p-0.5">
-                  {(
-                    [
-                      ['all', 'ሁሉም (All)'],
-                      ['timihirt', 'ትምህርት ክፍል (Timihirt)'],
-                      ['mezmur', 'መዝሙር ክፍል (Mezmur)'],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setDeptFilter(key)}
-                      className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                        deptFilter === key
-                          ? 'bg-amber-300 text-zinc-950'
-                          : 'text-white/75 hover:text-white'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Users Table */}
@@ -1336,18 +1324,25 @@ export function AccountsAdminView({
                           </td>
                           <td className="px-4 py-3 text-white/80">
                             <p>{ROLE_LABELS[u.role] || u.role}</p>
-                            {(u.role === 'dept_head' || u.role === 'dept_member') && userPerms.length > 0 && (
+                            {((u.role === 'dept_head' || u.role === 'dept_member') && userPerms.length > 0) ||
+                            (!isAdminStaff(u.role) && u.member_admin_attendance_access) ? (
                               <div className="mt-1 flex flex-wrap gap-1">
-                                {userPerms.map((p) => (
-                                  <span
-                                    key={p}
-                                    className="rounded-md border border-amber-300/30 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-100"
-                                  >
-                                    {getDelegatedPermissionShortLabel(p)}
+                                {!isAdminStaff(u.role) && u.member_admin_attendance_access && (
+                                  <span className="rounded-md border border-amber-300/45 bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
+                                    አባላት አቴንዳንስ
                                   </span>
-                                ))}
+                                )}
+                                {(u.role === 'dept_head' || u.role === 'dept_member') &&
+                                  userPerms.map((p) => (
+                                    <span
+                                      key={p}
+                                      className="rounded-md border border-amber-300/30 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-100"
+                                    >
+                                      {getDelegatedPermissionShortLabel(p)}
+                                    </span>
+                                  ))}
                               </div>
-                            )}
+                            ) : null}
                           </td>
                           <td className="px-4 py-3">
                             <span className="text-amber-200">
@@ -2039,15 +2034,31 @@ export function AccountsAdminView({
               </div>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs text-white/80 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(editingUser.mustChangePassword)}
-                onChange={(e) => setEditingUser({ ...editingUser, mustChangePassword: e.target.checked })}
-                className="h-3.5 w-3.5 rounded accent-amber-400"
-              />
-              <span>የይለፍ ቃል መቀየር ግዴታ (mustChangePassword)</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              {isAdmin && (
+                <label className="inline-flex items-center gap-2 text-xs text-amber-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isAdminStaff(editingUser.role) ? true : Boolean(editingUser.member_admin_attendance_access)}
+                    disabled={isAdminStaff(editingUser.role)}
+                    onChange={(e) =>
+                      setEditingUser({ ...editingUser, member_admin_attendance_access: e.target.checked })
+                    }
+                    className="h-3.5 w-3.5 rounded accent-amber-400"
+                  />
+                  <span>የአባላት አስተዳደር ክፍል አቴንዳንስ መዳረሻ</span>
+                </label>
+              )}
+              <label className="inline-flex items-center gap-2 text-xs text-white/80 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(editingUser.mustChangePassword)}
+                  onChange={(e) => setEditingUser({ ...editingUser, mustChangePassword: e.target.checked })}
+                  className="h-3.5 w-3.5 rounded accent-amber-400"
+                />
+                <span>የይለፍ ቃል መቀየር ግዴታ (mustChangePassword)</span>
+              </label>
+            </div>
 
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setEditingUser(null)} className="glass-btn-secondary">
@@ -2374,6 +2385,22 @@ export function AccountsAdminView({
                   </select>
                 </div>
               )}
+
+              <label className="flex items-center justify-between gap-3 rounded-xl border border-amber-300/25 bg-amber-400/10 px-3.5 py-3 cursor-pointer">
+                <div>
+                  <p className="font-semibold text-amber-100">የአባላት አስተዳደር ክፍል አቴንዳንስ መዳረሻ</p>
+                  <p className="mt-0.5 text-[11px] text-white/70">
+                    ለአስተዳዳሪና ለተመረጠው ተጠቃሚ ብቻ — የራሱን የአባላት አስተዳደር አቴንዳንስ መመዝገብና ማየት
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={isAdminStaff(accessRole) ? true : accessMemberAdminAtt}
+                  disabled={isAdminStaff(accessRole)}
+                  onChange={(e) => setAccessMemberAdminAtt(e.target.checked)}
+                  className="h-4 w-4 rounded accent-amber-400"
+                />
+              </label>
 
               <label className="flex items-center justify-between gap-3 rounded-xl border border-white/15 bg-white/5 px-3.5 py-3 cursor-pointer">
                 <div>

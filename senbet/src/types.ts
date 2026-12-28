@@ -11,8 +11,8 @@ export type UserRole =
   | 'accountant'
   | 'student';
 
-export type RbacDepartment = 'timihirt' | 'mezmur' | 'all';
-export type RecordDepartment = 'timihirt' | 'mezmur';
+export type RbacDepartment = 'timihirt' | 'mezmur' | 'member_admin' | 'all';
+export type RecordDepartment = 'timihirt' | 'mezmur' | 'member_admin';
 
 export type DelegatedPermission =
   | 'stats'
@@ -82,6 +82,7 @@ export interface UserRecord {
   subject: string | null;
   phone: string | null;
   delegatedPermissions?: DelegatedPermission[];
+  member_admin_attendance_access?: boolean;
   profileImage?: string | null;
   sessionExpireDays?: number;
   lastSeenAt?: string | null;
