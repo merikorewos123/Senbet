@@ -863,6 +863,52 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     return unique.map((iso) => buildDateCol(iso));
   }, [isGridEditor, takenDatesDesc, orderedDateCols, visibleAttendanceHistory]);
 
+  const historyMatrix = useMemo(() => {
+    const dateSet = new Set<string>();
+    const rowMap = new Map<
+      number,
+      { id: number; fullName: string; byDate: Map<string, AttendanceRecord[]> }
+    >();
+    for (const rec of visibleAttendanceHistory) {
+      if (rec.date && /^\d{4}-\d{2}-\d{2}$/.test(rec.date)) {
+        dateSet.add(rec.date);
+      }
+      if (!rowMap.has(rec.studentId)) {
+        rowMap.set(rec.studentId, {
+          id: rec.studentId,
+          fullName: rec.studentName || `#${rec.studentId}`,
+          byDate: new Map(),
+        });
+      }
+      const studentRow = rowMap.get(rec.studentId)!;
+      if (!studentRow.byDate.has(rec.date)) {
+        studentRow.byDate.set(rec.date, []);
+      }
+      studentRow.byDate.get(rec.date)!.push(rec);
+    }
+
+    const savedOrder = scopeOrderKey ? columnOrders[scopeOrderKey] || [] : [];
+    const orderedIsos: string[] = [];
+    const usedIsos = new Set<string>();
+    for (const iso of savedOrder) {
+      if (dateSet.has(iso) && !usedIsos.has(iso)) {
+        orderedIsos.push(iso);
+        usedIsos.add(iso);
+      }
+    }
+    const remainingIsos = Array.from(dateSet)
+      .filter((iso) => !usedIsos.has(iso))
+      .sort((a, b) => a.localeCompare(b));
+    const columns = [...orderedIsos, ...remainingIsos].map((iso) => buildDateCol(iso));
+
+    const rows = Array.from(rowMap.values()).sort((a, b) => {
+      const cmp = amharicCollator.compare(a.fullName, b.fullName);
+      return cmp !== 0 ? cmp : a.id - b.id;
+    });
+
+    return { columns, rows };
+  }, [visibleAttendanceHistory, scopeOrderKey, columnOrders, amharicCollator]);
+
   const selectedExportColumns = useMemo(() => {
     const base = [...availableExportDates];
     let filtered = base;
@@ -1959,88 +2005,138 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
             {visibleAttendanceHistory.length === 0 ? (
               <div className="p-8 text-center text-xs text-white/65">ምንም አቴንዳንስ አልተመዘገበም።</div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-white/15 bg-white/5 text-white/75">
+              <div className="max-h-[65vh] overflow-auto scroll-smooth border-t border-white/15 bg-slate-950/75 [&::-webkit-scrollbar]:h-2 [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-white/25 hover:[&::-webkit-scrollbar-thumb]:bg-white/40 [&::-webkit-scrollbar-track]:bg-slate-950/40">
+                <table className="w-full border-separate border-spacing-0 text-left text-xs">
+                  <thead className="text-white/90">
+                    {/* Row 1: Year */}
                     <tr>
-                      <th className="px-4 py-3 font-semibold">ቀን</th>
-                      <th className="px-4 py-3 font-semibold">ተማሪ</th>
-                      <th className="px-4 py-3 font-semibold">ክፍል</th>
-                      <th className="px-4 py-3 font-semibold">ዘርፍ</th>
-                      <th className="px-4 py-3 font-semibold">ሁኔታ</th>
-                      <th className="px-4 py-3 font-semibold">ማስታወሻ</th>
-                      {isGridEditor && <th className="px-4 py-3 font-semibold text-right">ድርጊት</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/10">
-                    {visibleAttendanceHistory.map((rec) => {
-                      const deptBadge = shortDeptBadge(rec.department);
-                      return (
-                      <tr key={rec.id} className="hover:bg-white/[0.04]">
-                        <td
-                          className="px-4 py-3 font-mono text-white/80 tabular-nums"
-                          title={formatEthiopianReadable(rec.date)}
+                      <th
+                        rowSpan={3}
+                        className="sticky left-0 top-0 z-30 w-[96px] min-w-[96px] border-b border-r border-white/20 bg-slate-900 px-2.5 py-2.5 text-center align-middle font-bold text-white"
+                      >
+                        <div>ID NO</div>
+                        <div className="mt-0.5 text-[10px] font-normal text-white/60">መታወቂያ ቁጥር</div>
+                      </th>
+                      <th
+                        rowSpan={3}
+                        className="sticky left-[96px] top-0 z-30 min-w-[220px] border-b border-r-2 border-b-white/20 border-r-amber-300/35 bg-slate-900 px-3 py-2.5 text-left align-middle font-bold text-white shadow-[4px_0_12px_-4px_rgba(0,0,0,0.45)]"
+                      >
+                        <div>Name</div>
+                        <div className="mt-0.5 text-[10px] font-normal text-white/60">ሙሉ ስም</div>
+                      </th>
+                      {historyMatrix.columns.map((col) => (
+                        <th
+                          key={`hy-${col.iso}`}
+                          title={`ዓመት፡ ${col.year} ዓ.ም`}
+                          className="sticky top-0 z-20 h-[34px] min-w-[116px] border-b border-r border-white/15 bg-slate-900 px-2 py-1 text-center font-mono text-[11px] font-bold tabular-nums text-amber-200"
                         >
-                          {isGridEditor ? (
-                            <button
-                              type="button"
-                              onClick={() => handleSelectDateToEdit(rec.date)}
-                              className="text-amber-200 hover:text-white underline-offset-2 hover:underline"
-                            >
-                              {formatEthiopianNumeric(rec.date)}
-                            </button>
-                          ) : (
-                            formatEthiopianNumeric(rec.date)
-                          )}
-                        </td>
-                        <td className="px-4 py-3 font-semibold text-white">{rec.studentName}</td>
-                        <td className="px-4 py-3 text-white/75">{getGradeLabel(rec.grade)}</td>
-                        <td className="px-4 py-3">
-                          <span className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${deptBadge.cls}`}>
-                            {deptBadge.label}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 font-semibold">
-                          <span
-                            className={
-                              rec.status === 'present'
-                                ? 'text-emerald-300'
-                                : rec.status === 'absent'
-                                ? 'text-rose-300'
-                                : rec.status === 'late'
-                                ? 'text-amber-300'
-                                : 'text-sky-300'
-                            }
-                          >
-                            {ATTENDANCE_LABELS[rec.status]}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 text-white/70">{rec.note || '—'}</td>
-                        {isGridEditor && (
-                          <td className="px-4 py-3 text-right">
-                            <div className="inline-flex items-center gap-1.5">
+                          {col.year} ዓ.ም
+                        </th>
+                      ))}
+                    </tr>
+
+                    {/* Row 2: Month */}
+                    <tr>
+                      {historyMatrix.columns.map((col) => (
+                        <th
+                          key={`hm-${col.iso}`}
+                          title={`ወር፡ ${col.month}`}
+                          className="sticky top-[34px] z-20 h-[30px] border-b border-r border-white/15 bg-slate-800 px-2 py-1 text-center text-[11px] font-semibold text-white/85"
+                        >
+                          {col.month}
+                        </th>
+                      ))}
+                    </tr>
+
+                    {/* Row 3: Date */}
+                    <tr>
+                      {historyMatrix.columns.map((col) => (
+                        <th
+                          key={`hd-${col.iso}`}
+                          className="sticky top-[64px] z-20 h-[44px] border-b-2 border-r border-b-white/25 border-r-white/15 bg-slate-800/95 px-2 py-1 text-center align-middle"
+                        >
+                          <div className="flex items-center justify-center gap-1">
+                            {isGridEditor ? (
                               <button
                                 type="button"
-                                onClick={() => handleSelectDateToEdit(rec.date)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2 py-1 text-[11px] font-medium text-white hover:bg-white/20"
-                                title="ቀኑን ለማስተካከል"
+                                onClick={() => handleSelectDateToEdit(col.iso)}
+                                className="rounded px-1.5 py-0.5 font-mono text-xs font-bold tabular-nums text-white transition-colors hover:bg-white/15 hover:text-amber-200"
+                                title={`${col.ethiopian} (${col.month} ${col.day}) ለማስተካከል ጠቅ ያድርጉ`}
                               >
-                                <Edit3 className="h-3 w-3" />
-                                <span>አስተካክል</span>
+                                {col.day}
                               </button>
+                            ) : (
+                              <span className="font-mono text-xs font-bold tabular-nums text-white">
+                                {col.day}
+                              </span>
+                            )}
+                            {isGridEditor && takenDateStats.has(col.iso) && (
                               <button
                                 type="button"
-                                onClick={() => setDeleteDateTarget(rec.date)}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-400/30 bg-red-500/15 text-red-200 hover:bg-red-500/30"
-                                title={`${formatEthiopianNumeric(rec.date)} ሰርዝ`}
-                                aria-label={`${formatEthiopianNumeric(rec.date)} ሰርዝ`}
+                                onClick={() => setDeleteDateTarget(col.iso)}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded text-rose-300 transition-colors hover:bg-rose-500/25 hover:text-rose-100"
+                                title={`${col.ethiopian} ሰርዝ`}
+                                aria-label={`${col.ethiopian} ሰርዝ`}
                               >
                                 <Trash2 className="h-3 w-3" />
                               </button>
-                            </div>
+                            )}
+                          </div>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {historyMatrix.rows.map((st, rowIdx) => {
+                      const rowBg = rowIdx % 2 === 1 ? 'bg-white/[0.025]' : 'bg-transparent';
+                      const stickyBg = rowIdx % 2 === 1 ? 'bg-slate-900' : 'bg-slate-950';
+                      return (
+                        <tr key={st.id} className={`group transition-colors ${rowBg} hover:bg-white/[0.06]`}>
+                          <td
+                            className={`sticky left-0 z-10 w-[96px] min-w-[96px] border-b border-r border-white/15 ${stickyBg} px-2.5 py-2 text-center font-mono text-[11px] font-semibold tabular-nums text-amber-200 transition-colors group-hover:bg-slate-800`}
+                          >
+                            {formatStudentId(st.id)}
                           </td>
-                        )}
-                      </tr>
+                          <td
+                            className={`sticky left-[96px] z-10 min-w-[220px] border-b border-r-2 border-b-white/15 border-r-amber-300/25 ${stickyBg} px-3 py-2 font-semibold text-white shadow-[4px_0_12px_-4px_rgba(0,0,0,0.4)] transition-colors group-hover:bg-slate-800`}
+                          >
+                            {st.fullName}
+                          </td>
+                          {historyMatrix.columns.map((col) => {
+                            const recs = st.byDate.get(col.iso) || [];
+                            if (recs.length === 0) {
+                              return (
+                                <td
+                                  key={col.iso}
+                                  className="border-b border-r border-white/10 px-2 py-2 text-center text-[11px] text-white/35"
+                                >
+                                  —
+                                </td>
+                              );
+                            }
+                            return (
+                              <td
+                                key={col.iso}
+                                className="border-b border-r border-white/10 px-1.5 py-1.5 text-center"
+                              >
+                                <div className="flex flex-col items-center gap-1">
+                                  {recs.map((rec) => {
+                                    const deptBadge = shortDeptBadge(rec.department);
+                                    return (
+                                      <span
+                                        key={rec.id}
+                                        title={`${st.fullName} · ${col.ethiopian} (${col.month} ${col.day}) · ${deptBadge.label}${rec.note ? ` · ${rec.note}` : ''}`}
+                                        className={`inline-flex w-full items-center justify-center rounded-md border px-2 py-1 text-[11px] font-semibold ${cellBadgeClasses(rec.status)}`}
+                                      >
+                                        {ATTENDANCE_LABELS[rec.status]}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+                            );
+                          })}
+                        </tr>
                       );
                     })}
                   </tbody>
