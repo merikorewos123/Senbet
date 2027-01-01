@@ -10247,36 +10247,64 @@ app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
   const body = req.body || {};
   const scope = resolveAttendanceWriteScope(actor, body, res);
   if (!scope) return;
-  if (!Array.isArray(body.entries) || !body.entries.length) {
-    res.status(400).json({ error: 'እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።' });
+
+  const hasEntries = Array.isArray(body.entries) && body.entries.length > 0;
+  const hasOrder = Array.isArray(body.columnOrder);
+  if (!hasEntries && !hasOrder) {
+    res.status(400).json({ error: 'እባክዎ የተማሪዎችን አቴንዳንስ ወይም የቀን ቅደም ተከተል ያስገቡ።' });
     return;
   }
+
   const dedup = new Map<string, { studentId: number; date: string; status: string; note: string }>();
-  for (const item of body.entries) {
-    const targetDate = String(item.date || body.date || '').trim();
-    if (!isValidIsoAttDate(targetDate)) {
-      res.status(400).json({ error: 'እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።' });
+  if (hasEntries) {
+    if (body.entries.length > 5000) {
+      res.status(400).json({ error: 'በአንድ ጊዜ ከ5000 በላይ መዝገቦችን ማስቀመጥ አይቻልም።' });
       return;
     }
-    const s = store.users.get(Number(item.studentId));
-    if (!s || s.role !== 'student' || getUserClassId(s) !== scope.classId) {
-      res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።' });
-      return;
+    for (const item of body.entries) {
+      const targetDate = String(item.date || body.date || '').trim();
+      if (!isValidIsoAttDate(targetDate)) {
+        res.status(400).json({ error: 'እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።' });
+        return;
+      }
+      const s = store.users.get(Number(item.studentId));
+      if (!s || s.role !== 'student' || getUserClassId(s) !== scope.classId) {
+        res.status(403).json({ error: 'ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።' });
+        return;
+      }
+      const st = String(item.status || '').trim().toLowerCase();
+      if (!VALID_ATT_STATUSES.has(st)) {
+        res.status(400).json({ error: 'የአቴንዳንስ ሁኔታ ትክክል አይደለም።' });
+        return;
+      }
+      dedup.set(`${s.id}|${targetDate}`, {
+        studentId: s.id,
+        date: targetDate,
+        status: st,
+        note: String(item.note || '').trim().slice(0, 250),
+      });
     }
-    const st = String(item.status || '').trim().toLowerCase();
-    if (!VALID_ATT_STATUSES.has(st)) {
-      res.status(400).json({ error: 'የአቴንዳንስ ሁኔታ ትክክል አይደለም።' });
-      return;
-    }
-    dedup.set(`${s.id}|${targetDate}`, {
-      studentId: s.id,
-      date: targetDate,
-      status: st,
-      note: String(item.note || '').trim().slice(0, 250),
-    });
   }
 
-  let saved = 0;
+  const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+  const sanitizedOrder = hasOrder ? sanitizeAttDateOrder(body.columnOrder) : null;
+  if (sanitizedOrder) {
+    const seenDates = new Set(sanitizedOrder);
+    for (const entry of dedup.values()) {
+      if (!seenDates.has(entry.date) && sanitizedOrder.length < 400) {
+        sanitizedOrder.push(entry.date);
+        seenDates.add(entry.date);
+      }
+    }
+  }
+
+  // Prepare complete mutation plan + rollback snapshot before writing anything
+  const plannedWrites: Array<{ id: number; row: any; prev: any | undefined }> = [];
+  const prevOrder = store.attendanceColumnOrders.has(orderKey)
+    ? [...(store.attendanceColumnOrders.get(orderKey) || [])]
+    : undefined;
+  const stamp = now();
+
   for (const entry of dedup.values()) {
     const existing = Array.from(store.attendance.values()).find((x) => {
       if (Number(x.studentId) !== entry.studentId || String(x.date) !== entry.date) return false;
@@ -10286,7 +10314,7 @@ app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
     });
     const id = existing?.id || nextId('attendance');
     const ownerId = existing ? getRecordOwnerId(existing) : actor.id;
-    store.attendance.set(id, {
+    const row = {
       ...(existing || {}),
       id,
       studentId: entry.studentId,
@@ -10298,17 +10326,44 @@ app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
       note: entry.note,
       recordedBy: ownerId,
       created_by: ownerId,
-      createdAt: existing?.createdAt || now(),
-      ...(existing ? { updatedAt: now() } : {}),
-    });
-    saved++;
+      createdAt: existing?.createdAt || stamp,
+      ...(existing ? { updatedAt: stamp } : {}),
+    };
+    plannedWrites.push({ id, row, prev: existing ? { ...existing } : undefined });
   }
-  if (Array.isArray(body.columnOrder)) {
-    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
-    store.attendanceColumnOrders.set(orderKey, sanitizeAttDateOrder(body.columnOrder));
+
+  try {
+    for (const w of plannedWrites) {
+      store.attendance.set(w.id, w.row);
+    }
+    if (sanitizedOrder !== null) {
+      store.attendanceColumnOrders.set(orderKey, sanitizedOrder);
+    }
+  } catch (err) {
+    for (const w of plannedWrites) {
+      if (w.prev) store.attendance.set(w.id, w.prev);
+      else store.attendance.delete(w.id);
+    }
+    if (prevOrder !== undefined) store.attendanceColumnOrders.set(orderKey, prevOrder);
+    else store.attendanceColumnOrders.delete(orderKey);
+    throw err;
   }
-  recordAuditLog(actor, 'ATTENDANCE_BATCH_SAVE', 'attendance', `${scope.department}:${scope.classId}:${saved}_cells`, `Saved ${saved} attendance cells`);
-  res.json({ ok: true, saved });
+
+  const saved = plannedWrites.length;
+  const finalOrder = store.attendanceColumnOrders.get(orderKey) || [];
+  recordAuditLog(
+    actor,
+    'ATTENDANCE_BATCH_SAVE',
+    'attendance',
+    `${scope.department}:${scope.classId}:${saved}_cells`,
+    `Atomic batch saved ${saved} attendance cells${sanitizedOrder !== null ? ` and ${finalOrder.length} ordered date columns` : ''}`
+  );
+  res.json({
+    ok: true,
+    saved,
+    key: orderKey,
+    columnOrder: finalOrder,
+  });
 });
 
 app.put('/api/attendance/column-order', requireAuth, (req: AuthedRequest, res) => {

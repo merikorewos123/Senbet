@@ -9507,46 +9507,87 @@ async function handler(request, env, ctx) {
   if (path === "/api/attendance/bulk" && method === "POST") {
     const scope = resolveAttScope(body);
     if (scope.error) return err(scope.error, scope.status);
-    if (!Array.isArray(body.entries) || !body.entries.length) return err("እባክዎ የተማሪዎችን አቴንዳንስ ያስገቡ።");
-    const [users, existingAtt] = await Promise.all([all(env, "users"), all(env, "attendance")]);
+    const hasEntries = Array.isArray(body.entries) && body.entries.length > 0;
+    const hasOrder = Array.isArray(body.columnOrder);
+    if (!hasEntries && !hasOrder) {
+      return err("እባክዎ የተማሪዎችን አቴንዳንስ ወይም የቀን ቅደም ተከተል ያስገቡ።", 400);
+    }
+    const [users, existingAtt] = hasEntries
+      ? await Promise.all([all(env, "users"), all(env, "attendance")])
+      : [[], []];
     const dedup = new Map();
-    for (const item of body.entries) {
-      const targetDate = String(item.date || body.date || "").trim();
-      if (!isValidIsoAttDate(targetDate)) return err("እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።", 400);
-      const s = users.find((u) => Number(u.id) === Number(item.studentId) && u.role === "student");
-      if (!s || getUserClassId(s) !== scope.classId) return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።", 403);
-      const st = String(item.status || "").trim().toLowerCase();
-      if (!VALID_ATT_STATUSES.has(st)) return err("የአቴንዳንስ ሁኔታ ትክክል አይደለም።", 400);
-      dedup.set(`${s.id}|${targetDate}`, { studentId: s.id, date: targetDate, status: st, note: String(item.note || "").trim().slice(0, 250) });
+    if (hasEntries) {
+      if (body.entries.length > 5000) {
+        return err("በአንድ ጊዜ ከ5000 በላይ መዝገቦችን ማስቀመጥ አይቻልም።", 400);
+      }
+      for (const item of body.entries) {
+        const targetDate = String(item.date || body.date || "").trim();
+        if (!isValidIsoAttDate(targetDate)) return err("እባክዎ ትክክለኛ ቀን (YYYY-MM-DD) ያስገቡ።", 400);
+        const s = users.find((u) => Number(u.id) === Number(item.studentId) && u.role === "student");
+        if (!s || getUserClassId(s) !== scope.classId) return err("ከተመደቡበት ክፍል ውጪ አቴንዳንስ መመዝገብ አይችሉም።", 403);
+        const st = String(item.status || "").trim().toLowerCase();
+        if (!VALID_ATT_STATUSES.has(st)) return err("የአቴንዳንስ ሁኔታ ትክክል አይደለም።", 400);
+        dedup.set(`${s.id}|${targetDate}`, { studentId: s.id, date: targetDate, status: st, note: String(item.note || "").trim().slice(0, 250) });
+      }
     }
-    let saved = 0;
-    for (const entry of dedup.values()) {
-      const old = existingAtt.find((x) => Number(x.studentId) === Number(entry.studentId) && String(x.date) === entry.date && getRecordDepartment(x, users) === scope.department && getRecordClassId(x) === scope.classId && (scope.isAdmin || getRecordOwnerId(x) === Number(actor.id)));
-      const ownerId = old ? getRecordOwnerId(old) : actor.id;
-      const row = {
-        ...(old || {}),
-        id: old?.id || (await nextId(env, "attendance")),
-        studentId: entry.studentId,
-        grade: scope.grade,
-        class_id: scope.classId,
-        department: scope.department,
-        date: entry.date,
-        status: entry.status,
-        note: entry.note,
-        recordedBy: ownerId,
-        created_by: ownerId,
-        createdAt: old?.createdAt || now(),
-        ...(old ? { updatedAt: now() } : {})
-      };
-      await put(env, "attendance", row);
-      saved++;
+    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+    const sanitizedOrder = hasOrder ? sanitizeAttDateOrder(body.columnOrder) : null;
+    if (sanitizedOrder) {
+      const seenDates = new Set(sanitizedOrder);
+      for (const entry of dedup.values()) {
+        if (!seenDates.has(entry.date) && sanitizedOrder.length < 400) {
+          sanitizedOrder.push(entry.date);
+          seenDates.add(entry.date);
+        }
+      }
     }
-    if (Array.isArray(body.columnOrder)) {
-      const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
-      await saveAttColOrder(orderKey, sanitizeAttDateOrder(body.columnOrder));
+    const prevOrders = await loadAttColOrders();
+    const prevOrder = prevOrders[orderKey];
+    const stamp = now();
+    const appliedWrites = [];
+    try {
+      for (const entry of dedup.values()) {
+        const old = existingAtt.find((x) => Number(x.studentId) === Number(entry.studentId) && String(x.date) === entry.date && getRecordDepartment(x, users) === scope.department && getRecordClassId(x) === scope.classId && (scope.isAdmin || getRecordOwnerId(x) === Number(actor.id)));
+        const ownerId = old ? getRecordOwnerId(old) : actor.id;
+        const id = old?.id || (await nextId(env, "attendance"));
+        const row = {
+          ...(old || {}),
+          id,
+          studentId: entry.studentId,
+          grade: scope.grade,
+          class_id: scope.classId,
+          department: scope.department,
+          date: entry.date,
+          status: entry.status,
+          note: entry.note,
+          recordedBy: ownerId,
+          created_by: ownerId,
+          createdAt: old?.createdAt || stamp,
+          ...(old ? { updatedAt: stamp } : {})
+        };
+        await put(env, "attendance", row);
+        appliedWrites.push({ id, prev: old || null });
+      }
+      if (sanitizedOrder !== null) {
+        await saveAttColOrder(orderKey, sanitizedOrder);
+      }
+    } catch (writeErr) {
+      for (let i = appliedWrites.length - 1; i >= 0; i--) {
+        const w = appliedWrites[i];
+        try {
+          if (w.prev) await put(env, "attendance", w.prev);
+          else await remove(env, "attendance", w.id);
+        } catch {}
+      }
+      try {
+        if (prevOrder !== undefined) await saveAttColOrder(orderKey, prevOrder);
+      } catch {}
+      throw writeErr;
     }
-    await recordAuditLog(env, actor, "ATTENDANCE_BATCH_SAVE", "attendance", `${scope.department}:${scope.classId}:${saved}_cells`, `Saved ${saved} attendance cells`);
-    return json({ ok: true, saved });
+    const saved = appliedWrites.length;
+    const finalOrder = sanitizedOrder !== null ? sanitizedOrder : (prevOrder || []);
+    await recordAuditLog(env, actor, "ATTENDANCE_BATCH_SAVE", "attendance", `${scope.department}:${scope.classId}:${saved}_cells`, `Atomic batch saved ${saved} attendance cells${sanitizedOrder !== null ? ` and ${finalOrder.length} ordered date columns` : ""}`);
+    return json({ ok: true, saved, key: orderKey, columnOrder: finalOrder });
   }
 
   if (path === "/api/attendance/column-order" && method === "PUT") {
