@@ -5,10 +5,14 @@ import {
   Award,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Download,
   Edit3,
   FileSpreadsheet,
+  GripVertical,
   Plus,
   Save,
   Trash2,
@@ -18,7 +22,11 @@ import {
 import { motion, useReducedMotion } from 'motion/react';
 import { apiFetch } from '../../utils/api';
 import { exportExamResultsPdf } from '../../utils/pdfExport';
-import { exportUniversal, type UniversalExportFormat } from '../../utils/universalExport';
+import {
+  exportAttendanceMatrix,
+  exportUniversal,
+  type UniversalExportFormat,
+} from '../../utils/universalExport';
 import {
   ATTENDANCE_LABELS,
   formatEthiopianNumeric,
@@ -55,12 +63,18 @@ interface ExamsAttendanceViewProps {
 
 const STATUS_CYCLE: AttendanceStatus[] = ['present', 'absent', 'late', 'excused'];
 
-const STATUS_SHORT: Record<AttendanceStatus, string> = {
-  present: 'P',
-  absent: 'A',
-  late: 'L',
-  excused: 'E',
+const STATUS_DOT_CLASSES: Record<AttendanceStatus, string> = {
+  present: 'bg-emerald-400',
+  absent: 'bg-rose-400',
+  late: 'bg-amber-300',
+  excused: 'bg-sky-400',
 };
+
+function formatStudentId(id: number | string): string {
+  const num = Number(id);
+  if (Number.isFinite(num) && num > 0) return String(Math.trunc(num)).padStart(3, '0');
+  return String(id || '—');
+}
 
 function cellBadgeClasses(status?: AttendanceStatus): string {
   if (status === 'present') return 'border-emerald-400/60 bg-emerald-500/25 text-emerald-100';
@@ -141,6 +155,11 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   const [activeEditDate, setActiveEditDate] = useState<string>(() => getTodayIsoEat());
   const [customSessionDates, setCustomSessionDates] = useState<string[]>([]);
   const [dirtyCells, setDirtyCells] = useState<Record<string, { status: AttendanceStatus; note: string }>>({});
+  const [columnOrders, setColumnOrders] = useState<Record<string, string[]>>({});
+  const [dragColIso, setDragColIso] = useState<string | null>(null);
+  const [dragOverColIso, setDragOverColIso] = useState<string | null>(null);
+  const [popoverCell, setPopoverCell] = useState<{ studentId: number; dateIso: string } | null>(null);
+  const [savingOrder, setSavingOrder] = useState(false);
   const [savingAtt, setSavingAtt] = useState(false);
   const [showAddDateModal, setShowAddDateModal] = useState(false);
   const [newSessionDate, setNewSessionDate] = useState<string>(() => getTodayIsoEat());
@@ -177,11 +196,16 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
         showExamTab
           ? apiFetch<{ exams: ExamResult[] }>('/api/exams')
           : Promise.resolve({ exams: [] as ExamResult[] }),
-        apiFetch<{ attendance: AttendanceRecord[]; absenceAlerts?: AbsenceAlert[] }>('/api/attendance'),
+        apiFetch<{
+          attendance: AttendanceRecord[];
+          absenceAlerts?: AbsenceAlert[];
+          columnOrders?: Record<string, string[]>;
+        }>('/api/attendance'),
       ]);
       setExams(examRes.exams);
       setAttendance(attRes.attendance);
       setAbsenceAlerts(attRes.absenceAlerts || []);
+      setColumnOrders(attRes.columnOrders || {});
 
       if (canManageAttendance) {
         const usersRes = await apiFetch<{ users: UserRecord[] }>('/api/users');
@@ -199,6 +223,39 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     loadAll();
   }, []);
 
+  useEffect(() => {
+    if (!popoverCell) return;
+    const handleOutside = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('[data-att-popover="true"]')) return;
+      setPopoverCell(null);
+    };
+    const handleEscape = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPopoverCell(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [popoverCell]);
+
+  const amharicCollator = useMemo(
+    () => new Intl.Collator('am', { sensitivity: 'base', numeric: true }),
+    []
+  );
+
+  const scopeOrderKey = useMemo(() => {
+    if (!activeWriteDept || activeWriteGrade <= 0) return '';
+    if (activeWriteDept === 'member_admin') {
+      return isAdmin
+        ? `member_admin:${activeWriteGrade}:admin`
+        : `member_admin:${activeWriteGrade}:u${currentUser.id}`;
+    }
+    return `${activeWriteDept}:${activeWriteGrade}`;
+  }, [activeWriteDept, activeWriteGrade, isAdmin, currentUser.id]);
+
   const baseSundayCols = useMemo(() => getRecentSundays(6, attDate), [attDate]);
 
   const matchesDept = (recDept?: string | null) => {
@@ -212,14 +269,21 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     return true;
   };
 
-  const visibleStudents = students.filter((s) => {
-    if (editingMemberAdmin || isAdmin || hasExamsPerm) {
-      return selectedGrade > 0 ? Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade : true;
-    }
-    if (isTeacher) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === teacherGrade;
-    if (selectedGrade > 0) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade;
-    return true;
-  });
+  const visibleStudents = useMemo(() => {
+    const filtered = students.filter((s) => {
+      if (editingMemberAdmin || isAdmin || hasExamsPerm) {
+        return selectedGrade > 0 ? Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade : true;
+      }
+      if (isTeacher) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === teacherGrade;
+      if (selectedGrade > 0) return Number(s.assignedGrade || getEffectiveClassId(s) || 0) === selectedGrade;
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      const cmp = amharicCollator.compare(a.fullName || '', b.fullName || '');
+      if (cmp !== 0) return cmp;
+      return a.id - b.id;
+    });
+  }, [students, editingMemberAdmin, isAdmin, hasExamsPerm, isTeacher, teacherGrade, selectedGrade, amharicCollator]);
 
   const savedLookup = useMemo(() => {
     const map = new Map<string, AttendanceRecord>();
@@ -257,31 +321,114 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     const et = toEthiopianDate(dt);
     return {
       iso,
+      year: et.year,
+      month: et.monthName,
+      day: et.day,
       ethiopian: et.numeric,
       shortEt: et.numeric,
       readableShort: `${et.monthName} ${et.day}`,
     };
   };
 
-  const sundayCols = useMemo(() => {
-    const map = new Map<string, { iso: string; ethiopian: string; shortEt: string; readableShort: string }>();
-    for (const col of baseSundayCols) map.set(col.iso, col);
+  const orderedDateCols = useMemo(() => {
+    type DateCol = {
+      iso: string;
+      year: number;
+      month: string;
+      day: number;
+      ethiopian: string;
+      shortEt: string;
+      readableShort: string;
+    };
+    const map = new Map<string, DateCol>();
+    for (const col of baseSundayCols) {
+      map.set(col.iso, buildDateCol(col.iso));
+    }
     for (const d of customSessionDates) {
       if (/^\d{4}-\d{2}-\d{2}$/.test(d) && !map.has(d)) map.set(d, buildDateCol(d));
     }
-    for (const d of takenDatesDesc.slice(0, 6)) {
+    for (const d of takenDatesDesc) {
       if (/^\d{4}-\d{2}-\d{2}$/.test(d) && !map.has(d)) map.set(d, buildDateCol(d));
     }
     if (/^\d{4}-\d{2}-\d{2}$/.test(activeEditDate) && !map.has(activeEditDate)) {
       map.set(activeEditDate, buildDateCol(activeEditDate));
     }
-    return Array.from(map.values()).sort((a, b) => a.iso.localeCompare(b.iso));
-  }, [baseSundayCols, customSessionDates, takenDatesDesc, activeEditDate]);
+
+    const savedOrder = scopeOrderKey ? columnOrders[scopeOrderKey] || [] : [];
+    const ordered: DateCol[] = [];
+    const used = new Set<string>();
+    for (const iso of savedOrder) {
+      const col = map.get(iso);
+      if (col && !used.has(iso)) {
+        ordered.push(col);
+        used.add(iso);
+      }
+    }
+    const remaining = Array.from(map.values())
+      .filter((col) => !used.has(col.iso))
+      .sort((a, b) => a.iso.localeCompare(b.iso));
+    return [...ordered, ...remaining];
+  }, [baseSundayCols, customSessionDates, takenDatesDesc, activeEditDate, columnOrders, scopeOrderKey]);
 
   const targetSessionIso =
-    /^\d{4}-\d{2}-\d{2}$/.test(activeEditDate) && sundayCols.some((c) => c.iso === activeEditDate)
+    /^\d{4}-\d{2}-\d{2}$/.test(activeEditDate) && orderedDateCols.some((c) => c.iso === activeEditDate)
       ? activeEditDate
-      : sundayCols[sundayCols.length - 1]?.iso || attDate;
+      : orderedDateCols[orderedDateCols.length - 1]?.iso || attDate;
+
+  async function persistColumnOrder(nextDates: string[]) {
+    if (!isGridEditor || !activeWriteDept || activeWriteGrade <= 0 || !scopeOrderKey) return;
+    const sanitized = Array.from(new Set(nextDates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))));
+    const prevOrder = columnOrders[scopeOrderKey];
+    setColumnOrders((prev) => ({ ...prev, [scopeOrderKey]: sanitized }));
+    setSavingOrder(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; dates: string[]; key?: string }>('/api/attendance/column-order', {
+        method: 'PUT',
+        body: JSON.stringify({
+          department: activeWriteDept,
+          grade: activeWriteGrade,
+          dates: sanitized,
+        }),
+      });
+      if (Array.isArray(res.dates)) {
+        setColumnOrders((prev) => ({ ...prev, [scopeOrderKey]: res.dates }));
+      }
+    } catch (err: any) {
+      setColumnOrders((prev) => {
+        const next = { ...prev };
+        if (prevOrder) next[scopeOrderKey] = prevOrder;
+        else delete next[scopeOrderKey];
+        return next;
+      });
+      setErrorMsg(err?.message || 'የቀን ዓምዶች ቅደም ተከተልን ማስቀመጥ አልተቻለም።');
+    } finally {
+      setSavingOrder(false);
+    }
+  }
+
+  function moveDateColumn(fromIso: string, direction: -1 | 1) {
+    if (!isGridEditor) return;
+    const list = orderedDateCols.map((c) => c.iso);
+    const idx = list.indexOf(fromIso);
+    const nextIdx = idx + direction;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
+    const next = [...list];
+    const [moved] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, moved);
+    void persistColumnOrder(next);
+  }
+
+  function reorderDateColumns(fromIso: string, toIso: string) {
+    if (!isGridEditor || fromIso === toIso) return;
+    const list = orderedDateCols.map((c) => c.iso);
+    const fromIdx = list.indexOf(fromIso);
+    const toIdx = list.indexOf(toIso);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const next = [...list];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    void persistColumnOrder(next);
+  }
 
   function getCellState(studentId: number, dateIso: string): { status: AttendanceStatus | undefined; note: string } {
     const key = `${studentId}|${dateIso}`;
@@ -312,16 +459,16 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
   function handleCellKeyDown(e: React.KeyboardEvent, studentId: number, dateIso: string) {
     if (!isGridEditor) return;
     const k = e.key.toLowerCase();
-    if (k === 'p') {
+    if (k === 'p' || k === '1') {
       e.preventDefault();
       setCellStatus(studentId, dateIso, 'present');
-    } else if (k === 'a') {
+    } else if (k === 'a' || k === '2') {
       e.preventDefault();
       setCellStatus(studentId, dateIso, 'absent');
-    } else if (k === 'l') {
+    } else if (k === 'l' || k === '3') {
       e.preventDefault();
       setCellStatus(studentId, dateIso, 'late');
-    } else if (k === 'e') {
+    } else if (k === 'e' || k === '4') {
       e.preventDefault();
       setCellStatus(studentId, dateIso, 'excused');
     }
@@ -366,11 +513,18 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     return true;
   });
 
-  const visibleAttendanceHistory = attendance.filter((a) => {
-    if (!matchesDept(a.department)) return false;
-    if (canSeeAllGrades && selectedGrade > 0) return a.grade === selectedGrade;
-    return true;
-  });
+  const visibleAttendanceHistory = useMemo(() => {
+    const filtered = attendance.filter((a) => {
+      if (!matchesDept(a.department)) return false;
+      if (canSeeAllGrades && selectedGrade > 0) return a.grade === selectedGrade;
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      const dateCmp = (b.date || '').localeCompare(a.date || '');
+      if (dateCmp !== 0) return dateCmp;
+      return amharicCollator.compare(a.studentName || '', b.studentName || '');
+    });
+  }, [attendance, isMemberAdminOnly, isTeacher, canMemberAdminAtt, teacherDept, deptFilter, canSeeAllGrades, selectedGrade, amharicCollator]);
 
   const filteredAlerts = absenceAlerts.filter((al) => {
     if (!matchesDept((al as any).department)) return false;
@@ -518,6 +672,8 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     }
     setAddingDate(true);
     try {
+      const currentOrder = orderedDateCols.map((c) => c.iso);
+      const nextOrder = currentOrder.includes(chosenDate) ? currentOrder : [...currentOrder, chosenDate];
       const res = await apiFetch<{ ok: boolean; date: string; createdCount: number }>('/api/attendance/date', {
         method: 'POST',
         body: JSON.stringify({
@@ -525,9 +681,13 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
           defaultStatus: newSessionDefaultStatus,
           grade: activeWriteGrade,
           department: activeWriteDept,
+          columnOrder: nextOrder,
         }),
       });
       setCustomSessionDates((prev) => (prev.includes(chosenDate) ? prev : [...prev, chosenDate]));
+      if (scopeOrderKey) {
+        setColumnOrders((prev) => ({ ...prev, [scopeOrderKey]: nextOrder }));
+      }
       setActiveEditDate(chosenDate);
       setShowAddDateModal(false);
       await loadAll();
@@ -616,17 +776,28 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
       const uniqueDates = Array.from(byDate.keys());
       let totalSaved = 0;
 
+      const currentOrder = orderedDateCols.map((c) => c.iso);
       if (uniqueDates.length === 1 && takenDateStats.has(uniqueDates[0])) {
         const d = uniqueDates[0];
         const res = await apiFetch<{ ok: boolean; saved: number }>(`/api/attendance/date/${encodeURIComponent(d)}`, {
           method: 'PUT',
-          body: JSON.stringify({ grade: activeWriteGrade, department: activeWriteDept, entries: byDate.get(d)! }),
+          body: JSON.stringify({
+            grade: activeWriteGrade,
+            department: activeWriteDept,
+            entries: byDate.get(d)!,
+            columnOrder: currentOrder,
+          }),
         });
         totalSaved = res.saved ?? entries.length;
       } else {
         const res = await apiFetch<{ ok: boolean; saved: number }>('/api/attendance/bulk', {
           method: 'POST',
-          body: JSON.stringify({ grade: activeWriteGrade, department: activeWriteDept, entries }),
+          body: JSON.stringify({
+            grade: activeWriteGrade,
+            department: activeWriteDept,
+            entries,
+            columnOrder: currentOrder,
+          }),
         });
         totalSaved = res.saved ?? entries.length;
       }
@@ -686,22 +857,45 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
     try {
       const today = getTodayIsoEat();
       const todayEtNumeric = formatEthiopianNumeric(today);
-      await exportUniversal({
-        format,
-        title: `የተማሪዎች አቴንዳንስ ሪፖርት (${canManageAttendance ? gradeScopeLabel : currentUser.fullName})`,
-        meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · አዘጋጅ፡ ${currentUser.fullName} · መዝገቦች፡ ${visibleAttendanceHistory.length}`,
-        headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (DD/MM/YYYY)', 'ቀን (ዓ.ም)', 'ሁኔታ', 'ማስታወሻ'],
-        rows: visibleAttendanceHistory.map((r, idx) => [
-          idx + 1,
-          r.studentName || '',
-          getGradeLabel(r.grade),
-          formatEthiopianNumeric(r.date),
-          formatEthiopianReadable(r.date),
-          ATTENDANCE_LABELS[r.status] || r.status,
-          r.note || '—',
-        ]),
-        filenameBase: `አቴንዳንስ_${todayEtNumeric.replace(/\//g, '-')}`,
-      });
+      if (isGridEditor && orderedDateCols.length > 0 && visibleStudents.length > 0) {
+        await exportAttendanceMatrix({
+          format,
+          title: `የተማሪዎች አቴንዳንስ መዝገብ (${gradeScopeLabel})`,
+          meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · አዘጋጅ፡ ${currentUser.fullName} · ተማሪዎች፡ ${visibleStudents.length} · የቀን ዓምዶች፡ ${orderedDateCols.length}`,
+          columns: orderedDateCols.map((c) => ({
+            iso: c.iso,
+            year: c.year,
+            month: c.month,
+            day: c.day,
+          })),
+          rows: visibleStudents.map((st) => ({
+            id: formatStudentId(st.id),
+            fullName: st.fullName,
+            statuses: orderedDateCols.map((col) => {
+              const stVal = getCellState(st.id, col.iso).status;
+              return stVal ? ATTENDANCE_LABELS[stVal] : '—';
+            }),
+          })),
+          filenameBase: `አቴንዳንስ_ሰንጠረዥ_${todayEtNumeric.replace(/\//g, '-')}`,
+        });
+      } else {
+        await exportUniversal({
+          format,
+          title: `የተማሪዎች አቴንዳንስ ሪፖርት (${canManageAttendance ? gradeScopeLabel : currentUser.fullName})`,
+          meta: `ቀን፡ ${formatEthiopianReadable(today)} (${todayEtNumeric}) · አዘጋጅ፡ ${currentUser.fullName} · መዝገቦች፡ ${visibleAttendanceHistory.length}`,
+          headers: ['ተ.ቁ', 'የተማሪ ሙሉ ስም', 'ክፍል', 'ቀን (DD/MM/YYYY)', 'ቀን (ዓ.ም)', 'ሁኔታ', 'ማስታወሻ'],
+          rows: visibleAttendanceHistory.map((r, idx) => [
+            idx + 1,
+            r.studentName || '',
+            getGradeLabel(r.grade),
+            formatEthiopianNumeric(r.date),
+            formatEthiopianReadable(r.date),
+            ATTENDANCE_LABELS[r.status] || r.status,
+            r.note || '—',
+          ]),
+          filenameBase: `አቴንዳንስ_${todayEtNumeric.replace(/\//g, '-')}`,
+        });
+      }
       setStatusMsg(`የአቴንዳንስ ሪፖርቱ በ${format.toUpperCase()} ተዘጋጅቶ ወርዷል።`);
     } catch (err: any) {
       setErrorMsg(err?.message || 'ማውረድ አልተቻለም።');
@@ -1187,18 +1381,17 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
             </div>
           )}
 
-          {/* Excel-Style Multi-Sunday Spreadsheet Grid */}
+          {/* Excel-Style Matrix Attendance Spreadsheet Grid */}
           {isGridEditor && (
             <div className="glass-card rounded-2xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/15 pb-4">
                 <div>
-                  <h3 className="text-sm font-bold text-white">ባለ 6-ሰንበት Excel-መሰል የአቴንዳንስ ሰንጠረዥ</h3>
+                  <h3 className="text-sm font-bold text-white">የአቴንዳንስ ሰንጠረዥ (Excel-መሰል ማትሪክስ)</h3>
                   <p className="mt-0.5 text-[11px] text-white/65">
-                    ሴሉን ጠቅ በማድረግ ወይም በኪቦርድ (<span className="font-mono text-emerald-300">P</span>=ተገኝቷል ·{' '}
-                    <span className="font-mono text-rose-300">A</span>=ቀርቷል ·{' '}
-                    <span className="font-mono text-amber-300">L</span>=አርፍዷል ·{' '}
-                    <span className="font-mono text-sky-300">E</span>=በፈቃድ) ይሙሉ · የተመረጠው ቀን፡{' '}
-                    <span className="font-mono text-amber-200">{formatEthiopianNumeric(targetSessionIso)}</span>
+                    ሴሉን በመንካት ይቀይሩ ወይም ቀስቱን (▾) ተጭነው ይምረጡ · ዓምዶችን በቀስት (<span className="font-mono">← →</span>) ወይም በመጎተት ያስተካክሉ · ተማሪዎች በአማርኛ ፊደል ቅደም ተከተል ተደርድረዋል።
+                    {savingOrder && (
+                      <span className="ml-2 text-amber-200">ቅደም ተከተል በማስቀመጥ ላይ...</span>
+                    )}
                   </p>
                 </div>
 
@@ -1219,7 +1412,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                     className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/45 bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/30"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    <span>+ አዲስ ቀን ጨምር (Add Date)</span>
+                    <span>+ ቀን ጨምር (+ Add Date)</span>
                   </button>
 
                   <button
@@ -1228,7 +1421,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                     className="glass-btn-secondary"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    <span>የዛሬን ሁሉንም P አድርግ</span>
+                    <span>የዛሬን ሁሉንም ተገኝቷል</span>
                   </button>
 
                   <button
@@ -1243,7 +1436,7 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                         ? 'በማስቀመጥ ላይ...'
                         : dirtyCount > 0
                         ? `ሁሉንም አስቀምጥ (${dirtyCount})`
-                        : 'ሁሉንም አስቀምጥ (Batch Save)'}
+                        : 'ሁሉንም አስቀምጥ'}
                     </span>
                   </button>
                 </div>
@@ -1296,38 +1489,152 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
               {visibleStudents.length === 0 ? (
                 <p className="py-6 text-center text-xs text-white/65">በዚህ ክፍል ውስጥ የተመዘገበ ተማሪ የለም።</p>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead className="border-b border-white/15 bg-white/5 text-white/80">
-                      <tr>
-                        <th className="px-3 py-2.5 font-semibold sticky left-0 z-10 bg-slate-900/90 backdrop-blur-md">
-                          ተማሪ
+                <div className="overflow-x-auto pb-2">
+                  <table className="w-full text-left text-xs border-collapse border border-white/15">
+                    <thead className="text-white/85">
+                      {/* Header Row 1: Year (ዓመት) */}
+                      <tr className="bg-slate-900/90">
+                        <th
+                          rowSpan={3}
+                          className="sticky left-0 z-20 w-[96px] min-w-[96px] border border-white/15 bg-slate-900/95 px-2.5 py-2.5 text-center align-middle font-bold text-white backdrop-blur-md"
+                        >
+                          መታወቂያ ቁጥር
                         </th>
-                        <th className="px-3 py-2.5 font-semibold">ክፍል</th>
-                        {sundayCols.map((col) => {
-                          const isTaken = takenDateStats.has(col.iso);
+                        <th
+                          rowSpan={3}
+                          className="sticky left-[96px] z-20 min-w-[215px] border border-white/15 border-r-white/25 bg-slate-900/95 px-3 py-2.5 text-left align-middle font-bold text-white backdrop-blur-md"
+                        >
+                          <div>ሙሉ ስም</div>
+                          <div className="mt-0.5 text-[10px] font-normal text-white/60">
+                            (ስም ከነአባትና አያት)
+                          </div>
+                        </th>
+                        {orderedDateCols.map((col) => {
                           const isActiveCol = col.iso === targetSessionIso;
+                          const isDragOver = dragOverColIso === col.iso && dragColIso !== col.iso;
                           return (
                             <th
-                              key={col.iso}
-                              className={`px-2 py-2.5 text-center font-semibold min-w-[112px] transition-colors ${
-                                isActiveCol ? 'bg-amber-500/15 ring-1 ring-inset ring-amber-300/40' : ''
+                              key={`y-${col.iso}`}
+                              title={`ዓመት፡ ${col.year} ዓ.ም`}
+                              className={`min-w-[122px] border border-white/15 px-2 py-1.5 text-center font-mono text-[11px] font-bold transition-colors ${
+                                isDragOver
+                                  ? 'bg-amber-400/30 text-white'
+                                  : isActiveCol
+                                  ? 'bg-amber-500/20 text-amber-100'
+                                  : 'bg-white/[0.08] text-amber-200'
                               }`}
                             >
-                              <div className="flex flex-col items-center gap-1">
+                              {col.year} ዓ.ም
+                            </th>
+                          );
+                        })}
+                      </tr>
+
+                      {/* Header Row 2: Month (ወር) */}
+                      <tr className="bg-slate-900/80">
+                        {orderedDateCols.map((col) => {
+                          const isActiveCol = col.iso === targetSessionIso;
+                          const isDragOver = dragOverColIso === col.iso && dragColIso !== col.iso;
+                          return (
+                            <th
+                              key={`m-${col.iso}`}
+                              title={`ወር፡ ${col.month}`}
+                              className={`border border-white/15 px-2 py-1 text-center text-[11px] font-semibold transition-colors ${
+                                isDragOver
+                                  ? 'bg-amber-400/25 text-white'
+                                  : isActiveCol
+                                  ? 'bg-amber-500/15 text-amber-50'
+                                  : 'bg-white/[0.05] text-white/85'
+                              }`}
+                            >
+                              {col.month}
+                            </th>
+                          );
+                        })}
+                      </tr>
+
+                      {/* Header Row 3: Day (ቀን) + drag/arrow reorder + delete */}
+                      <tr className="bg-slate-900/75">
+                        {orderedDateCols.map((col, colIdx) => {
+                          const isTaken = takenDateStats.has(col.iso);
+                          const isActiveCol = col.iso === targetSessionIso;
+                          const isDragOver = dragOverColIso === col.iso && dragColIso !== col.iso;
+                          return (
+                            <th
+                              key={`d-${col.iso}`}
+                              draggable
+                              onDragStart={(e) => {
+                                setDragColIso(col.iso);
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', col.iso);
+                              }}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                if (dragOverColIso !== col.iso) setDragOverColIso(col.iso);
+                              }}
+                              onDragLeave={() => {
+                                if (dragOverColIso === col.iso) setDragOverColIso(null);
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                const fromIso = e.dataTransfer.getData('text/plain') || dragColIso;
+                                setDragColIso(null);
+                                setDragOverColIso(null);
+                                if (fromIso && fromIso !== col.iso) reorderDateColumns(fromIso, col.iso);
+                              }}
+                              onDragEnd={() => {
+                                setDragColIso(null);
+                                setDragOverColIso(null);
+                              }}
+                              className={`cursor-grab border border-white/15 px-1.5 py-1.5 text-center transition-colors active:cursor-grabbing ${
+                                isDragOver
+                                  ? 'bg-amber-400/30 ring-2 ring-inset ring-amber-300'
+                                  : isActiveCol
+                                  ? 'bg-amber-500/20 ring-1 ring-inset ring-amber-300/45'
+                                  : 'bg-white/[0.03]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-0.5">
+                                <button
+                                  type="button"
+                                  disabled={colIdx === 0 || savingOrder}
+                                  onClick={() => moveDateColumn(col.iso, -1)}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-white/65 hover:bg-white/15 hover:text-white disabled:opacity-25"
+                                  title="ወደ ግራ አንቀሳቅስ"
+                                  aria-label="ወደ ግራ አንቀሳቅስ"
+                                >
+                                  <ChevronLeft className="h-3 w-3" />
+                                </button>
+
                                 <button
                                   type="button"
                                   onClick={() => handleSelectDateToEdit(col.iso)}
-                                  className="group flex flex-col items-center focus:outline-none"
-                                  title={isTaken ? `የ${col.ethiopian} መዝገብን ለማስተካከል ጠቅ ያድርጉ` : `ቀን ${col.ethiopian} ይምረጡ`}
+                                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-xs font-bold text-white hover:bg-white/10"
+                                  title={
+                                    isTaken
+                                      ? `ቀን ${col.day} — ${col.ethiopian} ለማስተካከል ጠቅ ያድርጉ (ይጎትቱ ለማስቀደም)`
+                                      : `ቀን ${col.day} — ${col.ethiopian} ይምረጡ (ይጎትቱ ለማስቀደም)`
+                                  }
                                 >
-                                  <div className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-200 tabular-nums group-hover:text-white">
-                                    <span>{col.ethiopian}</span>
-                                    {isTaken && <Edit3 className="h-2.5 w-2.5 opacity-75" />}
-                                  </div>
-                                  <div className="text-[10px] text-white/60">{col.readableShort}</div>
+                                  <GripVertical className="h-3 w-3 text-white/45" />
+                                  <span>{col.day}</span>
                                 </button>
-                                {isTaken && (
+
+                                <button
+                                  type="button"
+                                  disabled={colIdx === orderedDateCols.length - 1 || savingOrder}
+                                  onClick={() => moveDateColumn(col.iso, 1)}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-white/65 hover:bg-white/15 hover:text-white disabled:opacity-25"
+                                  title="ወደ ቀኝ አንቀሳቅስ"
+                                  aria-label="ወደ ቀኝ አንቀሳቅስ"
+                                >
+                                  <ChevronRight className="h-3 w-3" />
+                                </button>
+                              </div>
+
+                              {isTaken && (
+                                <div className="mt-1 flex justify-center">
                                   <button
                                     type="button"
                                     onClick={() => setDeleteDateTarget(col.iso)}
@@ -1338,46 +1645,106 @@ export function ExamsAttendanceView({ currentUser, systemSettings }: ExamsAttend
                                     <Trash2 className="h-2.5 w-2.5" />
                                     <span>ሰርዝ</span>
                                   </button>
-                                )}
-                              </div>
+                                </div>
+                              )}
                             </th>
                           );
                         })}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/10">
-                      {visibleStudents.map((st) => (
+                      {visibleStudents.map((st, rowIdx) => (
                         <tr key={st.id} className="hover:bg-white/[0.03]">
-                          <td className="px-3 py-2 font-semibold text-white sticky left-0 bg-slate-950/75 backdrop-blur-md">
+                          <td className="sticky left-0 z-10 w-[96px] min-w-[96px] border border-white/10 bg-slate-950/90 px-2.5 py-2 text-center font-mono text-[11px] font-semibold text-amber-200 tabular-nums backdrop-blur-md">
+                            {formatStudentId(st.id)}
+                          </td>
+                          <td className="sticky left-[96px] z-10 min-w-[215px] border border-white/10 border-r-white/25 bg-slate-950/90 px-3 py-2 font-semibold text-white backdrop-blur-md">
                             {st.fullName}
                           </td>
-                          <td className="px-3 py-2 text-white/70 whitespace-nowrap">
-                            {getGradeLabel(st.assignedGrade)}
-                          </td>
-                          {sundayCols.map((col) => {
+                          {orderedDateCols.map((col) => {
                             const cell = getCellState(st.id, col.iso);
                             const isDirty = Boolean(dirtyCells[`${st.id}|${col.iso}`]);
                             const isActiveCol = col.iso === targetSessionIso;
+                            const isPopoverOpen =
+                              popoverCell?.studentId === st.id && popoverCell?.dateIso === col.iso;
+                            const openUpward = visibleStudents.length > 1 && rowIdx >= visibleStudents.length - 2;
                             return (
                               <td
                                 key={col.iso}
-                                className={`px-1.5 py-1.5 text-center ${isActiveCol ? 'bg-amber-500/[0.06]' : ''}`}
+                                data-att-popover={isPopoverOpen ? 'true' : undefined}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  setPopoverCell({ studentId: st.id, dateIso: col.iso });
+                                }}
+                                className={`relative border border-white/10 px-1.5 py-1.5 text-center ${
+                                  isActiveCol ? 'bg-amber-500/[0.06]' : ''
+                                }`}
                               >
-                                <button
-                                  type="button"
-                                  onClick={() => cycleCellStatus(st.id, col.iso)}
-                                  onKeyDown={(e) => handleCellKeyDown(e, st.id, col.iso)}
-                                  title={`${st.fullName} · ${col.ethiopian} (${col.readableShort}) — ${
-                                    cell.status ? ATTENDANCE_LABELS[cell.status] : 'አልተሞላም'
-                                  }`}
-                                  className={`w-full rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-amber-300/70 ${cellBadgeClasses(
+                                <div
+                                  className={`flex w-full items-center justify-between gap-0.5 rounded-lg border transition-colors ${cellBadgeClasses(
                                     cell.status
                                   )} ${isDirty ? 'ring-1 ring-amber-300/80' : ''}`}
                                 >
-                                  <span className="font-mono">
-                                    {cell.status ? `${STATUS_SHORT[cell.status]} · ${ATTENDANCE_LABELS[cell.status].slice(0, 4)}` : '—'}
-                                  </span>
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => cycleCellStatus(st.id, col.iso)}
+                                    onKeyDown={(e) => handleCellKeyDown(e, st.id, col.iso)}
+                                    title={`${st.fullName} · ${col.ethiopian} (${col.month} ${col.day}) — ${
+                                      cell.status ? ATTENDANCE_LABELS[cell.status] : 'አልተሞላም'
+                                    } (ለመቀየር ጠቅ ያድርጉ)`}
+                                    className="flex-1 truncate px-2 py-1.5 text-center text-[11px] font-semibold focus:outline-none focus:ring-2 focus:ring-inset focus:ring-amber-300/70 rounded-l-lg"
+                                  >
+                                    {cell.status ? ATTENDANCE_LABELS[cell.status] : '—'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-att-popover="true"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPopoverCell(
+                                        isPopoverOpen ? null : { studentId: st.id, dateIso: col.iso }
+                                      );
+                                    }}
+                                    aria-label="ሁኔታ ይምረጡ"
+                                    className="inline-flex h-full items-center justify-center border-l border-white/15 px-1 py-1.5 opacity-75 hover:bg-white/10 hover:opacity-100 rounded-r-lg"
+                                  >
+                                    <ChevronDown className="h-3 w-3" />
+                                  </button>
+                                </div>
+
+                                {isPopoverOpen && (
+                                  <div
+                                    data-att-popover="true"
+                                    className={`absolute left-1/2 z-40 w-32 -translate-x-1/2 rounded-xl border border-white/25 bg-slate-900/95 p-1 shadow-2xl backdrop-blur-xl ${
+                                      openUpward ? 'bottom-full mb-1' : 'top-full mt-1'
+                                    }`}
+                                  >
+                                    {STATUS_CYCLE.map((statusOption) => {
+                                      const selected = cell.status === statusOption;
+                                      return (
+                                        <button
+                                          key={statusOption}
+                                          type="button"
+                                          onClick={() => {
+                                            setCellStatus(st.id, col.iso, statusOption);
+                                            setPopoverCell(null);
+                                          }}
+                                          className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-semibold transition-colors ${
+                                            selected
+                                              ? 'bg-white/15 text-white'
+                                              : 'text-white/80 hover:bg-white/10 hover:text-white'
+                                          }`}
+                                        >
+                                          <span
+                                            className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT_CLASSES[statusOption]}`}
+                                          />
+                                          <span>{ATTENDANCE_LABELS[statusOption]}</span>
+                                          {selected && <Check className="ml-auto h-3 w-3 text-amber-200" />}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </td>
                             );
                           })}

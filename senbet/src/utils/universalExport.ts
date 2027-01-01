@@ -1,4 +1,4 @@
-import { exportTableToPdf } from './pdfExport';
+import { exportAttendanceMatrixPdf, exportTableToPdf } from './pdfExport';
 import { ethiopianToIso, parseEthiopianDateString } from './ethiopianCalendar';
 import type { AttendanceStatus } from '../types';
 
@@ -184,6 +184,282 @@ export async function exportUniversal(payload: UniversalExportPayload): Promise<
     return;
   }
   await exportRowsToXLSX(payload);
+}
+
+export interface AttendanceMatrixExportColumn {
+  iso: string;
+  year: string | number;
+  month: string;
+  day: string | number;
+}
+
+export interface AttendanceMatrixExportRow {
+  id: string | number;
+  fullName: string;
+  statuses: string[];
+}
+
+export interface AttendanceMatrixExportPayload {
+  format: UniversalExportFormat;
+  title: string;
+  subtitle?: string;
+  meta: string;
+  columns: AttendanceMatrixExportColumn[];
+  rows: AttendanceMatrixExportRow[];
+  filenameBase: string;
+  emptyText?: string;
+}
+
+export async function exportAttendanceMatrix(payload: AttendanceMatrixExportPayload): Promise<void> {
+  if (payload.format === 'pdf') {
+    await exportAttendanceMatrixPdf({
+      title: payload.title,
+      subtitle: payload.subtitle,
+      meta: payload.meta,
+      columns: payload.columns,
+      rows: payload.rows,
+      emptyText: payload.emptyText,
+      filename: `${payload.filenameBase}.pdf`,
+    });
+    return;
+  }
+
+  if (payload.format === 'xlsx') {
+    const XLSX = await import('xlsx');
+    const wb = XLSX.utils.book_new();
+    const sheetData: Array<Array<string | number>> = [
+      [sanitizeExportCell(payload.title)],
+      [sanitizeExportCell(payload.meta)],
+      [],
+      [
+        sanitizeExportCell('መታወቂያ ቁጥር'),
+        sanitizeExportCell('ሙሉ ስም (ስም ከነአባትና አያት)'),
+        ...payload.columns.map((c) => sanitizeExportCell(`${c.year} ዓ.ም`)),
+      ],
+      ['', '', ...payload.columns.map((c) => sanitizeExportCell(c.month))],
+      ['', '', ...payload.columns.map((c) => (typeof c.day === 'number' && Number.isFinite(c.day) ? c.day : sanitizeExportCell(c.day)))],
+      ...payload.rows.map((r) => [
+        sanitizeExportCell(r.id),
+        sanitizeExportCell(r.fullName),
+        ...payload.columns.map((_, idx) => {
+          const val = (r.statuses[idx] || '').trim();
+          return sanitizeExportCell(val || '—');
+        }),
+      ]),
+    ];
+    const ws = XLSX.utils.aoa_to_sheet(sheetData);
+    ws['!merges'] = [
+      { s: { r: 3, c: 0 }, e: { r: 5, c: 0 } },
+      { s: { r: 3, c: 1 }, e: { r: 5, c: 1 } },
+    ];
+    ws['!cols'] = [
+      { wch: 15 },
+      { wch: 30 },
+      ...payload.columns.map(() => ({ wch: 12 })),
+    ];
+    XLSX.utils.book_append_sheet(wb, ws, 'Attendance');
+    const name = payload.filenameBase.toLowerCase().endsWith('.xlsx')
+      ? payload.filenameBase
+      : `${payload.filenameBase}.xlsx`;
+    XLSX.writeFile(wb, name);
+    return;
+  }
+
+  // Landscape DOCX with VerticalMergeType for ID & Full Name across 3 header rows
+  const {
+    AlignmentType,
+    BorderStyle,
+    Document,
+    HeadingLevel,
+    Packer,
+    PageOrientation,
+    Paragraph,
+    Table,
+    TableCell,
+    TableRow,
+    TextRun,
+    VerticalAlign,
+    VerticalMergeType,
+    WidthType,
+  } = await import('docx');
+
+  const thinBorder = { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' };
+  const cellBorders = {
+    top: thinBorder,
+    bottom: thinBorder,
+    left: thinBorder,
+    right: thinBorder,
+  };
+
+  const makeCell = (
+    text: string,
+    opts?: {
+      bold?: boolean;
+      fill?: string;
+      center?: boolean;
+      vMerge?: (typeof VerticalMergeType)[keyof typeof VerticalMergeType];
+      size?: number;
+      color?: string;
+      columnSpan?: number;
+    }
+  ) =>
+    new TableCell({
+      borders: cellBorders,
+      verticalAlign: VerticalAlign.CENTER,
+      verticalMerge: opts?.vMerge,
+      columnSpan: opts?.columnSpan,
+      shading: opts?.fill ? { fill: opts.fill } : undefined,
+      children: [
+        new Paragraph({
+          alignment: opts?.center ? AlignmentType.CENTER : AlignmentType.LEFT,
+          children: [
+            new TextRun({
+              text: sanitizeExportCell(text),
+              bold: Boolean(opts?.bold),
+              size: opts?.size ?? 18,
+              color: opts?.color || '18181B',
+            }),
+          ],
+        }),
+      ],
+    });
+
+  const yearRow = new TableRow({
+    tableHeader: true,
+    children: [
+      makeCell('መታወቂያ ቁጥር', {
+        bold: true,
+        fill: 'E4E4E7',
+        center: true,
+        vMerge: VerticalMergeType.RESTART,
+        size: 18,
+      }),
+      makeCell('ሙሉ ስም (ስም ከነአባትና አያት)', {
+        bold: true,
+        fill: 'E4E4E7',
+        vMerge: VerticalMergeType.RESTART,
+        size: 18,
+      }),
+      ...payload.columns.map((c) =>
+        makeCell(`${c.year} ዓ.ም`, { bold: true, fill: 'E4E4E7', center: true, size: 17 })
+      ),
+    ],
+  });
+
+  const monthRow = new TableRow({
+    tableHeader: true,
+    children: [
+      makeCell('', { fill: 'F4F4F5', vMerge: VerticalMergeType.CONTINUE }),
+      makeCell('', { fill: 'F4F4F5', vMerge: VerticalMergeType.CONTINUE }),
+      ...payload.columns.map((c) =>
+        makeCell(String(c.month), { bold: true, fill: 'F4F4F5', center: true, size: 17 })
+      ),
+    ],
+  });
+
+  const dayRow = new TableRow({
+    tableHeader: true,
+    children: [
+      makeCell('', { fill: 'FAFAFA', vMerge: VerticalMergeType.CONTINUE }),
+      makeCell('', { fill: 'FAFAFA', vMerge: VerticalMergeType.CONTINUE }),
+      ...payload.columns.map((c) =>
+        makeCell(String(c.day), { bold: true, fill: 'FAFAFA', center: true, size: 17 })
+      ),
+    ],
+  });
+
+  const dataRows =
+    payload.rows.length > 0
+      ? payload.rows.map(
+          (r) =>
+            new TableRow({
+              children: [
+                makeCell(String(r.id), { bold: true, center: true, size: 17, color: '3F3F46' }),
+                makeCell(r.fullName, { bold: true, size: 17 }),
+                ...payload.columns.map((_, idx) => {
+                  const val = (r.statuses[idx] || '').trim() || '—';
+                  const color =
+                    val === 'ተገኝቷል'
+                      ? '065F46'
+                      : val === 'ቀርቷል'
+                      ? '9F1239'
+                      : val === 'አርፍዷል'
+                      ? '92400E'
+                      : val === 'በፈቃድ'
+                      ? '075985'
+                      : '71717A';
+                  const fill =
+                    val === 'ተገኝቷል'
+                      ? 'ECFDF5'
+                      : val === 'ቀርቷል'
+                      ? 'FFF1F2'
+                      : val === 'አርፍዷል'
+                      ? 'FFFBEB'
+                      : val === 'በፈቃድ'
+                      ? 'F0F9FF'
+                      : undefined;
+                  return makeCell(val, { center: true, size: 16, color, fill, bold: val !== '—' });
+                }),
+              ],
+            })
+        )
+      : [
+          new TableRow({
+            children: [
+              makeCell(payload.emptyText || 'ምንም መረጃ አልተመዘገበም።', {
+                center: true,
+                color: '71717A',
+                columnSpan: Math.max(2, 2 + payload.columns.length),
+              }),
+            ],
+          }),
+        ];
+
+  const doc = new Document({
+    sections: [
+      {
+        properties: {
+          page: {
+            size: {
+              orientation: PageOrientation.LANDSCAPE,
+            },
+          },
+        },
+        children: [
+          new Paragraph({
+            heading: HeadingLevel.HEADING_3,
+            children: [
+              new TextRun({
+                text:
+                  payload.subtitle ||
+                  'ደቂቀ መዊዕ ቅዱስ መርቆሬዎስ እና መጥምቀ መለኮት ቅዱስ ዮሐንስ — የአቴንዳንስ መዝገብ',
+                size: 18,
+                color: '52525B',
+              }),
+            ],
+          }),
+          new Paragraph({
+            heading: HeadingLevel.HEADING_1,
+            children: [new TextRun({ text: payload.title, bold: true, size: 28 })],
+          }),
+          new Paragraph({
+            spacing: { after: 200 },
+            children: [new TextRun({ text: payload.meta, size: 18, color: '52525B' })],
+          }),
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [yearRow, monthRow, dayRow, ...dataRows],
+          }),
+        ],
+      },
+    ],
+  });
+
+  const blob = await Packer.toBlob(doc);
+  const name = payload.filenameBase.toLowerCase().endsWith('.docx')
+    ? payload.filenameBase
+    : `${payload.filenameBase}.docx`;
+  triggerBlobDownload(blob, name);
 }
 
 export interface ImportedAttendanceCell {

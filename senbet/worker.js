@@ -9265,7 +9265,31 @@ async function handler(request, env, ctx) {
     const absenceAlerts = settings.absence_alerts && (ADMIN_STAFF_ROLES.includes(actor.role) || isTeacherRole(actor.role) || actorPerms.includes("exams") || canMemberAdminAtt)
       ? computeAbsenceAlerts(scopedAtt, users)
       : [];
-    return json({ attendance: rows, absenceAlerts });
+    const allColOrdersRaw = await kvGet(env, "meta:att_col_orders");
+    let allColOrders = {};
+    try { allColOrders = allColOrdersRaw ? JSON.parse(allColOrdersRaw) : {}; } catch { allColOrders = {}; }
+    const columnOrders = {};
+    const actorIsAdminRole = isAdminRole(actor.role);
+    const teacherDeptForOrders = isTeacherRole(actor.role) ? normalizeRbacDepartment(actor.department, actor.role) : null;
+    const teacherClassForOrders = isTeacherRole(actor.role) ? getUserClassId(actor) : null;
+    if (allColOrders && typeof allColOrders === "object") {
+      for (const [k, v] of Object.entries(allColOrders)) {
+        if (!Array.isArray(v)) continue;
+        if (actorIsAdminRole) {
+          columnOrders[k] = v;
+        } else if (hasPerm("exams")) {
+          if (!k.startsWith("member_admin:")) columnOrders[k] = v;
+          else if (canMemberAdminAtt && k.endsWith(`:u${Number(actor.id)}`)) columnOrders[k] = v;
+        } else {
+          if (canMemberAdminAtt && k.startsWith("member_admin:") && k.endsWith(`:u${Number(actor.id)}`)) {
+            columnOrders[k] = v;
+          } else if (teacherDeptForOrders && teacherClassForOrders && k === `${teacherDeptForOrders}:${teacherClassForOrders}`) {
+            columnOrders[k] = v;
+          }
+        }
+      }
+    }
+    return json({ attendance: rows, absenceAlerts, columnOrders });
   }
   const VALID_ATT_STATUSES = new Set(["present", "absent", "late", "excused"]);
   const isValidIsoAttDate = (val) => {
@@ -9275,6 +9299,39 @@ async function handler(request, env, ctx) {
     const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
     const dt = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
     return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === mo && dt.getUTCDate() === d;
+  };
+  const sanitizeAttDateOrder = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const d = String(item || "").trim();
+      if (isValidIsoAttDate(d) && !seen.has(d)) {
+        seen.add(d);
+        out.push(d);
+        if (out.length >= 400) break;
+      }
+    }
+    return out;
+  };
+  const getAttColOrderKey = (department, classId, ownerId, isAdmin) =>
+    department === "member_admin"
+      ? (isAdmin ? `member_admin:${classId}:admin` : `member_admin:${classId}:u${Number(ownerId)}`)
+      : `${department}:${classId}`;
+  const loadAttColOrders = async () => {
+    const raw = await kvGet(env, "meta:att_col_orders");
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+  const saveAttColOrder = async (key, dates) => {
+    const allOrders = await loadAttColOrders();
+    allOrders[key] = dates;
+    await kvPut(env, "meta:att_col_orders", JSON.stringify(allOrders));
   };
   const resolveAttScope = (payload) => {
     const rawDept = payload?.department;
@@ -9365,6 +9422,17 @@ async function handler(request, env, ctx) {
       };
       await put(env, "attendance", row);
     }
+    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+    if (Array.isArray(body.columnOrder)) {
+      const sanitized = sanitizeAttDateOrder(body.columnOrder);
+      if (!sanitized.includes(targetDate)) sanitized.push(targetDate);
+      await saveAttColOrder(orderKey, sanitized);
+    } else {
+      const allOrders = await loadAttColOrders();
+      if (Array.isArray(allOrders[orderKey]) && !allOrders[orderKey].includes(targetDate)) {
+        await saveAttColOrder(orderKey, [...allOrders[orderKey], targetDate].slice(0, 400));
+      }
+    }
     await recordAuditLog(env, actor, "ATTENDANCE_DATE_ADD", "attendance", `${scope.department}:${scope.classId}:${targetDate}`, `Added attendance date ${targetDate} (${entriesToSave.length} students)`);
     return json({ ok: true, date: targetDate, grade: scope.grade, class_id: scope.classId, department: scope.department, createdCount: entriesToSave.length }, 201);
   }
@@ -9409,6 +9477,10 @@ async function handler(request, env, ctx) {
       await put(env, "attendance", row);
       saved++;
     }
+    if (Array.isArray(body.columnOrder)) {
+      const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+      await saveAttColOrder(orderKey, sanitizeAttDateOrder(body.columnOrder));
+    }
     await recordAuditLog(env, actor, "ATTENDANCE_DATE_UPDATE", "attendance", `${scope.department}:${scope.classId}:${targetDate}`, `Updated ${saved} attendance cells for ${targetDate}`);
     return json({ ok: true, date: targetDate, grade: scope.grade, class_id: scope.classId, department: scope.department, saved });
   }
@@ -9423,6 +9495,11 @@ async function handler(request, env, ctx) {
     const matches = existingAtt.filter((x) => String(x.date) === targetDate && getRecordDepartment(x, users) === scope.department && getRecordClassId(x) === scope.classId && (scope.isAdmin || getRecordOwnerId(x) === Number(actor.id)));
     if (!matches.length) return err("ለዚህ ቀን የተመዘገበ የአቴንዳንስ መዝገብ አልተገኘም።", 404);
     for (const r of matches) await remove(env, "attendance", r.id);
+    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+    const allOrders = await loadAttColOrders();
+    if (Array.isArray(allOrders[orderKey])) {
+      await saveAttColOrder(orderKey, allOrders[orderKey].filter((d) => d !== targetDate));
+    }
     await recordAuditLog(env, actor, "ATTENDANCE_DATE_DELETE", "attendance", `${scope.department}:${scope.classId}:${targetDate}`, `Deleted ${matches.length} attendance records for ${targetDate}`);
     return json({ ok: true, date: targetDate, grade: scope.grade, class_id: scope.classId, department: scope.department, deletedCount: matches.length });
   }
@@ -9464,8 +9541,22 @@ async function handler(request, env, ctx) {
       await put(env, "attendance", row);
       saved++;
     }
+    if (Array.isArray(body.columnOrder)) {
+      const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+      await saveAttColOrder(orderKey, sanitizeAttDateOrder(body.columnOrder));
+    }
     await recordAuditLog(env, actor, "ATTENDANCE_BATCH_SAVE", "attendance", `${scope.department}:${scope.classId}:${saved}_cells`, `Saved ${saved} attendance cells`);
     return json({ ok: true, saved });
+  }
+
+  if (path === "/api/attendance/column-order" && method === "PUT") {
+    const scope = resolveAttScope(body);
+    if (scope.error) return err(scope.error, scope.status);
+    if (!Array.isArray(body.dates)) return err("እባክዎ ትክክለኛ የቀናት ዝርዝር ያስገቡ።", 400);
+    const dates = sanitizeAttDateOrder(body.dates);
+    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+    await saveAttColOrder(orderKey, dates);
+    return json({ ok: true, key: orderKey, department: scope.department, class_id: scope.classId, dates });
   }
 
   // Reports

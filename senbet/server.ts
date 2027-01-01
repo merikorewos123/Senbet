@@ -2163,6 +2163,7 @@ const store = {
   resources: new Map<number, any>(),
   exams: new Map<number, any>(),
   attendance: new Map<number, any>(),
+  attendanceColumnOrders: new Map<string, string[]>(),
   reports: new Map<number, any>(),
   directives: new Map<number, any>(),
   materials: new Map<number, any>(),
@@ -9939,7 +9940,26 @@ app.get('/api/attendance', requireAuth, (req: AuthedRequest, res) => {
       ? computeAbsenceAlerts(scopedAtt, users)
       : [];
 
-  res.json({ attendance: rows, absenceAlerts });
+  const columnOrders: Record<string, string[]> = {};
+  const actorIsAdminRole = isAdminRole(actor.role);
+  const teacherDeptForOrders = isTeacherRole(actor.role) ? normalizeRbacDepartment(actor.department, actor.role) : null;
+  const teacherClassForOrders = isTeacherRole(actor.role) ? getUserClassId(actor) : null;
+  for (const [k, v] of store.attendanceColumnOrders.entries()) {
+    if (actorIsAdminRole) {
+      columnOrders[k] = v;
+    } else if (hasActorPerm(actor, 'exams')) {
+      if (!k.startsWith('member_admin:')) columnOrders[k] = v;
+      else if (canMemberAdminAtt && k.endsWith(`:u${Number(actor.id)}`)) columnOrders[k] = v;
+    } else {
+      if (canMemberAdminAtt && k.startsWith('member_admin:') && k.endsWith(`:u${Number(actor.id)}`)) {
+        columnOrders[k] = v;
+      } else if (teacherDeptForOrders && teacherClassForOrders && k === `${teacherDeptForOrders}:${teacherClassForOrders}`) {
+        columnOrders[k] = v;
+      }
+    }
+  }
+
+  res.json({ attendance: rows, absenceAlerts, columnOrders });
 });
 
 const VALID_ATT_STATUSES = new Set(['present', 'absent', 'late', 'excused']);
@@ -9950,6 +9970,26 @@ function isValidIsoAttDate(val: string): boolean {
   const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
   const dt = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === mo && dt.getUTCDate() === d;
+}
+function sanitizeAttDateOrder(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const d = String(item || '').trim();
+    if (isValidIsoAttDate(d) && !seen.has(d)) {
+      seen.add(d);
+      out.push(d);
+      if (out.length >= 400) break;
+    }
+  }
+  return out;
+}
+function getAttColOrderKey(department: 'timihirt' | 'mezmur' | 'member_admin', classId: string, ownerId: number, isAdmin: boolean): string {
+  if (department === 'member_admin') {
+    return isAdmin ? `member_admin:${classId}:admin` : `member_admin:${classId}:u${Number(ownerId)}`;
+  }
+  return `${department}:${classId}`;
 }
 
 function resolveAttendanceWriteScope(
@@ -10086,6 +10126,17 @@ app.post('/api/attendance/date', requireAuth, (req: AuthedRequest, res) => {
       createdAt: now(),
     });
   }
+  const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+  if (Array.isArray(body.columnOrder)) {
+    const sanitized = sanitizeAttDateOrder(body.columnOrder);
+    if (!sanitized.includes(targetDate)) sanitized.push(targetDate);
+    store.attendanceColumnOrders.set(orderKey, sanitized);
+  } else {
+    const curOrder = store.attendanceColumnOrders.get(orderKey);
+    if (curOrder && !curOrder.includes(targetDate)) {
+      store.attendanceColumnOrders.set(orderKey, [...curOrder, targetDate].slice(0, 400));
+    }
+  }
   recordAuditLog(actor, 'ATTENDANCE_DATE_ADD', 'attendance', `${scope.department}:${scope.classId}:${targetDate}`, `Added attendance date ${targetDate} (${entriesToSave.length} students)`);
   res.status(201).json({ ok: true, date: targetDate, grade: scope.grade, class_id: scope.classId, department: scope.department, createdCount: entriesToSave.length });
 });
@@ -10146,6 +10197,10 @@ function handleUpdateAttendanceDate(req: AuthedRequest, res: Response) {
     });
     saved++;
   }
+  if (Array.isArray(body.columnOrder)) {
+    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+    store.attendanceColumnOrders.set(orderKey, sanitizeAttDateOrder(body.columnOrder));
+  }
   recordAuditLog(actor, 'ATTENDANCE_DATE_UPDATE', 'attendance', `${scope.department}:${scope.classId}:${targetDate}`, `Updated ${saved} attendance cells for ${targetDate}`);
   res.json({ ok: true, date: targetDate, grade: scope.grade, class_id: scope.classId, department: scope.department, saved });
 }
@@ -10174,6 +10229,11 @@ function handleDeleteAttendanceDate(req: AuthedRequest, res: Response) {
   }
   for (const r of matches) {
     store.attendance.delete(r.id);
+  }
+  const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+  const curOrder = store.attendanceColumnOrders.get(orderKey);
+  if (curOrder) {
+    store.attendanceColumnOrders.set(orderKey, curOrder.filter((d) => d !== targetDate));
   }
   recordAuditLog(actor, 'ATTENDANCE_DATE_DELETE', 'attendance', `${scope.department}:${scope.classId}:${targetDate}`, `Deleted ${matches.length} attendance records for ${targetDate}`);
   res.json({ ok: true, date: targetDate, grade: scope.grade, class_id: scope.classId, department: scope.department, deletedCount: matches.length });
@@ -10243,8 +10303,27 @@ app.post('/api/attendance/bulk', requireAuth, (req: AuthedRequest, res) => {
     });
     saved++;
   }
+  if (Array.isArray(body.columnOrder)) {
+    const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+    store.attendanceColumnOrders.set(orderKey, sanitizeAttDateOrder(body.columnOrder));
+  }
   recordAuditLog(actor, 'ATTENDANCE_BATCH_SAVE', 'attendance', `${scope.department}:${scope.classId}:${saved}_cells`, `Saved ${saved} attendance cells`);
   res.json({ ok: true, saved });
+});
+
+app.put('/api/attendance/column-order', requireAuth, (req: AuthedRequest, res) => {
+  const actor = req.actor;
+  const body = req.body || {};
+  const scope = resolveAttendanceWriteScope(actor, body, res);
+  if (!scope) return;
+  if (!Array.isArray(body.dates)) {
+    res.status(400).json({ error: 'እባክዎ ትክክለኛ የቀናት ዝርዝር ያስገቡ።' });
+    return;
+  }
+  const dates = sanitizeAttDateOrder(body.dates);
+  const orderKey = getAttColOrderKey(scope.department, scope.classId, actor.id, scope.isAdmin);
+  store.attendanceColumnOrders.set(orderKey, dates);
+  res.json({ ok: true, key: orderKey, department: scope.department, class_id: scope.classId, dates });
 });
 
 // Reports
